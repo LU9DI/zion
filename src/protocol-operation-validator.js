@@ -41,8 +41,32 @@ export function validateProtocolOperation(payload, { genesis, now = Date.now() }
     case 'STORE_REJECTED':
       return (payload.requestId === undefined || HEX32.test(payload.requestId)) && HEX64.test(payload.chunkId ?? '') &&
         ['CAPACITY_EXHAUSTED', 'FAIR_USE_LIMIT'].includes(payload.code) && int(payload.availableBytes, 0, Number.MAX_SAFE_INTEGER) ? { ok: true } : fail('invalid-store-rejected');
-    case 'MANIFEST':
-      return payload.manifest && typeof payload.manifest === 'object' && !Array.isArray(payload.manifest) ? { ok: true } : fail('invalid-manifest-envelope');
+    case 'MANIFEST': {
+      // Closed schema mirroring the signed-manifest v1 shape (B8): exact field
+      // sets, bounded chunk list, no duplicate chunk ids, totalBytes must be
+      // the chunk sum. This is shape validation only -- it does NOT verify
+      // the signature or authorize the manifest. There is currently no
+      // MANIFEST handler in src/; any future handler must run
+      // verifySignedManifest() and its own authorization before trusting
+      // chunk ids or the claimed owner.
+      const m = payload.manifest;
+      const exactKeys = (value, keys) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+        Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+      if (!exactKeys(payload, ['type', 'manifest']) ||
+        !exactKeys(m, ['version', 'ownerNodeId', 'publicKeyPem', 'createdAt', 'fileId', 'totalBytes', 'chunks', 'signature']) ||
+        m.version !== 1 || !HEX64.test(m.ownerNodeId ?? '') || !text(m.publicKeyPem, 8192) ||
+        !int(m.createdAt, 0, now + limits.maxClockSkewMs) || !HEX64.test(m.fileId ?? '') ||
+        !int(m.totalBytes, 0, Number.MAX_SAFE_INTEGER) || !Array.isArray(m.chunks) || m.chunks.length > 4096 ||
+        !text(m.signature, 512) || !canonicalBase64(m.signature)) return fail('invalid-manifest-envelope');
+      const seen = new Set(); let total = 0;
+      for (const chunk of m.chunks) {
+        if (!exactKeys(chunk, ['id', 'bytes']) || !HEX64.test(chunk.id ?? '') ||
+          !int(chunk.bytes, 0, 64 * 1024 * 1024) || seen.has(chunk.id)) return fail('invalid-manifest-chunk');
+        seen.add(chunk.id); total += chunk.bytes;
+        if (!Number.isSafeInteger(total)) return fail('invalid-manifest-size');
+      }
+      return total === m.totalBytes ? { ok: true } : fail('invalid-manifest-size');
+    }
     default: return fail('unsupported-operation');
   }
 }

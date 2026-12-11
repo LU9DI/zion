@@ -1,5 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { readBoundedFile } from './bounded-file-read.js';
 import { dirname, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
@@ -66,19 +67,23 @@ export class SocialIdentityDirectory {
   #loaded = false;
   #writeChain = Promise.resolve();
 
-  constructor({ filePath, now = () => Date.now(), maxProfiles = 100_000 } = {}) {
+  constructor({ filePath, now = () => Date.now(), maxProfiles = 100_000, maxFileBytes = 64 * 1024 * 1024 } = {}) {
     if (typeof filePath !== 'string' || !filePath) throw new TypeError('filePath is required');
-    if (typeof now !== 'function' || !Number.isSafeInteger(maxProfiles) || maxProfiles < 1) throw new TypeError('invalid directory configuration');
+    if (typeof now !== 'function' || !Number.isSafeInteger(maxProfiles) || maxProfiles < 1 || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1024) throw new TypeError('invalid directory configuration');
     this.filePath = resolve(filePath);
     this.now = now;
     this.maxProfiles = maxProfiles;
+    this.maxFileBytes = maxFileBytes;
   }
 
   async init() {
     if (this.#loaded) return this;
     await mkdir(dirname(this.filePath), { recursive: true });
     try {
-      const parsed = JSON.parse(await readFile(this.filePath, 'utf8'));
+      // Byte ceiling before parse (B5); the profile-count cap below then
+      // bounds entry validation. Owners with more/larger profiles raise
+      // maxFileBytes together with maxProfiles.
+      const parsed = JSON.parse((await readBoundedFile(this.filePath, this.maxFileBytes, { noFollow: false })).toString('utf8'));
       if (parsed?.schema !== SCHEMA || !Array.isArray(parsed.profiles)) throw new Error('invalid directory schema');
       if (parsed.profiles.length > this.maxProfiles) throw new Error('directory profile limit exceeded');
       for (const profile of parsed.profiles) {

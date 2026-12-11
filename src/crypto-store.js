@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 import { mkdir, open, link, unlink, lstat, chmod, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
+import { readBoundedFile } from './bounded-file-read.js';
 
 const digest = data => createHash('sha256').update(data).digest('hex');
 const MAGIC = Buffer.from('REAC1');
@@ -50,13 +51,9 @@ export class EncryptedChunkStore {
   }
 
   async #readRegularFile(filePath) {
-    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-    const handle = await open(filePath, fsConstants.O_RDONLY | noFollow);
-    try {
-      const info = await handle.stat();
-      if (!info.isFile()) throw new Error('Stored chunk path is not a regular file');
-      return await handle.readFile();
-    } finally { await handle.close(); }
+    // Ceiling is enforced from fstat before reading (B5), matching the
+    // opaque replica store; get() re-checks the length after the read.
+    return readBoundedFile(filePath, this.maxChunkBytes + ENVELOPE_OVERHEAD);
   }
 
   chunkPath(id) {

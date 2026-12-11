@@ -157,6 +157,16 @@ export class OpaqueReplicaStore {
       return bytes;
     } finally { await handle.close(); }
   }
+  /** Bounded size probe so GET admission can charge its byte budget before reading the chunk. */
+  async chunkSize(id) {
+    const file = this.#path(id); const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+    const handle = await open(file, fsConstants.O_RDONLY | noFollow);
+    try {
+      const st = await handle.stat();
+      if (!st.isFile() || st.size < 33 || st.size > this.maxChunkBytes) throw new Error('Invalid stored replica file');
+      return st.size;
+    } finally { await handle.close(); }
+  }
   /**
    * Audits the actual local replica inventory before it is used as contribution credit.
    * Every file is re-read and content-address verified; any unexpected entry or corrupt
@@ -355,16 +365,43 @@ export class OpaqueReplicaStore {
 /** Bounded segmented transfer handler. Call from PeerTransport.onMessage. */
 export class PeerStorageService {
   constructor({ identity, store, maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES, partBytes = DEFAULT_PART_BYTES,
-    maxTransfers = 8, maxBufferedBytes = 16 * 1024 * 1024, transferTtlMs = 30_000, abuseGuard = new PeerAbuseGuard(), integrityGuard = null, now = () => Date.now() } = {}) {
+    maxTransfers = 8, maxBufferedBytes = 16 * 1024 * 1024, transferTtlMs = 30_000, abuseGuard = new PeerAbuseGuard(), integrityGuard = null, now = () => Date.now(),
+    // Fair-share (M4): no single authenticated peer may occupy the whole global
+    // transfer/buffer pool or drain reads unbounded. Per-peer defaults are half
+    // the global pool (at least one max-size chunk), so other peers always keep
+    // headroom; owners running higher per-peer parallelism must raise these
+    // together with the global caps. getByteBudgetPerPeerPerMinute is a token
+    // bucket (burst = one minute of budget, at least one chunk); 0 disables it.
+    maxTransfersPerPeer = null, maxBufferedBytesPerPeer = null,
+    maxConcurrentGets = null, maxConcurrentGetsPerPeer = null,
+    maxPendingGets = 64, maxPendingGetsPerPeer = 16,
+    getByteBudgetPerPeerPerMinute = 128 * 1024 * 1024 } = {}) {
     if (!identity?.privateKey || !store || !Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 33 ||
       !Number.isSafeInteger(partBytes) || partBytes < 1024 || partBytes > 128 * 1024 ||
       !Number.isSafeInteger(maxTransfers) || maxTransfers < 1 || !Number.isSafeInteger(maxBufferedBytes) || maxBufferedBytes < maxChunkBytes ||
       !Number.isSafeInteger(transferTtlMs) || transferTtlMs < 1000 || typeof now !== 'function') throw new TypeError('Invalid peer storage service configuration');
+    const perPeerCap = (value, global, floor) => value === null ? Math.max(floor, Math.ceil(global / 2)) : value;
+    maxTransfersPerPeer = perPeerCap(maxTransfersPerPeer, maxTransfers, 1);
+    maxBufferedBytesPerPeer = perPeerCap(maxBufferedBytesPerPeer, maxBufferedBytes, Math.min(maxChunkBytes, maxBufferedBytes));
+    maxConcurrentGets = maxConcurrentGets === null ? maxTransfers : maxConcurrentGets;
+    maxConcurrentGetsPerPeer = perPeerCap(maxConcurrentGetsPerPeer, maxConcurrentGets, 1);
+    if (!Number.isSafeInteger(maxTransfersPerPeer) || maxTransfersPerPeer < 1 || maxTransfersPerPeer > maxTransfers ||
+      !Number.isSafeInteger(maxBufferedBytesPerPeer) || maxBufferedBytesPerPeer < 33 || maxBufferedBytesPerPeer > maxBufferedBytes ||
+      !Number.isSafeInteger(maxConcurrentGets) || maxConcurrentGets < 1 ||
+      !Number.isSafeInteger(maxConcurrentGetsPerPeer) || maxConcurrentGetsPerPeer < 1 || maxConcurrentGetsPerPeer > maxConcurrentGets ||
+      !Number.isSafeInteger(maxPendingGets) || maxPendingGets < 1 ||
+      !Number.isSafeInteger(maxPendingGetsPerPeer) || maxPendingGetsPerPeer < 1 || maxPendingGetsPerPeer > maxPendingGets ||
+      !Number.isSafeInteger(getByteBudgetPerPeerPerMinute) || getByteBudgetPerPeerPerMinute < 0) throw new TypeError('Invalid peer storage fair-share configuration');
     this.identity = identity; this.store = store; this.maxChunkBytes = maxChunkBytes; this.partBytes = partBytes;
     if (abuseGuard !== null && typeof abuseGuard.reserve !== 'function') throw new TypeError('Invalid peer abuse guard');
     if (integrityGuard !== null && typeof integrityGuard.assertHealthy !== 'function') throw new TypeError('Invalid integrity guard');
     this.maxTransfers = maxTransfers; this.maxBufferedBytes = maxBufferedBytes; this.transferTtlMs = transferTtlMs; this.abuseGuard = abuseGuard; this.integrityGuard = integrityGuard; this.now = now;
+    this.maxTransfersPerPeer = maxTransfersPerPeer; this.maxBufferedBytesPerPeer = maxBufferedBytesPerPeer;
+    this.maxConcurrentGets = maxConcurrentGets; this.maxConcurrentGetsPerPeer = maxConcurrentGetsPerPeer;
+    this.getByteBudgetPerPeerPerMinute = getByteBudgetPerPeerPerMinute;
+    this.maxPendingGets = maxPendingGets; this.maxPendingGetsPerPeer = maxPendingGetsPerPeer;
     this.transfers = new Map(); this.bufferedBytes = 0; this.pendingGets = new Map(); this.cancelledGets = new Map();
+    this.activeGets = 0; this.activeGetsByPeer = new Map(); this.getBudgets = new Map();
     this.removeQuarantineListener = typeof integrityGuard?.addQuarantineListener === 'function'
       ? integrityGuard.addQuarantineListener(report => this.#enterQuarantine(report?.reason ?? 'Zion integrity quarantine'))
       : null;
@@ -374,20 +411,93 @@ export class PeerStorageService {
     await this.#assertIntegrity();
     this.#prune();
     if (payload.type === 'STORE_CHUNK') return this.#acceptPart(nodeId, payload, socket, transport, false);
-    if (payload.type === 'GET_CHUNK') {
-      if (!SHA256.test(payload.chunkId ?? '') || !TRANSFER_ID.test(payload.requestId ?? '')) throw new Error('Invalid chunk request');
+    if (payload.type === 'GET_CHUNK') return this.#serveGet(nodeId, payload, socket, transport);
+    if (payload.type === 'CHUNK_DATA') return this.#acceptPart(nodeId, payload, socket, transport, true);
+    throw new Error('Unsupported storage operation');
+  }
+  // Token bucket per peer for served GET bytes. Refill is continuous; a clock
+  // rollback grants nothing. The peer table is bounded and fails closed when
+  // full of peers that still hold a deficit, like the other admission guards.
+  #chargeGetBudget(nodeId, bytes) {
+    if (this.getByteBudgetPerPeerPerMinute === 0) return true;
+    const capacity = Math.max(this.getByteBudgetPerPeerPerMinute, this.maxChunkBytes);
+    const now = this.now();
+    let bucket = this.getBudgets.get(nodeId);
+    if (!bucket) {
+      if (this.getBudgets.size >= 10_000) {
+        for (const [peer, entry] of this.getBudgets) {
+          const refilled = Math.min(capacity, entry.tokens + Math.max(0, now - entry.at) * this.getByteBudgetPerPeerPerMinute / 60_000);
+          if (refilled >= capacity) this.getBudgets.delete(peer);
+        }
+        if (this.getBudgets.size >= 10_000) return false;
+      }
+      bucket = { tokens: capacity, at: now };
+      this.getBudgets.set(nodeId, bucket);
+    }
+    bucket.tokens = Math.min(capacity, bucket.tokens + Math.max(0, now - bucket.at) * this.getByteBudgetPerPeerPerMinute / 60_000);
+    bucket.at = Math.max(bucket.at, now);
+    if (bucket.tokens < bytes) return false;
+    bucket.tokens -= bytes;
+    return true;
+  }
+  #refundGetBudget(nodeId, bytes) {
+    if (this.getByteBudgetPerPeerPerMinute === 0 || bytes <= 0) return;
+    const bucket = this.getBudgets.get(nodeId);
+    if (!bucket) return;
+    const capacity = Math.max(this.getByteBudgetPerPeerPerMinute, this.maxChunkBytes);
+    bucket.tokens = Math.min(capacity, bucket.tokens + bytes);
+  }
+
+  async #serveGet(nodeId, payload, socket, transport) {
+    if (!SHA256.test(nodeId ?? '') || !SHA256.test(payload.chunkId ?? '') || !TRANSFER_ID.test(payload.requestId ?? '')) throw new Error('Invalid chunk request');
+    // Reserve read concurrency synchronously, before any await, so a burst of
+    // GET frames cannot each allocate a max-size chunk buffer at once.
+    if (this.activeGets >= this.maxConcurrentGets || (this.activeGetsByPeer.get(nodeId) ?? 0) >= this.maxConcurrentGetsPerPeer) {
+      const error = new Error('Chunk read capacity exceeded'); error.code = 'REA_GET_CAPACITY_EXCEEDED'; throw error;
+    }
+    this.activeGets++; this.activeGetsByPeer.set(nodeId, (this.activeGetsByPeer.get(nodeId) ?? 0) + 1);
+    let charged = 0; let sending = false;
+    try {
+      // Charge the byte budget before reading when the store can report the
+      // size; adapters without chunkSize are charged a full max-size chunk
+      // up front and refunded the difference, so the budget still bounds
+      // bytes actually sent.
+      let estimate = this.maxChunkBytes;
+      if (typeof this.store.chunkSize === 'function') estimate = await this.store.chunkSize(payload.chunkId);
+      if (!Number.isSafeInteger(estimate) || estimate < 33 || estimate > this.maxChunkBytes) throw new Error('Invalid stored replica file');
+      if (!this.#chargeGetBudget(nodeId, estimate)) {
+        const error = new Error('Chunk read byte budget exceeded for peer'); error.code = 'REA_GET_BUDGET_EXCEEDED'; throw error;
+      }
+      charged = estimate;
       const bytes = await this.store.get(payload.chunkId);
+      if (!Buffer.isBuffer(bytes) || bytes.length < 33 || bytes.length > this.maxChunkBytes) throw new Error('Invalid stored replica file');
+      if (bytes.length > charged) {
+        if (!this.#chargeGetBudget(nodeId, bytes.length - charged)) {
+          const error = new Error('Chunk read byte budget exceeded for peer'); error.code = 'REA_GET_BUDGET_EXCEEDED'; throw error;
+        }
+        charged = bytes.length;
+      } else if (bytes.length < charged) {
+        this.#refundGetBudget(nodeId, charged - bytes.length); charged = bytes.length;
+      }
       const transferId = randomBytes(16).toString('hex');
       const partCount = Math.ceil(bytes.length / this.partBytes);
+      sending = true;
       for (let partIndex = 0; partIndex < partCount; partIndex++) {
         transport.send(socket, { type: 'CHUNK_DATA', transferId, requestId: payload.requestId, chunkId: payload.chunkId, totalBytes: bytes.length,
           partIndex, partCount, data: bytes.subarray(partIndex * this.partBytes, (partIndex + 1) * this.partBytes).toString('base64') });
       }
-      return;
+    } catch (error) {
+      // Nothing (or, once sending started, only part) left the node: refund
+      // only when no frame was handed to the transport.
+      if (!sending) this.#refundGetBudget(nodeId, charged);
+      throw error;
+    } finally {
+      this.activeGets--;
+      const remaining = (this.activeGetsByPeer.get(nodeId) ?? 1) - 1;
+      if (remaining <= 0) this.activeGetsByPeer.delete(nodeId); else this.activeGetsByPeer.set(nodeId, remaining);
     }
-    if (payload.type === 'CHUNK_DATA') return this.#acceptPart(nodeId, payload, socket, transport, true);
-    throw new Error('Unsupported storage operation');
   }
+
   async #acceptPart(nodeId, payload, socket, transport, response) {
     const expectedType = response ? 'CHUNK_DATA' : 'STORE_CHUNK';
     if (payload.type !== expectedType || !TRANSFER_ID.test(payload.transferId ?? '') || !SHA256.test(payload.chunkId ?? '') ||
@@ -411,6 +521,14 @@ export class PeerStorageService {
     let transfer = this.transfers.get(transferKey);
     if (!transfer) {
       if (this.transfers.size >= this.maxTransfers || this.bufferedBytes + payload.totalBytes > this.maxBufferedBytes) throw new Error('Transfer capacity exceeded');
+      // Fair-share: one peer holding partial transfers until the TTL must not
+      // starve the rest. The transfers map is globally bounded, so counting
+      // this peer's share by scan cannot drift from prune/quarantine state.
+      let peerTransfers = 0; let peerBytes = 0;
+      for (const held of this.transfers.values()) if (held.nodeId === nodeId) { peerTransfers++; peerBytes += held.totalBytes; }
+      if (peerTransfers >= this.maxTransfersPerPeer || peerBytes + payload.totalBytes > this.maxBufferedBytesPerPeer) {
+        const error = new Error('Per-peer transfer capacity exceeded'); error.code = 'REA_PEER_TRANSFER_CAPACITY'; throw error;
+      }
       if (payload.partCount !== Math.ceil(payload.totalBytes / this.partBytes)) throw new Error('Inconsistent chunk segmentation');
       if (!response) {
         const req = payload.request;
@@ -583,6 +701,14 @@ export class PeerStorageService {
     const requestId = randomBytes(16).toString('hex');
     const key = `${peerNodeId}:${requestId}`;
     return new Promise((outerResolve, outerReject) => {
+      // Bound outstanding client-side requests (B4) at registration time, so
+      // concurrent callers cannot race past the check during integrity awaits.
+      let peerPending = 0;
+      for (const pendingKey of this.pendingGets.keys()) if (pendingKey.startsWith(`${peerNodeId}:`)) peerPending++;
+      if (this.pendingGets.size >= this.maxPendingGets || peerPending >= this.maxPendingGetsPerPeer) {
+        const error = new Error('Pending chunk fetch capacity exceeded'); error.code = 'REA_PENDING_GET_CAPACITY';
+        outerReject(error); return;
+      }
       // Fail as soon as the peer connection closes (rate limit, quarantine, remote exit) instead of
       // waiting for the full timeout; listeners are always removed when the request settles.
       const cleanup = () => {

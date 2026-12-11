@@ -19,8 +19,16 @@ const validCap = value => value === undefined || (Number.isSafeInteger(value) &&
  * Resolves with an array of Buffers in the same order as `chunks`, or rejects with an AggregateError listing
  * every chunk that no peer could supply.
  */
-export async function fetchChunksParallel({ transport, storageService, peers, chunks, concurrencyPerPeer = 2, timeoutMs = 10_000, signal } = {}) {
+export async function fetchChunksParallel({ transport, storageService, peers, chunks, concurrencyPerPeer = 2, timeoutMs = 10_000, signal,
+  // Caller-input ceilings (B4): a manifest or peer list from an untrusted
+  // source must not turn into unbounded workers, queue scans or result
+  // buffers. Owners fetching larger files raise maxChunks explicitly.
+  maxChunks = 10_000, maxPeers = 256, maxWorkers = 64 } = {}) {
   if (!transport || typeof transport.send !== 'function' || !storageService || typeof storageService.fetchChunk !== 'function' || !Array.isArray(peers) || !Array.isArray(chunks) ||
+    !Number.isSafeInteger(maxChunks) || maxChunks < 1 || maxChunks > 100_000 ||
+    !Number.isSafeInteger(maxPeers) || maxPeers < 1 || maxPeers > 4096 ||
+    !Number.isSafeInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 1024 ||
+    chunks.length > maxChunks || peers.length > maxPeers ||
     !Number.isSafeInteger(concurrencyPerPeer) || concurrencyPerPeer < 1 || concurrencyPerPeer > 16 ||
     !Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 120_000 ||
     !validCap(storageService.maxTransfers) || !validCap(storageService.maxBufferedBytes) || !validCap(storageService.maxChunkBytes) ||
@@ -30,9 +38,19 @@ export async function fetchChunksParallel({ transport, storageService, peers, ch
       if (typeof entry === 'string') return !SHA256.test(entry);
       if (!entry || typeof entry !== 'object' || !SHA256.test(entry.chunkId ?? '')) return true;
       return entry.peerIds !== undefined &&
-        (!Array.isArray(entry.peerIds) || entry.peerIds.some(peerId => typeof peerId !== 'string' || !SHA256.test(peerId)));
+        (!Array.isArray(entry.peerIds) || entry.peerIds.length > maxPeers ||
+          entry.peerIds.some(peerId => typeof peerId !== 'string' || !SHA256.test(peerId)));
     })) throw new TypeError('Invalid parallel fetch request');
-  const wanted = chunks.map(entry => typeof entry === 'string' ? { chunkId: entry, peerIds: null } : { chunkId: entry.chunkId, peerIds: entry.peerIds === undefined ? null : new Set(entry.peerIds) });
+  const wantedByKey = new Map();
+  chunks.forEach((entry, index) => {
+    const chunkId = typeof entry === 'string' ? entry : entry.chunkId;
+    const peerIds = typeof entry === 'string' || entry.peerIds === undefined ? null : new Set(entry.peerIds);
+    const key = `${chunkId}|${peerIds === null ? '*' : [...peerIds].sort().join(',')}`;
+    const existing = wantedByKey.get(key);
+    if (existing) existing.indices.push(index);
+    else wantedByKey.set(key, { chunkId, peerIds, indices: [index] });
+  });
+  const wanted = [...wantedByKey.values()];
   const seen = new Set();
   const usable = peers.filter(peer => {
     const ok = peer && typeof peer.nodeId === 'string' && SHA256.test(peer.nodeId) && peer.nodeId !== storageService.identity?.nodeId &&
@@ -74,7 +92,7 @@ export async function fetchChunksParallel({ transport, storageService, peers, ch
         const envelope = await storageService.fetchChunk(transport, peer.socket, peer.nodeId, item.chunkId, { timeoutMs, signal });
         if (!Buffer.isBuffer(envelope)) throw new TypeError('Fetched chunk is not a Buffer');
         if (createHash('sha256').update(envelope).digest('hex') !== item.chunkId) throw new Error('Fetched chunk digest mismatch');
-        results[item.index] = envelope;
+        for (const index of wanted[item.index].indices) results[index] = index === wanted[item.index].indices[0] ? envelope : Buffer.from(envelope);
       } catch (error) {
         triedBy[item.index].add(peer.nodeId);
         if (candidatesFor(item).every(candidate => triedBy[item.index].has(candidate.nodeId))) failed.set(item.index, error);
@@ -83,15 +101,19 @@ export async function fetchChunksParallel({ transport, storageService, peers, ch
     }
   };
   // At least one worker per peer so a requeued chunk can be retried elsewhere,
-  // but never more workers per peer than there are chunks to fetch.
-  const workersPerPeer = Math.max(1, Math.min(concurrencyPerPeer, chunks.length));
+  // but never more workers per peer than there are chunks to fetch, and never
+  // more than maxWorkers in total. Workers are dealt round-robin so the cap
+  // does not starve peers later in the list.
+  const workersPerPeer = Math.max(1, Math.min(concurrencyPerPeer, wanted.length));
+  const workerCount = Math.min(usable.length * workersPerPeer, maxWorkers);
   const workers = [];
-  for (const peer of usable) for (let slot = 0; slot < workersPerPeer; slot++) workers.push(worker(peer));
+  for (let slot = 0; slot < workerCount; slot++) workers.push(worker(usable[slot % usable.length]));
   await Promise.all(workers);
   if (signal?.aborted) throw Object.assign(new Error('Parallel chunk fetch aborted'), { name: 'AbortError' });
-  const missing = wanted.map((entry, index) => ({ ...entry, index })).filter(item => results[item.index] === undefined);
+  const missing = wanted.map((entry, index) => ({ ...entry, index })).filter(item => results[item.indices[0]] === undefined);
   if (missing.length) {
-    throw new AggregateError(missing.map(item => failed.get(item.index) ?? new Error('No usable peer could supply the chunk')), `Could not fetch ${missing.length} chunk(s) from any peer`);
+    const missingCount = missing.reduce((sum, item) => sum + item.indices.length, 0);
+    throw new AggregateError(missing.map(item => failed.get(item.index) ?? new Error('No usable peer could supply the chunk')), `Could not fetch ${missingCount} chunk(s) from any peer`);
   }
   return results;
 }

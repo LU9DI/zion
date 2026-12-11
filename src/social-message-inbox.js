@@ -1,4 +1,5 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { readBoundedFile } from './bounded-file-read.js';
 import { dirname, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
@@ -54,9 +55,13 @@ export class SocialMessageInbox {
     if (this.#loaded) return this;
     await mkdir(dirname(this.filePath), { recursive: true });
     try {
-      const raw = await readFile(this.filePath, 'utf8');
+      // The persisted form is bounded by maxBytes on write; enforce the same
+      // ceiling before parsing on load (B5), and cap the record count before
+      // validating entries.
+      const raw = (await readBoundedFile(this.filePath, this.maxBytes, { noFollow: false })).toString('utf8');
       const parsed = JSON.parse(raw);
       if (!parsed || parsed.schema !== 1 || !Array.isArray(parsed.records)) throw new Error('invalid inbox store schema');
+      if (parsed.records.length > this.maxMessages) throw new Error('inbox record limit exceeded');
       const now = this.now();
       for (const record of parsed.records) {
         if (!record || typeof record !== 'object' || !Number.isSafeInteger(record.queuedAt) || !record.envelope) throw new Error('invalid inbox record');

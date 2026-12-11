@@ -34,3 +34,26 @@ test('official operation validator validates signed receipt payload shape', () =
   assert.equal(validateProtocolOperation(valid, { genesis }).ok, true);
   assert.equal(validateProtocolOperation({ ...valid, storedBytes: -1 }, { genesis }).reason, 'invalid-store-receipt');
 });
+
+test('B8: MANIFEST requires the closed signed-manifest schema, not any object', async () => {
+  const { createNodeIdentity } = await import('../src/peer-security.js');
+  const { createSignedManifest } = await import('../src/signed-manifest.js');
+  const identity = createNodeIdentity();
+  const manifest = createSignedManifest(identity, [
+    { id: 'a'.repeat(64), bytes: 100 },
+    { id: 'b'.repeat(64), bytes: 50 }
+  ]);
+  assert.equal(validateProtocolOperation({ type: 'MANIFEST', manifest }, { genesis }).ok, true);
+  // Opaque/extra/missing fields are refused.
+  assert.equal(validateProtocolOperation({ type: 'MANIFEST', manifest: { anything: true } }, { genesis }).ok, false);
+  assert.equal(validateProtocolOperation({ type: 'MANIFEST', manifest: { ...manifest, injected: 1 } }, { genesis }).ok, false);
+  assert.equal(validateProtocolOperation({ type: 'MANIFEST', manifest, extra: 1 }, { genesis }).ok, false);
+  const { signature, ...unsigned } = manifest;
+  assert.equal(validateProtocolOperation({ type: 'MANIFEST', manifest: unsigned }, { genesis }).ok, false);
+  // Size accounting and chunk descriptors are checked.
+  assert.equal(validateProtocolOperation({ type: 'MANIFEST', manifest: { ...manifest, totalBytes: 999 } }, { genesis }).reason, 'invalid-manifest-size');
+  assert.equal(validateProtocolOperation({ type: 'MANIFEST', manifest: { ...manifest, chunks: [manifest.chunks[0], manifest.chunks[0]], totalBytes: 200 } }, { genesis }).reason, 'invalid-manifest-chunk');
+  assert.equal(validateProtocolOperation({ type: 'MANIFEST', manifest: { ...manifest, chunks: [{ id: 'a'.repeat(64), bytes: 100, path: '/etc/passwd' }, manifest.chunks[1]] } }, { genesis }).reason, 'invalid-manifest-chunk');
+  assert.equal(validateProtocolOperation({ type: 'MANIFEST', manifest: { ...manifest, signature: 'not base64!' } }, { genesis }).ok, false);
+  assert.equal(validateProtocolOperation({ type: 'MANIFEST', manifest: { ...manifest, createdAt: Date.now() + 10 * 60_000 } }, { genesis }).ok, false);
+});
