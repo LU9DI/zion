@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve, basename } from 'node:path';
 import { readBoundedFileSync } from './bounded-file-read.js';
+import { validStorageChallengeShape } from './storage-challenge.js';
 const VERSION = 1;
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -10,6 +11,45 @@ const emptyState = () => ({ pending: [], consumed: [] });
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
   Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+const CHALLENGE_ID = /^[a-f0-9]{32}$/;
+const NODE_ID = /^[a-f0-9]{64}$/;
+const MAX_PENDING = 1_000_000;
+const MAX_CONSUMED = 10_000_000;
+
+// One closed schema for both directions, mirroring what StorageAuditSessions
+// accepts on restart: save() must never persist a snapshot that load() (or
+// the sessions constructor) would reject as corrupt, or a single bad write
+// bricks the anti-replay state instead of failing at the write.
+function validState(state) {
+  if (!exactFields(state, ['pending', 'consumed']) ||
+      !Array.isArray(state.pending) || state.pending.length > MAX_PENDING ||
+      !Array.isArray(state.consumed) || state.consumed.length > MAX_CONSUMED) return false;
+  const pendingIds = new Set();
+  for (const item of state.pending) {
+    if (!exactFields(item, ['id', 'peerNodeId', 'issuedAt', 'expiresAt', 'challenge']) ||
+        typeof item.id !== 'string' || !CHALLENGE_ID.test(item.id) || pendingIds.has(item.id) ||
+        typeof item.peerNodeId !== 'string' || !NODE_ID.test(item.peerNodeId) ||
+        !Number.isSafeInteger(item.issuedAt) || !Number.isSafeInteger(item.expiresAt) ||
+        !validStorageChallengeShape(item.challenge) || item.challenge.challengeId !== item.id) return false;
+    pendingIds.add(item.id);
+  }
+  const consumedIds = new Set();
+  for (const item of state.consumed) {
+    if (!Array.isArray(item) || item.length !== 2 ||
+        typeof item[0] !== 'string' || !CHALLENGE_ID.test(item[0]) ||
+        consumedIds.has(item[0]) || pendingIds.has(item[0]) ||
+        !Number.isSafeInteger(item[1])) return false;
+    consumedIds.add(item[0]);
+  }
+  return true;
+}
+const normalize = state => ({
+  pending: state.pending.map(item => ({
+    id: item.id, peerNodeId: item.peerNodeId, issuedAt: item.issuedAt, expiresAt: item.expiresAt,
+    challenge: { ...item.challenge, indices: [...item.challenge.indices] },
+  })),
+  consumed: state.consumed.map(item => [item[0], item[1]]),
+});
 
 
 /** Atomic, fsync-backed snapshots for a single local auditor process. */
@@ -31,17 +71,16 @@ export class FileStorageAuditStateStore {
     try { parsed = JSON.parse(bytes.toString('utf8')); }
     catch { throw Object.assign(new Error('Audit state snapshot is not valid JSON'), { code: 'ZION_AUDIT_STATE_CORRUPT' }); }
     if (!exactFields(parsed, ['version', 'state', 'checksum']) || parsed.version !== VERSION ||
-        !exactFields(parsed.state, ['pending', 'consumed']) || !Array.isArray(parsed.state.pending) ||
-        parsed.state.pending.length > 1_000_000 || !Array.isArray(parsed.state.consumed) ||
-        parsed.state.consumed.length > 10_000_000 ||
+        !validState(parsed.state) ||
         typeof parsed.checksum !== 'string' || hash(payloadFor(parsed.state)) !== parsed.checksum) {
       throw Object.assign(new Error('Audit state snapshot failed integrity validation'), { code: 'ZION_AUDIT_STATE_CORRUPT' });
     }
-    return { pending: parsed.state.pending, consumed: parsed.state.consumed };
+    return normalize(parsed.state);
   }
   save(state) {
-    if (!exactFields(state, ['pending', 'consumed']) || !Array.isArray(state.pending) || !Array.isArray(state.consumed)) throw new TypeError('Invalid audit state');
-    const bytes = Buffer.from(JSON.stringify({ version: VERSION, state, checksum: hash(payloadFor(state)) }) + '\n');
+    if (!validState(state)) throw new TypeError('Invalid audit state');
+    const normalized = normalize(state);
+    const bytes = Buffer.from(JSON.stringify({ version: VERSION, state: normalized, checksum: hash(payloadFor(normalized)) }) + '\n');
     if (bytes.length > this.maxBytes) throw Object.assign(new Error('Audit state snapshot exceeds configured limit'), { code: 'ZION_AUDIT_STATE_TOO_LARGE' });
     const dir = dirname(this.path);
     mkdirSync(dir, { recursive: true, mode: 0o700 });

@@ -13,7 +13,9 @@ function fixture(t) {
 test('durable audit state round-trips through an atomic snapshot', t => {
   const path = fixture(t), store = new FileStorageAuditStateStore(path);
   assert.deepEqual(store.load(), { pending:[], consumed:[] });
-  const state = { pending:[{ id:'a'.repeat(32), peerNodeId:'b'.repeat(64), expiresAt:123 }], consumed:[['c'.repeat(32),456]] };
+  const state = { pending:[{ id:'a'.repeat(32), peerNodeId:'b'.repeat(64), issuedAt:100, expiresAt:123,
+    challenge:{ version:1, challengeId:'a'.repeat(32), root:'d'.repeat(64), byteLength:512, leafSize:512, leafCount:1, indices:[0] } }],
+    consumed:[['c'.repeat(32),456]] };
   store.save(state);
   assert.deepEqual(new FileStorageAuditStateStore(path).load(), state);
 });
@@ -25,8 +27,31 @@ test('rejects corrupted snapshots instead of silently resetting replay state', t
 });
 test('rejects oversized snapshots on read and write', t => {
   const path = fixture(t), store = new FileStorageAuditStateStore(path, { maxBytes:1024 });
-  assert.throws(() => store.save({ pending:[{ data:'x'.repeat(2000) }], consumed:[] }), { code:'ZION_AUDIT_STATE_TOO_LARGE' });
+  const many = Array.from({ length:40 }, (_, i) => [i.toString(16).padStart(32, '0'), 456]);
+  assert.throws(() => store.save({ pending:[], consumed:many }), { code:'ZION_AUDIT_STATE_TOO_LARGE' });
   mkdirSync(dirname(path), { recursive:true });
   writeFileSync(path, 'x'.repeat(1025));
   assert.throws(() => store.load(), { code:'ZION_AUDIT_STATE_TOO_LARGE' });
+});
+
+test('save rejects state that load or restart would reject as corrupt', t => {
+  const path = fixture(t), store = new FileStorageAuditStateStore(path);
+  const good = { pending:[], consumed:[['c'.repeat(32),456]] };
+  store.save(good);
+  const challenge = { version:1, challengeId:'a'.repeat(32), root:'d'.repeat(64), byteLength:512, leafSize:512, leafCount:1, indices:[0] };
+  const pending = { id:'a'.repeat(32), peerNodeId:'b'.repeat(64), issuedAt:100, expiresAt:123, challenge };
+  // Reproduced before the fix: each of these persisted successfully and then
+  // bricked the anti-replay state on the next load/restart.
+  const invalid = [
+    { pending:Array(1_000_001).fill(null), consumed:[] },
+    { pending:[], consumed:[['c'.repeat(32),1],['c'.repeat(32),2]] },
+    { pending:[pending], consumed:[['a'.repeat(32),456]] },
+    { pending:[{ ...pending, admin:true }], consumed:[] },
+    { pending:[{ ...pending, challenge:{ ...challenge, challengeId:'e'.repeat(32) } }], consumed:[] },
+    { pending:[{ ...pending, challenge:{ ...challenge, indices:[1] } }], consumed:[] },
+    { pending:[], consumed:[['not-an-id',456]] },
+    { pending:[], consumed:[['c'.repeat(32), Number.NaN]] },
+  ];
+  for (const state of invalid) assert.throws(() => store.save(state), TypeError);
+  assert.deepEqual(store.load(), good);
 });

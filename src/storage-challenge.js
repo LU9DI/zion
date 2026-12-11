@@ -23,6 +23,8 @@ function validChallengeShape(challenge) {
     new Set(challenge.indices).size === challenge.indices.length &&
     challenge.indices.every(index => Number.isSafeInteger(index) && index >= 0 && index < challenge.leafCount);
 }
+/** Closed v1 challenge shape, shared by wire verification and durable audit state. */
+export function validStorageChallengeShape(challenge) { return validChallengeShape(challenge); }
 const sha = b => createHash('sha256').update(b).digest();
 const hex = b => b.toString('hex');
 const leafHash = (index, bytes) => sha(Buffer.concat([Buffer.from([0]), Buffer.from(String(index)), Buffer.from([0]), bytes]));
