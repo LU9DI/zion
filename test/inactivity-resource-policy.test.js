@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { InactivityResourcePolicy } from '../src/inactivity-resource-policy.js';
@@ -91,4 +91,39 @@ test('reduces capacity only after migration is independently reflected in usage'
   assert.equal(result.status, 'capacity-reduced');
   assert.equal(f.offered, 500);
   assert.equal(result.dataDeleted, false);
+});
+
+test('refuses a bad initial clock instead of persisting state its restart would reject', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'zion-inactivity-clock-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const statePath = join(dir, 'policy.json');
+  const config = now => ({ statePath, now, getCapacity: async () => 1000, getUsage: async () => 200 });
+  // Clock before the epoch (or fractional/NaN): lastActivityAt would fail
+  // the load schema, bricking the policy on the next restart once a later
+  // transition persisted it. Construction must fail instead, writing nothing.
+  for (const now of [() => -1, () => 10 * DAY + 0.5, () => Number.NaN]) {
+    assert.throws(() => new InactivityResourcePolicy(config(now)), /Invalid inactivity clock timestamp/);
+    assert.equal(existsSync(statePath), false);
+  }
+  // A healthy clock still starts, persists and survives recreation.
+  const policy = new InactivityResourcePolicy(config(() => 10 * DAY));
+  await policy.markActivity(10 * DAY);
+  const restored = new InactivityResourcePolicy(config(() => 10 * DAY));
+  assert.equal(restored.snapshot().lastActivityAt, 10 * DAY);
+});
+
+test('refuses to persist invalid state before any pause side effect', async t => {
+  const f = fixture(t);
+  f.now += DAY;
+  await f.policy.evaluate(); // persists pauseWarningSent
+  f.policy.state.pauseWarningSent = 'yes'; // corrupt in-memory state
+  f.now += DAY; // pause deadline
+  await assert.rejects(f.policy.evaluate(), /Refusing to persist invalid inactivity state/);
+  assert.deepEqual(f.calls, []); // pause callback never ran
+  // Previous snapshot untouched: restart loads the last good state.
+  const restored = new InactivityResourcePolicy({ statePath: f.policy.statePath, now: () => f.now,
+    options: { warningBeforePauseMs: DAY, pauseAfterMs: 2 * DAY, reductionNoticeBeforeMs: DAY, reduceAfterMs: 4 * DAY, reductionFactor: 0.5 },
+    getCapacity: async () => 1000, getUsage: async () => 200 });
+  assert.equal(restored.snapshot().pauseWarningSent, true);
+  assert.equal(restored.snapshot().pauseApplied, false);
 });

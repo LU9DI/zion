@@ -12,6 +12,22 @@ const defaults = Object.freeze({
   reductionFactor: 0.5,
 });
 
+// One closed schema for both directions (AUDIT_CURRENT_ZION P2-17): the
+// initial state and #save must never produce a snapshot #load would reject
+// as corrupt on restart, or one bad clock (e.g. before the epoch stamping
+// lastActivityAt) bricks the policy instead of failing at construction/write.
+const MAX_STATE_BYTES = 4096;
+const STATE_FIELDS = ['version', 'lastActivityAt', 'pauseWarningSent', 'pauseApplied', 'reductionNoticeSent', 'capacityReduced', 'reductionPending', 'originalCapacityBytes'];
+function validInactivityState(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === STATE_FIELDS.length &&
+    STATE_FIELDS.every(k => Object.hasOwn(value, k)) &&
+    value.version === 1 && Number.isSafeInteger(value.lastActivityAt) && value.lastActivityAt >= 0 &&
+    ['pauseWarningSent', 'pauseApplied', 'reductionNoticeSent', 'capacityReduced', 'reductionPending'].every(k => typeof value[k] === 'boolean') &&
+    (value.originalCapacityBytes === null ||
+      (Number.isSafeInteger(value.originalCapacityBytes) && value.originalCapacityBytes >= 0));
+}
+
 function validateOptions(options) {
   const out = { ...defaults, ...options };
   for (const key of ['warningBeforePauseMs', 'pauseAfterMs', 'reductionNoticeBeforeMs', 'reduceAfterMs']) {
@@ -62,6 +78,9 @@ export class InactivityResourcePolicy {
   }
 
   async evaluate(at = this.now()) {
+    // Refuse before any notification/pause/capacity callback runs, rather
+    // than after a side effect whose state transition cannot be persisted.
+    if (!validInactivityState(this.state)) throw new Error('Refusing to persist invalid inactivity state');
     if (!Number.isSafeInteger(at) || at < this.state.lastActivityAt) throw new TypeError('Invalid evaluation timestamp');
     const idleMs = at - this.state.lastActivityAt;
     // Each evaluation uses one immutable options snapshot even if settings are
@@ -139,31 +158,35 @@ export class InactivityResourcePolicy {
     let stat;
     try { stat = lstatSync(this.statePath); }
     catch (error) {
-      if (error?.code === 'ENOENT') return { version: 1, lastActivityAt: this.now(), pauseWarningSent: false, pauseApplied: false, reductionNoticeSent: false, capacityReduced: false, reductionPending: false, originalCapacityBytes: null };
+      if (error?.code === 'ENOENT') {
+        const initial = { version: 1, lastActivityAt: this.now(), pauseWarningSent: false, pauseApplied: false, reductionNoticeSent: false, capacityReduced: false, reductionPending: false, originalCapacityBytes: null };
+        if (!validInactivityState(initial)) throw new TypeError('Invalid inactivity clock timestamp');
+        return initial;
+      }
       throw error;
     }
     if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Inactivity state must be a regular non-symlink file');
-    if (stat.size > 4096) throw new Error('Invalid persisted inactivity state');
-    const value = JSON.parse(readBoundedFileSync(this.statePath, 4096).toString('utf8'));
-    if (!value || typeof value !== 'object' || Array.isArray(value) ||
-      Object.keys(value).length !== 8 ||
-      !['version', 'lastActivityAt', 'pauseWarningSent', 'pauseApplied', 'reductionNoticeSent', 'capacityReduced', 'reductionPending', 'originalCapacityBytes'].every(k => Object.hasOwn(value, k)) ||
-      value.version !== 1 || !Number.isSafeInteger(value.lastActivityAt) || value.lastActivityAt < 0 ||
-      ['pauseWarningSent', 'pauseApplied', 'reductionNoticeSent', 'capacityReduced', 'reductionPending'].some(k => typeof value[k] !== 'boolean') ||
-      !(value.originalCapacityBytes === null || (Number.isSafeInteger(value.originalCapacityBytes) && value.originalCapacityBytes >= 0))) {
-      throw new Error('Invalid persisted inactivity state');
-    }
+    if (stat.size > MAX_STATE_BYTES) throw new Error('Invalid persisted inactivity state');
+    const value = JSON.parse(readBoundedFileSync(this.statePath, MAX_STATE_BYTES).toString('utf8'));
+    if (!validInactivityState(value)) throw new Error('Invalid persisted inactivity state');
     return value;
   }
 
   #save() {
+    // Fail at the write, leaving the previous snapshot untouched, rather
+    // than persisting state the next restart would refuse as corrupt.
+    if (!validInactivityState(this.state)) throw new Error('Refusing to persist invalid inactivity state');
+    const serialized = `${JSON.stringify(this.state)}\n`;
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_STATE_BYTES) {
+      throw new Error('Refusing to persist oversized inactivity state');
+    }
     const directory = dirname(this.statePath);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const temp = `${this.statePath}.${randomUUID()}.tmp`;
     let fd;
     try {
       fd = openSync(temp, 'wx', 0o600);
-      writeFileSync(fd, `${JSON.stringify(this.state)}\n`, 'utf8');
+      writeFileSync(fd, serialized, 'utf8');
       fsyncSync(fd); closeSync(fd); fd = undefined; renameSync(temp, this.statePath);
     } catch (error) {
       if (fd !== undefined) { try { closeSync(fd); } catch {} }
