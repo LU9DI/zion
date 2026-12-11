@@ -180,3 +180,47 @@ test('seeded mutations of a social envelope never verify or decrypt', () => {
     }), Error, `round ${round} ${field}`);
   }
 });
+
+// Next step 4 (partial): replay state must survive a restart inside the TTL
+// window when the caller persists the snapshot. Reproduced before fixing:
+// no snapshot/restore existed (a restarted guard re-accepted the same
+// envelope), and the joined `senderId:id` key collided for distinct pairs
+// such as ('a:b','c') and ('a','b:c').
+test('replay guard snapshot/restore keeps duplicates rejected across restart', () => {
+  let now = 1_000;
+  const guard = new SocialMessageReplayGuard({ maxEntries: 10, ttlMs: 60_000, now: () => now });
+  assert.equal(guard.accept({ senderId: 'a:b', id: 'c' }), true);
+  assert.equal(guard.accept({ senderId: 'a', id: 'b:c' }), true);
+  const state = JSON.parse(JSON.stringify(guard.snapshot()));
+  const restarted = new SocialMessageReplayGuard({ maxEntries: 10, ttlMs: 60_000, now: () => now });
+  assert.equal(restarted.restore(state), 2);
+  assert.equal(restarted.accept({ senderId: 'a:b', id: 'c' }), false);
+  assert.equal(restarted.accept({ senderId: 'a', id: 'b:c' }), false);
+  assert.equal(restarted.accept({ senderId: 'a:b', id: 'd' }), true);
+  // Expired entries are dropped on snapshot and on restore.
+  now += 60_000;
+  assert.deepEqual(guard.snapshot().entries, []);
+  const late = new SocialMessageReplayGuard({ maxEntries: 10, ttlMs: 60_000, now: () => now });
+  assert.equal(late.restore(state), 0);
+  assert.equal(late.accept({ senderId: 'a:b', id: 'c' }), true);
+});
+
+test('replay guard restore fails closed on malformed snapshots', () => {
+  const now = 5_000;
+  const make = () => new SocialMessageReplayGuard({ maxEntries: 2, ttlMs: 60_000, now: () => now });
+  for (const bad of [
+    null, [], { version: 2, entries: [] }, { version: 1, entries: [], extra: true },
+    { version: 1, entries: [['alice', '1', now], ['alice', '1', now]] },
+    { version: 1, entries: [['alice', '1', now + 1]] },
+    { version: 1, entries: [['alice', '1', -1]] },
+    { version: 1, entries: [['', '1', now]] },
+    { version: 1, entries: [['alice', 'x'.repeat(129), now]] },
+    { version: 1, entries: [['alice', '1']] },
+    { version: 1, entries: [['a', '1', now], ['b', '2', now], ['c', '3', now]] },
+  ]) {
+    assert.throws(() => make().restore(bad), /Invalid replay guard snapshot/);
+  }
+  const used = make();
+  used.accept({ senderId: 'alice', id: '1' });
+  assert.throws(() => used.restore({ version: 1, entries: [] }), /empty guard/);
+});

@@ -249,9 +249,16 @@ export function decryptSocialMessage({
   }
 }
 
-/** In-memory replay filter. Persist its state only in a trusted, bounded store. */
+/**
+ * Bounded replay filter with a serialisable snapshot, so a caller that owns
+ * process lifecycle can persist replay state across a restart inside the
+ * TTL window instead of silently reopening it
+ * (docs/SOCIAL_MESSAGING_PROTOCOL.md next step 4, partial: the guard itself
+ * does no I/O, and transactional persistence remains the caller's job).
+ * Entries carry only sender/message IDs and seen-at times, never payloads.
+ */
 export class SocialMessageReplayGuard {
-  #seen = new Map();
+  #seen = new Map(); // JSON [senderId, id] -> seenAt; unambiguous even when IDs contain ':'
   constructor({ maxEntries = 10_000, ttlMs = 7 * 24 * 60 * 60 * 1000, now = () => Date.now() } = {}) {
     if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) throw new TypeError('maxEntries must be a positive safe integer');
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1) throw new TypeError('ttlMs must be a positive safe integer');
@@ -259,16 +266,56 @@ export class SocialMessageReplayGuard {
     this.ttlMs = ttlMs;
     this.now = now;
   }
+  #prune(now) {
+    for (const [key, timestamp] of this.#seen) if (now - timestamp >= this.ttlMs) this.#seen.delete(key);
+  }
   accept(envelope) {
     requiredString(envelope?.id, 'envelope.id', 128);
     requiredString(envelope?.senderId, 'envelope.senderId');
     const now = this.now();
-    for (const [key, timestamp] of this.#seen) if (now - timestamp >= this.ttlMs) this.#seen.delete(key);
-    const key = `${envelope.senderId}:${envelope.id}`;
+    this.#prune(now);
+    const key = JSON.stringify([envelope.senderId, envelope.id]);
     if (this.#seen.has(key)) return false;
     this.#seen.set(key, now);
     while (this.#seen.size > this.maxEntries) this.#seen.delete(this.#seen.keys().next().value);
     return true;
+  }
+  /** Snapshot of unexpired entries as [senderId, id, seenAt] tuples. */
+  snapshot(now = this.now()) {
+    if (!Number.isSafeInteger(now) || now < 0) throw new RangeError('Invalid replay snapshot clock');
+    this.#prune(now);
+    const entries = [...this.#seen.entries()].map(([key, seenAt]) => {
+      const [senderId, id] = JSON.parse(key);
+      return Object.freeze([senderId, id, seenAt]);
+    });
+    return Object.freeze({ version: 1, entries: Object.freeze(entries) });
+  }
+  /**
+   * Restores a snapshot into an empty guard at startup. Fails closed on any
+   * malformed, duplicate, over-capacity or future-dated entry: a tampered
+   * state file must not pin the cache or extend replay windows.
+   * Already-expired entries are dropped. Returns the restored count.
+   */
+  restore(state, now = this.now()) {
+    if (this.#seen.size > 0) throw new Error('Replay guard restore requires an empty guard');
+    if (!Number.isSafeInteger(now) || now < 0 || !exactFields(state, ['version', 'entries']) ||
+        state.version !== 1 || !Array.isArray(state.entries) || state.entries.length > this.maxEntries) {
+      throw new TypeError('Invalid replay guard snapshot');
+    }
+    const restored = new Map();
+    for (const entry of state.entries) {
+      if (!Array.isArray(entry) || entry.length !== 3 ||
+          typeof entry[0] !== 'string' || entry[0].length === 0 || entry[0].length > MAX_ID_LENGTH ||
+          typeof entry[1] !== 'string' || entry[1].length === 0 || entry[1].length > 128 ||
+          !Number.isSafeInteger(entry[2]) || entry[2] < 0 || entry[2] > now) {
+        throw new TypeError('Invalid replay guard snapshot entry');
+      }
+      const key = JSON.stringify([entry[0], entry[1]]);
+      if (restored.has(key)) throw new TypeError('Invalid replay guard snapshot entry');
+      if (now - entry[2] < this.ttlMs) restored.set(key, entry[2]);
+    }
+    for (const [key, seenAt] of restored) this.#seen.set(key, seenAt);
+    return restored.size;
   }
   get size() { return this.#seen.size; }
 }

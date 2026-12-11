@@ -1,0 +1,17 @@
+{
+  "description": "Zion social identity registration v1 deterministic test vector. Both seeds below are public test-only values; never use them as real keys. The proof is an Ed25519 signature over the UTF-8 canonical serialisation of {version, username, signingPublicKeyPem, encryptionPublicKeyPem, createdAt}; identityId is \"zion:\" plus the lowercase hex SHA-256 of the DER-encoded SPKI signing public key. Strict v1 conformance: exact registration field set, Ed25519 signing and X25519 encryption keys only, bounded PEM text, canonical base64 proof of 64 bytes.",
+  "version": 1,
+  "signingSeedHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "encryptionSeedHex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "registration": {
+    "version": 1,
+    "username": "alice_1",
+    "signingPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=\n-----END PUBLIC KEY-----\n",
+    "encryptionPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VuAyEANYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlQ=\n-----END PUBLIC KEY-----\n",
+    "createdAt": 1735689600000,
+    "identityId": "zion:a050837d85070582ccf7394b0988847cc312cb88259b894899f6f239cf1791a5",
+    "proof": "aXXdbxRh1CPecsWSYpdLcsDZhkclhoBcQbI1B1hWnb2zKECYngY3tuJxjEmMLZaPLSbPtEuB/EvXa00zCrH1Bw=="
+  },
+  "canonicalPayload": "{\"createdAt\":1735689600000,\"encryptionPublicKeyPem\":\"-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VuAyEANYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlQ=\\n-----END PUBLIC KEY-----\\n\",\"signingPublicKeyPem\":\"-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=\\n-----END PUBLIC KEY-----\\n\",\"username\":\"alice_1\",\"version\":1}",
+  "canonicalPayloadSha256": "70e1d1eda7fac5b661fde648f6a475ed0a565d6b3c7d488761a361945e728314"
+}
