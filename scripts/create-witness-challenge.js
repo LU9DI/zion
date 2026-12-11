@@ -1,4 +1,4 @@
-import { constants as fsConstants, closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
+import { constants as fsConstants, closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { NotificationRecoveryAuditAnchor } from '../src/notification-recovery-audit-anchor.js';
 import { createNotificationRecoveryAnchorWitnessChallenge } from '../src/notification-recovery-anchor-witness-challenge.js';
@@ -7,9 +7,22 @@ function readHistory(path) {
   let fd;
   try {
     fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-    if (!fstatSync(fd).isFile()) throw new Error('History must be a regular file');
-    const parsed = JSON.parse(readFileSync(fd, 'utf8'));
-    if (!Array.isArray(parsed) || parsed.length === 0 || !parsed.every(NotificationRecoveryAuditAnchor.verifyCheckpointShape)) throw new Error('History must be a non-empty array of valid checkpoint objects');
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error('History must be a regular file');
+    const maxBytes = 64 * 1024 * 1024;
+    if (stat.size > maxBytes) throw new Error('History exceeds size limit');
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const buffer = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1 - total));
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) throw new Error('History exceeds size limit');
+      chunks.push(buffer.subarray(0, bytesRead));
+    }
+    const parsed = JSON.parse(Buffer.concat(chunks, total).toString('utf8'));
+    if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > 100_000 || !parsed.every(NotificationRecoveryAuditAnchor.verifyCheckpointShape)) throw new Error('History must be a non-empty array of valid checkpoint objects');
     return parsed;
   } finally { if (fd !== undefined) closeSync(fd); }
 }

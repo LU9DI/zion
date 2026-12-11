@@ -1,4 +1,4 @@
-import { constants as fsConstants, closeSync, fstatSync, lstatSync, openSync, readFileSync, readdirSync } from 'node:fs';
+import { constants as fsConstants, closeSync, fstatSync, lstatSync, openSync, opendirSync, readSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { NotificationRecoveryAuditAnchor } from './notification-recovery-audit-anchor.js';
 import { verifyNotificationRecoveryCheckpointChain } from './notification-recovery-checkpoint-chain-verifier.js';
@@ -10,14 +10,31 @@ import { verifyNotificationRecoveryAnchorFreshnessQuorum } from './notification-
 import { verifyNotificationRecoveryAnchorWitnessChallengeResponse } from './notification-recovery-anchor-witness-challenge.js';
 
 const issue = (code, detail) => ({ code, detail });
+const MAX_DIAGNOSTIC_JSON_BYTES = 64 * 1024 * 1024;
+const MAX_DIAGNOSTIC_TEXT_BYTES = 64 * 1024;
+function readBoundedFdSync(fd, maxBytes) {
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const buffer = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1 - total));
+    const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) return null;
+    chunks.push(buffer.subarray(0, bytesRead));
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
 
-function inspectRegularJson(path) {
+function inspectRegularJson(path, maxBytes = MAX_DIAGNOSTIC_JSON_BYTES) {
   let fd;
   try {
     fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
     const stat = fstatSync(fd);
     if (!stat.isFile()) return { status: 'unsafe', issue: issue('UNSAFE_FILE', 'Path is not a regular file') };
-    const raw = readFileSync(fd, 'utf8');
+    if (stat.size > maxBytes) return { status: 'corrupt', issue: issue('FILE_TOO_LARGE', 'File exceeds the diagnostic read limit'), bytes: stat.size, mode: stat.mode & 0o777 };
+    const raw = readBoundedFdSync(fd, maxBytes);
+    if (raw === null) return { status: 'corrupt', issue: issue('FILE_TOO_LARGE', 'File exceeds the diagnostic read limit'), bytes: stat.size, mode: stat.mode & 0o777 };
     try { return { status: 'readable', value: JSON.parse(raw), bytes: Buffer.byteLength(raw), mode: stat.mode & 0o777 }; }
     catch { return { status: 'corrupt', issue: issue('INVALID_JSON', 'File is not valid JSON'), bytes: Buffer.byteLength(raw), mode: stat.mode & 0o777 }; }
   } catch (error) {
@@ -29,13 +46,16 @@ function inspectRegularJson(path) {
   }
 }
 
-function inspectRegularText(path) {
+function inspectRegularText(path, maxBytes = MAX_DIAGNOSTIC_TEXT_BYTES) {
   let fd;
   try {
     fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
     const stat = fstatSync(fd);
     if (!stat.isFile()) return { status: 'unsafe' };
-    return { status: 'readable', value: readFileSync(fd, 'utf8'), bytes: stat.size, mode: stat.mode & 0o777 };
+    if (stat.size > maxBytes) return { status: 'unreadable', issue: issue('FILE_TOO_LARGE', 'File exceeds the diagnostic read limit'), bytes: stat.size, mode: stat.mode & 0o777 };
+    const value = readBoundedFdSync(fd, maxBytes);
+    if (value === null) return { status: 'unreadable', issue: issue('FILE_TOO_LARGE', 'File exceeds the diagnostic read limit'), bytes: stat.size, mode: stat.mode & 0o777 };
+    return { status: 'readable', value, bytes: stat.size, mode: stat.mode & 0o777 };
   } catch (error) {
     if (error.code === 'ENOENT') return { status: 'missing' };
     if (error.code === 'ELOOP') return { status: 'unsafe', issue: issue('SYMLINK_REFUSED', 'Symbolic links are not followed') };
@@ -48,7 +68,7 @@ export function inspectPersistentAnchorState({ anchorPath, historyPath, publicKe
   if (typeof anchorPath !== 'string' || !anchorPath.trim()) throw new TypeError('anchorPath is required');
   const canonicalPath = resolve(anchorPath);
   const directory = dirname(canonicalPath);
-  const anchor = inspectRegularJson(canonicalPath);
+  const anchor = inspectRegularJson(canonicalPath, 4096);
   let checkpoint;
   if (anchor.status === 'missing') checkpoint = { state: 'absent', issue: null };
   else if (anchor.status === 'corrupt' || anchor.status === 'unsafe' || anchor.status === 'unreadable') checkpoint = { state: 'untrusted', issue: anchor.issue };
@@ -56,7 +76,7 @@ export function inspectPersistentAnchorState({ anchorPath, historyPath, publicKe
   else checkpoint = { state: 'visible_checkpoint', revision: anchor.value.revision, checkpointSha256: NotificationRecoveryAuditAnchor.checkpointSha256(anchor.value), durability: 'historical_durability_unknown' };
 
   const lockPath = `${canonicalPath}.lock`;
-  const lock = inspectRegularJson(lockPath);
+  const lock = inspectRegularJson(lockPath, 4096);
   let lockReport;
   if (lock.status === 'missing') lockReport = { state: 'absent', ownership: 'not_applicable' };
   else if (lock.status === 'readable' && lock.value && typeof lock.value === 'object' && !Array.isArray(lock.value)) {
@@ -66,14 +86,26 @@ export function inspectPersistentAnchorState({ anchorPath, historyPath, publicKe
   let entries = [];
   let directoryIssue = null;
   try {
-    entries = readdirSync(directory, { withFileTypes: true })
-      .filter(entry => entry.name.startsWith(`${basename(canonicalPath)}.tmp-`))
-      .map(entry => {
+    const dir = opendirSync(directory);
+    try {
+      let scanned = 0;
+      for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
+        scanned += 1;
+        if (scanned > 1_000_000) {
+          directoryIssue = issue('DIRECTORY_TOO_LARGE', 'Directory exceeds the diagnostic scan limit');
+          break;
+        }
+        if (!entry.name.startsWith(`${basename(canonicalPath)}.tmp-`)) continue;
+        if (entries.length >= 1000) {
+          directoryIssue = issue('TOO_MANY_TEMP_ARTIFACTS', 'Temporary artifact list truncated at 1000 entries');
+          break;
+        }
         let kind = entry.isFile() ? 'file' : entry.isSymbolicLink() ? 'symlink' : entry.isDirectory() ? 'directory' : 'other';
         let bytes = null;
         try { const stat = lstatSync(resolve(directory, entry.name)); if (stat.isFile()) bytes = stat.size; } catch {}
-        return { name: entry.name, kind, bytes, action: 'preserve_for_manual_inspection' };
-      });
+        entries.push({ name: entry.name, kind, bytes, action: 'preserve_for_manual_inspection' });
+      }
+    } finally { dir.closeSync(); }
   } catch (error) {
     if (error.code !== 'ENOENT') directoryIssue = issue(error.code || 'DIRECTORY_READ_FAILED', error.message);
   }
@@ -96,7 +128,7 @@ export function inspectPersistentAnchorState({ anchorPath, historyPath, publicKe
           else checkpointChain = { state: 'untrusted', issue: issue('INVALID_TRUST_POLICY', trustPolicy.code), trustPolicyPath: resolve(trustPolicyPath) };
         } else checkpointChain = { state: 'untrusted', issue: policyRead.issue || issue('TRUST_POLICY_UNREADABLE', 'Trust policy must be a readable regular JSON file, not a symlink.'), trustPolicyPath: resolve(trustPolicyPath) };
       } else {
-        const keyRead = inspectRegularJson(resolve(publicKeyPath));
+        const keyRead = inspectRegularJson(resolve(publicKeyPath), MAX_DIAGNOSTIC_TEXT_BYTES);
         // Public keys are PEM text rather than JSON; read through the same no-follow regular-file checks.
         if (keyRead.status === 'corrupt' && typeof keyRead.bytes === 'number') {
           const keyFile = inspectRegularText(resolve(publicKeyPath));

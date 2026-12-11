@@ -34,3 +34,13 @@ test('fails closed when another writer holds the lock without deleting its lock'
   assert.throws(() => persistTrustedHistoryState({ statePath: path, verification: result(1) }));
   assert.equal(readFileSync(`${path}.lock`, 'utf8'), 'other process');
 });
+
+test('fails closed on trusted state with unknown fields', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'zion-trust-state-closed-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'state.json');
+  persistTrustedHistoryState({ statePath: path, verification: result(5) });
+  const state = JSON.parse(readFileSync(path, 'utf8'));
+  state.unexpected = true;
+  writeFileSync(path, JSON.stringify(state));
+  assert.throws(() => persistTrustedHistoryState({ statePath: path, verification: result(6) }), /Cannot trust existing state/);
+});

@@ -1,6 +1,7 @@
-import { closeSync, fsyncSync, lstatSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, linkSync, mkdirSync, openSync, opendirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
+import { readBoundedFileSync } from './bounded-file-read.js';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const ID_RE = /^[a-f0-9-]{36}$/i;
@@ -65,9 +66,18 @@ export class NotificationRecoveryApprovalWorkflow {
     let stat;
     try { stat = lstatSync(path); } catch (error) { if (error?.code === 'ENOENT') return null; throw error; }
     if (stat.isSymbolicLink() || !stat.isFile()) throw fail('NOTIFICATION_APPROVAL_UNSAFE_FILE', 'Decision entries must be regular files');
-    const record = JSON.parse(readFileSync(path, 'utf8'));
-    const { decisionSha256, ...body } = record;
-    if (record.schemaVersion !== 1 || record.decisionId !== decisionId || !ACTIONS.has(record.action) || record.executionPerformed !== false || sha256(JSON.stringify(body)) !== decisionSha256) {
+    if (stat.size > 64 * 1024) throw fail('NOTIFICATION_APPROVAL_INTEGRITY_FAILURE', 'Decision record exceeds size limit');
+    const record = JSON.parse(readBoundedFileSync(path, 64 * 1024).toString('utf8'));
+    const { decisionSha256, ...body } = record ?? {};
+    if (!record || typeof record !== 'object' || Array.isArray(record) ||
+        Object.keys(record).length !== 10 ||
+        !['schemaVersion', 'decisionId', 'caseId', 'reportSha256', 'action', 'approver', 'rationale', 'executionPerformed', 'createdAt', 'decisionSha256'].every(k => Object.hasOwn(record, k)) ||
+        record.schemaVersion !== 1 || record.decisionId !== decisionId || !ID_RE.test(record.caseId ?? '') ||
+        !/^[a-f0-9]{64}$/.test(record.reportSha256 ?? '') || !ACTIONS.has(record.action) ||
+        typeof record.approver !== 'string' || !record.approver.trim() || record.approver.length > 200 ||
+        typeof record.rationale !== 'string' || record.rationale.trim().length < 8 || record.rationale.length > 4000 ||
+        typeof record.createdAt !== 'string' ||
+        record.executionPerformed !== false || sha256(JSON.stringify(body)) !== decisionSha256) {
       throw fail('NOTIFICATION_APPROVAL_INTEGRITY_FAILURE', 'Decision record integrity check failed');
     }
     const currentCase = this.casebook.read(record.caseId);
@@ -81,8 +91,20 @@ export class NotificationRecoveryApprovalWorkflow {
     let stat;
     try { stat = lstatSync(this.directory); } catch (error) { if (error?.code === 'ENOENT') return []; throw error; }
     if (stat.isSymbolicLink() || !stat.isDirectory()) throw fail('NOTIFICATION_APPROVAL_UNSAFE_DIRECTORY', 'Approval directory must be a real directory');
-    return readdirSync(this.directory).filter(name => /^decision-[a-f0-9-]{36}\.json$/i.test(name))
-      .map(name => this.read(name.slice(9, -5))).filter(Boolean)
+    const names = [];
+    const directory = opendirSync(this.directory);
+    try {
+      let scanned = 0;
+      for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+        scanned += 1;
+        if (scanned > 1_000_000) throw fail('NOTIFICATION_APPROVAL_DIRECTORY_TOO_LARGE', 'Approval directory exceeds scan limit');
+        if (/^decision-[a-f0-9-]{36}\.json$/i.test(entry.name)) {
+          names.push(entry.name);
+          if (names.length > 100_000) throw fail('NOTIFICATION_APPROVAL_DIRECTORY_TOO_LARGE', 'Approval directory exceeds record limit');
+        }
+      }
+    } finally { directory.closeSync(); }
+    return names.map(name => this.read(name.slice(9, -5))).filter(Boolean)
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 }

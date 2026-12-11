@@ -3,6 +3,18 @@ import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'nod
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const ID = /^[a-zA-Z0-9._:-]{1,128}$/;
 const HASH = /^[a-f0-9]{64}$/;
+// Strict v1 wire conformance (docs/WHITEPAPER.md section 12;
+// AUDIT_CURRENT_ZION P2-17): closed field set, canonical base64
+// signature of 64 bytes.
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+function decodeCanonicalSignature(value) {
+  if (typeof value !== 'string' || value.length > 128) return null;
+  const decoded = Buffer.from(value, 'base64');
+  return decoded.length === 64 && decoded.toString('base64') === value ? decoded : null;
+}
+
 const payloadOf = value => JSON.stringify({
   schemaVersion: value.schemaVersion,
   action: value.action,
@@ -52,7 +64,7 @@ export function notificationRecoveryAnchorKeyTransitionSha256(transition) {
 
 /** Verify a complete rotation chain against an out-of-band trusted initial policy. */
 export function verifyNotificationRecoveryAnchorKeyRotation({ trustPolicy, transitions = [], now = Date.now(), maxAgeMs = Infinity } = {}) {
-  if (!trustPolicy || trustPolicy.schemaVersion !== 1 || typeof trustPolicy.signerKeyId !== 'string' || typeof trustPolicy.publicKeyPem !== 'string' || typeof trustPolicy.publicKeySha256 !== 'string') {
+  if (!exactFields(trustPolicy, ['schemaVersion','signerKeyId','publicKeyPem','publicKeySha256']) || trustPolicy.schemaVersion !== 1 || typeof trustPolicy.signerKeyId !== 'string' || typeof trustPolicy.publicKeyPem !== 'string' || trustPolicy.publicKeyPem.length > 512 || typeof trustPolicy.publicKeySha256 !== 'string') {
     return { valid: false, code: 'initial-trust-policy-invalid', verifiedCount: 0 };
   }
   let current;
@@ -64,7 +76,7 @@ export function verifyNotificationRecoveryAnchorKeyRotation({ trustPolicy, trans
   const seen = new Set([currentId]);
   for (let index = 0; index < transitions.length; index++) {
     const t = transitions[index];
-    if (!t || t.schemaVersion !== 1 || t.action !== 'rotate' || !ID.test(t.previousSignerKeyId ?? '') || !ID.test(t.signerKeyId ?? '') || !Number.isSafeInteger(t.issuedAt) || typeof t.signature !== 'string' || !HASH.test(t.publicKeySha256 ?? '')) return { valid: false, code: 'transition-malformed', index, verifiedCount: index };
+    if (!exactFields(t, ['schemaVersion','action','previousSignerKeyId','signerKeyId','publicKeyPem','publicKeySha256','issuedAt','previousTransitionSha256','signature']) || t.schemaVersion !== 1 || t.action !== 'rotate' || !ID.test(t.previousSignerKeyId ?? '') || !ID.test(t.signerKeyId ?? '') || !Number.isSafeInteger(t.issuedAt) || t.issuedAt < 0 || typeof t.publicKeyPem !== 'string' || t.publicKeyPem.length > 512 || !(t.previousTransitionSha256 === null || HASH.test(t.previousTransitionSha256 ?? '')) || !decodeCanonicalSignature(t.signature) || !HASH.test(t.publicKeySha256 ?? '')) return { valid: false, code: 'transition-malformed', index, verifiedCount: index };
     if (t.previousSignerKeyId !== currentId) return { valid: false, code: 'transition-previous-key-mismatch', index, verifiedCount: index };
     if (t.previousTransitionSha256 !== previousHash) return { valid: false, code: 'transition-chain-break', index, verifiedCount: index };
     if (t.issuedAt > now || now - t.issuedAt > maxAgeMs) return { valid: false, code: t.issuedAt > now ? 'transition-issued-in-future' : 'transition-too-old', index, verifiedCount: index };
@@ -73,7 +85,7 @@ export function verifyNotificationRecoveryAnchorKeyRotation({ trustPolicy, trans
     try { next = publicDetails(t.publicKeyPem); } catch { return { valid: false, code: 'transition-public-key-invalid', index, verifiedCount: index }; }
     if (next.fingerprint !== t.publicKeySha256) return { valid: false, code: 'transition-fingerprint-mismatch', index, verifiedCount: index };
     let signatureValid = false;
-    try { signatureValid = verify(null, Buffer.from(payloadOf(t)), current.key, Buffer.from(t.signature, 'base64')); } catch {}
+    try { signatureValid = verify(null, Buffer.from(payloadOf(t)), current.key, decodeCanonicalSignature(t.signature)); } catch {}
     if (!signatureValid) return { valid: false, code: 'transition-signature-invalid', index, verifiedCount: index };
     previousHash = notificationRecoveryAnchorKeyTransitionSha256(t);
     current = next;

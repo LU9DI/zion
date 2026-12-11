@@ -54,12 +54,12 @@
     window.scrollTo({top:0,behavior:'smooth'});
   }
   function addFiles(list){
-    const incoming = Array.from(list || []); if(!incoming.length) return;
+    const incoming = Array.from(list || []).slice(0,1000); if(!incoming.length) return;
     const now = 'Agora';
     incoming.forEach(f=>{
       const ext=(f.name.split('.').pop()||'').toLowerCase();
       const type=['png','jpg','jpeg','gif','webp','svg','heic'].includes(ext)?'imagem':['mp4','mov','webm','mkv'].includes(ext)?'video':['pdf','doc','docx','txt','md','ppt','pptx','xls','xlsx','odt','rtf'].includes(ext)?'documento':'outro';
-      files.unshift({name:f.name,type,size:f.size,modified:now,icon:({pdf:'PDF',doc:'W',docx:'W',pptx:'P',xlsx:'X'})[ext] || (type==='imagem'?'▧':type==='video'?'▶':type==='outro'?'▤':'DOC')});
+      files.unshift({name:String(f.name || 'Arquivo').slice(0,255),type,size:Number.isSafeInteger(f.size)&&f.size>=0?f.size:0,modified:now,icon:({pdf:'PDF',doc:'W',docx:'W',pptx:'P',xlsx:'X'})[ext] || (type==='imagem'?'▧':type==='video'?'▶':type==='outro'?'▤':'DOC')});
     });
     activity.unshift({icon:'↥',title:`${incoming.length} arquivo${incoming.length===1?'':'s'} selecionado${incoming.length===1?'':'s'}`,detail:'Adicionado(s) à visualização local; não enviado(s) para a nuvem.',time:now});
     renderRecentFiles();renderFiles();renderActivity();renderActivity('all-activity',activity);
@@ -111,10 +111,10 @@
   });
   $('conversation-list').addEventListener('click',e=>{const b=e.target.closest('[data-open-chat]');if(b)openConversation(b.dataset.openChat);});
   $('message-form').addEventListener('submit',e=>{
-    e.preventDefault(); const input=$('message-input'); const value=input.value.trim();
+    e.preventDefault(); const input=$('message-input'); const value=input.value.trim().slice(0,4000);
     if(!value||!activeConversation)return;
     const messages=conversations.get(activeConversation)||[];
-    messages.push({text:value,mine:true,time:nowLabel(),order:Date.now()}); conversations.set(activeConversation,messages);
+    messages.push({text:value,mine:true,time:nowLabel(),order:Date.now()}); if(messages.length>1000) messages.splice(0,messages.length-1000); conversations.set(activeConversation,messages);
     const person=people.find(p=>p.id===activeConversation);
     activity.unshift({icon:'✉',title:'Mensagem preparada',detail:`Mensagem para ${person?.name||'contato'} registrada somente nesta prévia local.`,time:'Agora'});
     input.value=''; openConversation(activeConversation); renderActivity();renderActivity('all-activity',activity);
@@ -134,7 +134,7 @@
   document.querySelector('.notice-close').addEventListener('click',e=>e.currentTarget.closest('.notice').remove());
   $('help-button').addEventListener('click',()=>$('help-dialog').showModal());$('close-help').addEventListener('click',()=>$('help-dialog').close());$('help-ok').addEventListener('click',()=>$('help-dialog').close());
   $('contribute-toggle').addEventListener('change',e=>{$('contribute-message').textContent=e.target.checked?'Preferência ativada apenas na demonstração. Nenhum serviço real foi iniciado.':'Preferência desativada. Nenhum serviço real foi iniciado.';toast(e.target.checked?'Contribuição simulada ativada.':'Contribuição simulada pausada.');});
-  $('workspace-name').addEventListener('input',e=>document.querySelector('.profile strong').textContent=e.target.value.trim()||'Meu Zion');
+  $('workspace-name').addEventListener('input',e=>document.querySelector('.profile strong').textContent=e.target.value.trim().slice(0,80)||'Meu Zion');
   $('save-settings').addEventListener('click',()=>{$('settings-feedback').textContent='Preferência aplicada nesta sessão.';toast('Preferência atualizada nesta prévia.');});
   const inactivitySettingFields = {
     pauseWarningAtDays: 'idle-pause-warning', pauseAfterDays: 'idle-pause-after',
@@ -204,7 +204,7 @@
     try {
       const response = await notificationsApi.list({ status: 'all', limit: 200 });
       if (!response || response.ok !== true || !Array.isArray(response.notifications)) throw new Error('Resposta incompleta do serviço de notificações.');
-      notificationRecords = response.notifications.filter(item => item && typeof item.id === 'string' && typeof item.type === 'string' && typeof item.message === 'string' && ['pending', 'delivered'].includes(item.deliveryStatus));
+      notificationRecords = response.notifications.slice(0,200).filter(item => item && typeof item.id === 'string' && /^[0-9a-f-]{36}$/iu.test(item.id) && typeof item.type === 'string' && item.type.length <= 64 && typeof item.message === 'string' && item.message.length <= 1000 && ['pending', 'delivered'].includes(item.deliveryStatus));
       updateNotificationCount(); renderNotifications();
       const unread = notificationRecords.filter(item => !item.viewedAt).length;
       status.textContent = `${notificationRecords.length} notificação${notificationRecords.length === 1 ? '' : 'ões'} carregada${notificationRecords.length === 1 ? '' : 's'} · ${unread} não visualizada${unread === 1 ? '' : 's'}.`;

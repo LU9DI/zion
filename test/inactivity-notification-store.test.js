@@ -438,3 +438,59 @@ test('read-only recovery inspection rejects a symbolic link without following it
     assert.equal(readFileSync(target, 'utf8'), 'keep untouched');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('persisted notification state is a bounded closed v1 shape', async () => {
+  const { writeFileSync, readFileSync, existsSync } = await import('node:fs');
+  const { createHash } = await import('node:crypto');
+  const dir = mkdtempSync(join(tmpdir(), 'zion-notification-closed-state-'));
+  const statePath = join(dir, 'notifications.json');
+  const base = {
+    id: 'record-1', ownerIdentityId: 'alice', type: 'pause-warning', message: 'Aviso',
+    createdAt: '2026-12-11T15:00:00.000Z', eventKey: 'event-1', metadata: { idleMs: 1000 },
+    deliveryStatus: 'pending', attempts: 0, lastAttemptAt: null, deliveredAt: null,
+    deliveryReceipt: null, viewedAt: null,
+  };
+  try {
+    const invalidStates = [
+      { version: 1, notifications: [base], unexpectedTopField: true },
+      { version: 1, notifications: [{ ...base, unexpectedRecordField: true }] },
+      { version: 1, notifications: [{ ...base, metadata: { unexpected: 'x'.repeat(1000) } }] },
+      { version: 1, notifications: [{ ...base, metadata: { idleMs: -1 } }] },
+      { version: 1, notifications: [{ ...base, deliveryStatus: 'delivered',
+        deliveredAt: '2026-12-11T15:00:01.000Z', deliveryReceipt: 'r'.repeat(257) }] },
+      { version: 1, notifications: [{ ...base, deliveryReceipt: 'receipt-before-delivery' }] },
+      { version: 1, notifications: [{ ...base, deliveryStartedAt: '2026-12-11T15:00:01.000Z' }] },
+      { version: 1, notifications: [{ ...base, deliveryStatus: 'ambiguous',
+        deliveryAmbiguousAt: '2026-12-11T15:00:01.000Z', deliveryAmbiguityReason: 'not sanitized!' }] },
+    ];
+    for (const state of invalidStates) {
+      const original = `${JSON.stringify(state)}\n`;
+      writeFileSync(statePath, original, { mode: 0o600 });
+      assert.throws(() => new InactivityNotificationStore({ statePath }),
+        error => ['NOTIFICATION_STORE_INVALID_STATE', 'NOTIFICATION_STORE_INVALID_RECORD'].includes(error.code));
+      assert.equal(readFileSync(statePath, 'utf8'), original, 'invalid state must remain untouched');
+    }
+
+    // Oversized canonical bytes are rejected before parsing, but recovery
+    // inspection still reports their exact streaming hash and explicit
+    // recovery preserves them byte-for-byte.
+    const good = `${JSON.stringify({ version: 1, notifications: [base] })}\n`;
+    writeFileSync(`${statePath}.last-good`, good, { mode: 0o600 });
+    const oversized = `${' '.repeat(30_000)}${good}`;
+    writeFileSync(statePath, oversized, { mode: 0o600 });
+    assert.throws(() => new InactivityNotificationStore({ statePath, maxRecords: 1 }),
+      error => error.code === 'NOTIFICATION_STORE_TOO_LARGE');
+    const inspection = InactivityNotificationStore.inspectRecovery({ statePath, maxRecords: 1 });
+    assert.equal(inspection.canonical.valid, false);
+    assert.equal(inspection.canonical.errorCode, 'NOTIFICATION_STORE_TOO_LARGE');
+    assert.equal(inspection.canonical.sha256, createHash('sha256').update(oversized).digest('hex'));
+    assert.equal(inspection.lastGood.valid, true);
+    const result = await InactivityNotificationStore.recoverLastGood({ statePath, confirmRestore: true,
+      expectedCanonicalSha256: inspection.canonical.sha256,
+      expectedLastGoodSha256: inspection.lastGood.sha256, maxRecords: 1 });
+    assert.equal(result.status, 'restored');
+    assert.equal(existsSync(result.preservedCorruptPath), true);
+    assert.equal(readFileSync(result.preservedCorruptPath, 'utf8'), oversized);
+    assert.equal(readFileSync(statePath, 'utf8'), good);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

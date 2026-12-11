@@ -288,3 +288,11 @@ test('does not unlink a lock file that was replaced after acquisition', async ()
   const replacement = JSON.parse((await import('node:fs')).readFileSync(`${ctx.anchorPath}.lock`, 'utf8'));
   assert.equal(replacement.token, 'replacement-owner');
 });
+
+test('oversized stored checkpoint fails closed before parsing', async () => {
+  const ctx = setup();
+  mkdirSync(join(ctx.dir, 'independent'), { recursive: true });
+  writeFileSync(ctx.anchorPath, `${' '.repeat(5000)}${JSON.stringify(ctx.first)}`);
+  await assert.rejects(ctx.adapter.getLatest(), error => error.code === 'NOTIFICATION_ANCHOR_CORRUPT');
+  await assert.rejects(ctx.adapter.publish(ctx.first), error => error.code === 'NOTIFICATION_ANCHOR_CORRUPT');
+});

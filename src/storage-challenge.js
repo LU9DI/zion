@@ -1,6 +1,28 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
 const HASH = /^[a-f0-9]{64}$/;
+// Strict v1 wire conformance (docs/WHITEPAPER.md section 12 and Fase D
+// storage proofs; AUDIT_CURRENT_ZION P2-17): closed field sets for
+// commitment/challenge/response/sample/proof-step, internally consistent
+// commitment geometry, and canonical base64 sample bytes.
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+const COMMITMENT_FIELDS = ['version', 'root', 'byteLength', 'leafSize', 'leafCount'];
+const CHALLENGE_FIELDS = ['version', 'challengeId', 'root', 'byteLength', 'leafSize', 'leafCount', 'indices'];
+function validGeometry({ byteLength, leafSize, leafCount }) {
+  return Number.isSafeInteger(byteLength) && byteLength >= 1 &&
+    Number.isSafeInteger(leafSize) && leafSize >= 256 && leafSize <= 65536 &&
+    Number.isSafeInteger(leafCount) && leafCount === Math.ceil(byteLength / leafSize);
+}
+function validChallengeShape(challenge) {
+  return exactFields(challenge, CHALLENGE_FIELDS) && challenge.version === 1 &&
+    typeof challenge.challengeId === 'string' && /^[a-f0-9]{32}$/.test(challenge.challengeId) &&
+    HASH.test(challenge.root ?? '') && validGeometry(challenge) &&
+    Array.isArray(challenge.indices) && challenge.indices.length >= 1 && challenge.indices.length <= 16 &&
+    new Set(challenge.indices).size === challenge.indices.length &&
+    challenge.indices.every(index => Number.isSafeInteger(index) && index >= 0 && index < challenge.leafCount);
+}
 const sha = b => createHash('sha256').update(b).digest();
 const hex = b => b.toString('hex');
 const leafHash = (index, bytes) => sha(Buffer.concat([Buffer.from([0]), Buffer.from(String(index)), Buffer.from([0]), bytes]));
@@ -23,10 +45,8 @@ export function createStorageCommitment(data, { leafSize = 4096 } = {}) {
   return Object.freeze({ version:1, root:tree.root, byteLength:data.length, leafSize, leafCount:tree.leaves.length });
 }
 export function createStorageChallenge({ commitment, sampleCount = 3, challengeId = randomBytes(16).toString('hex') } = {}) {
-  if (!commitment || commitment.version!==1 || !HASH.test(commitment.root ?? '') ||
-      !Number.isSafeInteger(commitment.leafCount) || commitment.leafCount<1 ||
-      !Number.isSafeInteger(commitment.leafSize) || commitment.leafSize<256 || commitment.leafSize>65536 ||
-      !Number.isSafeInteger(commitment.byteLength) || commitment.byteLength<1 ||
+  if (!exactFields(commitment, COMMITMENT_FIELDS) || commitment.version!==1 || !HASH.test(commitment.root ?? '') ||
+      !validGeometry(commitment) ||
       !Number.isSafeInteger(sampleCount) || sampleCount<1 || sampleCount>16 ||
       typeof challengeId!=='string' || !/^[a-f0-9]{32}$/.test(challengeId)) throw new TypeError('Invalid storage challenge');
   const indices=new Set();
@@ -40,7 +60,7 @@ export function createStorageChallenge({ commitment, sampleCount = 3, challengeI
     leafCount:commitment.leafCount, indices:Object.freeze([...indices].sort((a,b)=>a-b)) });
 }
 export function answerStorageChallenge(data, challenge) {
-  if (!challenge || !Array.isArray(challenge.indices) || challenge.indices.length<1 || challenge.indices.length>16) throw new TypeError('Invalid storage challenge');
+  if (!validChallengeShape(challenge)) throw new TypeError('Invalid storage challenge');
   const tree=treeFor(data,challenge.leafSize);
   if (tree.root!==challenge.root || data.length!==challenge.byteLength || tree.leaves.length!==challenge.leafCount) throw Object.assign(new Error('Stored data does not match commitment'),{code:'ZION_STORAGE_COMMITMENT_MISMATCH'});
   const samples=challenge.indices.map(index=>{
@@ -59,16 +79,18 @@ export function answerStorageChallenge(data, challenge) {
 }
 export function verifyStorageChallengeResponse({ challenge, response, maxResponseBytes = 1_100_000 } = {}) {
   const fail=reason=>({ok:false,reason});
-  if(!challenge||!response||challenge.version!==1||response.version!==1||response.challengeId!==challenge.challengeId||
-    response.root!==challenge.root||!HASH.test(challenge.root??'')||!Array.isArray(challenge.indices)||!Array.isArray(response.samples)||
-    response.samples.length!==challenge.indices.length||response.samples.length>16) return fail('challenge-mismatch');
+  if(!validChallengeShape(challenge)||!exactFields(response,['version','challengeId','root','samples'])||
+    response.version!==1||response.challengeId!==challenge.challengeId||
+    response.root!==challenge.root||!Array.isArray(response.samples)||
+    !Number.isSafeInteger(maxResponseBytes)||maxResponseBytes<1||
+    response.samples.length!==challenge.indices.length) return fail('challenge-mismatch');
   let total=0;
   const seen=new Set();
   for(const sample of response.samples){
-    if(!Number.isSafeInteger(sample.index)||!challenge.indices.includes(sample.index)||seen.has(sample.index)||typeof sample.bytes!=='string'||!Array.isArray(sample.proof))return fail('invalid-sample');
+    if(!exactFields(sample,['index','bytes','proof'])||!Number.isSafeInteger(sample.index)||!challenge.indices.includes(sample.index)||seen.has(sample.index)||typeof sample.bytes!=='string'||!Array.isArray(sample.proof))return fail('invalid-sample');
     seen.add(sample.index);
-    let bytes;
-    try{bytes=Buffer.from(sample.bytes,'base64');}catch{return fail('invalid-sample-bytes');}
+    const bytes=Buffer.from(sample.bytes,'base64');
+    if(bytes.toString('base64')!==sample.bytes)return fail('invalid-sample-bytes');
     total+=bytes.length;
     if(total>maxResponseBytes)return fail('response-too-large');
     const expectedLength=sample.index===challenge.leafCount-1 ? challenge.byteLength-sample.index*challenge.leafSize : challenge.leafSize;
@@ -77,7 +99,7 @@ export function verifyStorageChallengeResponse({ challenge, response, maxRespons
     let position=sample.index;
     let levelCount=challenge.leafCount;
     for(const step of sample.proof){
-      if(!step||!['left','right'].includes(step.side)||!HASH.test(step.hash??''))return fail('invalid-merkle-proof');
+      if(!exactFields(step,['side','hash'])||!['left','right'].includes(step.side)||!HASH.test(step.hash??''))return fail('invalid-merkle-proof');
       const sibling=Buffer.from(step.hash,'hex');
       if(step.side===(position%2===0?'left':'right'))return fail('invalid-merkle-direction');
       hash=step.side==='left'?parentHash(sibling,hash):parentHash(hash,sibling);

@@ -7,6 +7,12 @@ const MAX_ID_LENGTH = 128;
 const MAX_ENVELOPE_BYTES = 96 * 1024;
 const DEFAULT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
+// Closed persisted-store shape (AUDIT_CURRENT_ZION P2-17): a planted or
+// corrupted store file with unknown fields fails closed on load. The
+// envelope itself stays opaque to this storage primitive.
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 function nonEmpty(value, field, max = MAX_ID_LENGTH) {
   if (typeof value !== 'string' || value.length < 1 || value.length > max) {
     throw new TypeError(`${field} must be a non-empty string of at most ${max} characters`);
@@ -68,12 +74,12 @@ export class SocialMessageInbox {
       // validating entries.
       const raw = (await readBoundedFile(this.filePath, this.maxBytes, { noFollow: false })).toString('utf8');
       const parsed = JSON.parse(raw);
-      if (!parsed || parsed.schema !== 1 || !Array.isArray(parsed.records)) throw new Error('invalid inbox store schema');
+      if (!exactFields(parsed, ['schema', 'records']) || parsed.schema !== 1 || !Array.isArray(parsed.records)) throw new Error('invalid inbox store schema');
       if (parsed.records.length > this.maxMessages) throw new Error('inbox record limit exceeded');
       const now = this.now();
       for (const record of parsed.records) {
-        if (!record || typeof record !== 'object' || !/^[a-f0-9]{32}$/.test(record.queueId ?? '') ||
-          !Number.isSafeInteger(record.queuedAt) || !record.envelope) throw new Error('invalid inbox record');
+        if (!exactFields(record, ['queueId', 'queuedAt', 'envelope']) || !/^[a-f0-9]{32}$/.test(record.queueId ?? '') ||
+          !Number.isSafeInteger(record.queuedAt) || record.queuedAt < 0 || !record.envelope) throw new Error('invalid inbox record');
       }
       this.#records = parsed.records.filter(record => record.queuedAt >= now - this.ttlMs && Number.isSafeInteger(record.envelope?.createdAt) && record.envelope.createdAt >= now - this.ttlMs);
       for (const record of this.#records) {

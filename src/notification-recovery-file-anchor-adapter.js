@@ -1,9 +1,25 @@
 import { randomUUID } from 'node:crypto';
-import { constants as fsConstants, closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, lstatSync } from 'node:fs';
+import { constants as fsConstants, closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync, lstatSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { NotificationRecoveryAuditAnchor } from './notification-recovery-audit-anchor.js';
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
+const MAX_CHECKPOINT_BYTES = 4096;
+const MAX_LOCK_BYTES = 4096;
+const LOCK_TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+function readBoundedFdSync(fd, maxBytes, tooLargeError) {
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const buffer = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1 - total));
+    const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) throw tooLargeError;
+    chunks.push(buffer.subarray(0, bytesRead));
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
 const sleep = ms => new Promise(resolvePromise => setTimeout(resolvePromise, ms));
 
 /**
@@ -36,11 +52,13 @@ export class PersistentFileNotificationAnchorAdapter {
       fd = openSync(this.anchorPath, flags);
       const stat = fstatSync(fd);
       if (!stat.isFile()) throw fail('NOTIFICATION_ANCHOR_UNSAFE_FILE', 'Anchor must be a regular non-symlink file');
-      raw = readFileSync(fd, 'utf8');
+      if (stat.size > MAX_CHECKPOINT_BYTES) throw fail('NOTIFICATION_ANCHOR_CORRUPT', 'Stored checkpoint exceeds size limit');
+      raw = readBoundedFdSync(fd, MAX_CHECKPOINT_BYTES,
+        fail('NOTIFICATION_ANCHOR_CORRUPT', 'Stored checkpoint exceeds size limit'));
     } catch (error) {
       if (error.code === 'ENOENT') return null;
       if (error.code === 'ELOOP') throw fail('NOTIFICATION_ANCHOR_UNSAFE_FILE', 'Anchor must be a regular non-symlink file');
-      if (error.code === 'NOTIFICATION_ANCHOR_UNSAFE_FILE') throw error;
+      if (error.code === 'NOTIFICATION_ANCHOR_UNSAFE_FILE' || error.code === 'NOTIFICATION_ANCHOR_CORRUPT') throw error;
       throw error;
     } finally {
       if (fd !== undefined) closeSync(fd);
@@ -101,8 +119,26 @@ export class PersistentFileNotificationAnchorAdapter {
     try {
       // Do not remove a lock that has been replaced by an operator or another process.
       const currentLockStat = lstatSync(lock.path);
-      const currentLock = JSON.parse(readFileSync(lock.path, 'utf8'));
-      if (currentLock.token !== lock.token || currentLockStat.dev !== lock.dev || currentLockStat.ino !== lock.ino) {
+      if (currentLockStat.isSymbolicLink() || !currentLockStat.isFile() || currentLockStat.size > MAX_LOCK_BYTES) {
+        throw fail('NOTIFICATION_ANCHOR_LOCK_OWNERSHIP_LOST', 'Anchor lock no longer matches the lock acquired by this publisher; leaving it untouched');
+      }
+      const lockFd = openSync(lock.path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      let currentLock;
+      try {
+        const lockStat = fstatSync(lockFd);
+        if (!lockStat.isFile() || lockStat.dev !== currentLockStat.dev || lockStat.ino !== currentLockStat.ino) {
+          throw fail('NOTIFICATION_ANCHOR_LOCK_OWNERSHIP_LOST', 'Anchor lock no longer matches the lock acquired by this publisher; leaving it untouched');
+        }
+        currentLock = JSON.parse(readBoundedFdSync(lockFd, MAX_LOCK_BYTES,
+          fail('NOTIFICATION_ANCHOR_LOCK_OWNERSHIP_LOST', 'Anchor lock no longer matches the lock acquired by this publisher; leaving it untouched')));
+      } finally { closeSync(lockFd); }
+      if (!currentLock || typeof currentLock !== 'object' || Array.isArray(currentLock) ||
+          Object.keys(currentLock).length !== 3 ||
+          !['pid', 'acquiredAt', 'token'].every(field => Object.hasOwn(currentLock, field)) ||
+          !Number.isSafeInteger(currentLock.pid) || currentLock.pid < 1 ||
+          !Number.isSafeInteger(currentLock.acquiredAt) || currentLock.acquiredAt < 0 ||
+          typeof currentLock.token !== 'string' || !LOCK_TOKEN_RE.test(currentLock.token) ||
+          currentLock.token !== lock.token || currentLockStat.dev !== lock.dev || currentLockStat.ino !== lock.ino) {
         throw fail('NOTIFICATION_ANCHOR_LOCK_OWNERSHIP_LOST', 'Anchor lock no longer matches the lock acquired by this publisher; leaving it untouched');
       }
       this._unlinkSync(lock.path);

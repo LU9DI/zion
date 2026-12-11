@@ -1,12 +1,45 @@
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID, createPublicKey } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
+import { readBoundedFileSync } from './bounded-file-read.js';
 
 const KEY_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const fail = (code, message) => Object.assign(new Error(message), { code });
 const canonical = state => JSON.stringify({ schemaVersion: state.schemaVersion, revision: state.revision, keys: state.keys, events: state.events });
+// Bounded, closed persisted shape (AUDIT_CURRENT_ZION P2-17).
+const MAX_STATE_BYTES = 16 * 1024 * 1024;
+const MAX_LOCK_BYTES = 4096;
+const LOCK_TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 function syncDirectory(path) { const fd = openSync(path, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } }
+function readLockSync(lockPath) {
+  const fd = openSync(lockPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_LOCK_BYTES) throw new Error('Invalid trust registry lock file');
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const buffer = Buffer.alloc(Math.min(64 * 1024, MAX_LOCK_BYTES + 1 - total));
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > MAX_LOCK_BYTES) throw new Error('Invalid trust registry lock file');
+      chunks.push(buffer.subarray(0, bytesRead));
+    }
+    const lock = JSON.parse(Buffer.concat(chunks, total).toString('utf8'));
+    if (!exactFields(lock, ['pid', 'createdAt', 'token']) ||
+        !Number.isSafeInteger(lock.pid) || lock.pid < 1 ||
+        !Number.isSafeInteger(lock.createdAt) || lock.createdAt < 0 ||
+        typeof lock.token !== 'string' || !LOCK_TOKEN_RE.test(lock.token)) {
+      throw new Error('Invalid trust registry lock shape');
+    }
+    return lock;
+  } finally { closeSync(fd); }
+}
 function validatePublicKey(publicKey) {
   const key = createPublicKey(publicKey);
   if (key.asymmetricKeyType !== 'ed25519') throw new TypeError('Trusted recovery keys must be Ed25519 public keys');
@@ -27,11 +60,12 @@ export class NotificationRecoveryTrustRegistry {
   #withLock(operation) {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const deadline = Date.now() + this.lockTimeoutMs;
+    const token = randomUUID();
     let lockFd;
     while (lockFd === undefined) {
       try {
         lockFd = openSync(this.lockPath, 'wx', 0o600);
-        writeFileSync(lockFd, JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: randomUUID() }));
+        writeFileSync(lockFd, JSON.stringify({ pid: process.pid, createdAt: Date.now(), token }));
         fsyncSync(lockFd);
       } catch (error) {
         if (lockFd !== undefined) {
@@ -42,15 +76,10 @@ export class NotificationRecoveryTrustRegistry {
         if (error?.code !== 'EEXIST') throw error;
         // Only reclaim a lock when its recorded owner is demonstrably gone.
         try {
-          const st = lstatSync(this.lockPath);
-          if (st.isFile() && !st.isSymbolicLink()) {
-            const lock = JSON.parse(readFileSync(this.lockPath, 'utf8'));
-            if (Number.isSafeInteger(lock.pid) && lock.pid > 0) {
-              let alive = true;
-              try { process.kill(lock.pid, 0); } catch (probe) { if (probe?.code === 'ESRCH') alive = false; }
-              if (!alive) { try { unlinkSync(this.lockPath); } catch (removeError) { if (removeError?.code !== 'ENOENT') throw removeError; } continue; }
-            }
-          }
+          const lock = readLockSync(this.lockPath);
+          let alive = true;
+          try { process.kill(lock.pid, 0); } catch (probe) { if (probe?.code === 'ESRCH') alive = false; }
+          if (!alive) { try { unlinkSync(this.lockPath); } catch (removeError) { if (removeError?.code !== 'ENOENT') throw removeError; } continue; }
         } catch (inspectError) { if (inspectError?.code !== 'ENOENT') { /* malformed locks time out rather than being unsafely stolen */ } }
         if (Date.now() >= deadline) throw fail('NOTIFICATION_TRUST_REGISTRY_LOCK_TIMEOUT', 'Timed out waiting for trust registry lock');
         // Synchronous API: short bounded wait without spinning at full CPU.
@@ -63,8 +92,8 @@ export class NotificationRecoveryTrustRegistry {
     } finally {
       try { closeSync(lockFd); } catch {}
       try {
-        const lock = JSON.parse(readFileSync(this.lockPath, 'utf8'));
-        if (lock.pid === process.pid) unlinkSync(this.lockPath);
+        const lock = readLockSync(this.lockPath);
+        if (lock.pid === process.pid && lock.token === token) unlinkSync(this.lockPath);
       } catch {}
     }
   }
@@ -93,13 +122,23 @@ export class NotificationRecoveryTrustRegistry {
     let stat;
     try { stat = lstatSync(this.statePath); } catch (error) { if (error?.code === 'ENOENT') return this.#empty(); throw error; }
     if (stat.isSymbolicLink() || !stat.isFile()) throw fail('NOTIFICATION_TRUST_REGISTRY_UNSAFE_FILE', 'Trust registry must be a regular file');
+    if (stat.size > MAX_STATE_BYTES) throw fail('NOTIFICATION_TRUST_REGISTRY_CORRUPT', 'Trust registry exceeds size limit');
     let state;
-    try { state = JSON.parse(readFileSync(this.statePath, 'utf8')); } catch { throw fail('NOTIFICATION_TRUST_REGISTRY_CORRUPT', 'Trust registry JSON is invalid'); }
-    if (!state || state.schemaVersion !== 1 || !Number.isSafeInteger(state.revision) || state.revision < 0 || !state.keys || typeof state.keys !== 'object' || Array.isArray(state.keys) || !Array.isArray(state.events) || typeof state.stateSha256 !== 'string') throw fail('NOTIFICATION_TRUST_REGISTRY_CORRUPT', 'Trust registry schema is invalid');
+    try { state = JSON.parse(readBoundedFileSync(this.statePath, MAX_STATE_BYTES).toString('utf8')); } catch { throw fail('NOTIFICATION_TRUST_REGISTRY_CORRUPT', 'Trust registry JSON is invalid'); }
+    if (!exactFields(state, ['schemaVersion', 'revision', 'keys', 'events', 'stateSha256']) || state.schemaVersion !== 1 || !Number.isSafeInteger(state.revision) || state.revision < 0 || !state.keys || typeof state.keys !== 'object' || Array.isArray(state.keys) || Object.keys(state.keys).length > 100_000 || !Array.isArray(state.events) || state.events.length > 100_000 || !/^[a-f0-9]{64}$/.test(state.stateSha256 ?? '')) throw fail('NOTIFICATION_TRUST_REGISTRY_CORRUPT', 'Trust registry schema is invalid');
     if (sha256(canonical(state)) !== state.stateSha256) throw fail('NOTIFICATION_TRUST_REGISTRY_INTEGRITY_FAILURE', 'Trust registry digest mismatch');
     this.#validateEventChain(state.events);
     for (const [keyId, entry] of Object.entries(state.keys)) {
-      if (!KEY_ID_RE.test(keyId) || !entry || typeof entry.publicKey !== 'string' || typeof entry.revoked !== 'boolean' || !Array.isArray(entry.permissions)) throw fail('NOTIFICATION_TRUST_REGISTRY_CORRUPT', 'Trust registry key entry is invalid');
+      const entryFields = entry?.revoked
+        ? ['publicKey', 'revoked', 'permissions', 'trustedAt', 'trustedBy', 'revokedAt', 'revokedBy']
+        : ['publicKey', 'revoked', 'permissions', 'trustedAt', 'trustedBy'];
+      if (!KEY_ID_RE.test(keyId) || !exactFields(entry, entryFields) || typeof entry.publicKey !== 'string' || entry.publicKey.length > 512 ||
+          typeof entry.revoked !== 'boolean' || !Array.isArray(entry.permissions) || entry.permissions.length === 0 ||
+          entry.permissions.some(permission => permission !== 'sign_recovery_decision') ||
+          typeof entry.trustedAt !== 'string' || typeof entry.trustedBy !== 'string' || !entry.trustedBy ||
+          (entry.revoked && (typeof entry.revokedAt !== 'string' || typeof entry.revokedBy !== 'string' || !entry.revokedBy))) {
+        throw fail('NOTIFICATION_TRUST_REGISTRY_CORRUPT', 'Trust registry key entry is invalid');
+      }
       try { validatePublicKey(entry.publicKey); } catch { throw fail('NOTIFICATION_TRUST_REGISTRY_CORRUPT', 'Trust registry contains an invalid public key'); }
     }
     return state;

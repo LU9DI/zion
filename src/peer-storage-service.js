@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, open, link, unlink, lstat, chmod, readdir, readFile, rename, rm } from 'node:fs/promises';
+import { mkdir, open, link, unlink, lstat, chmod, readdir, rename, rm } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import { createStoreReceipt, validateStoreRequest } from './replication-receipts.js';
 import { PeerAbuseGuard } from './fair-share-policy.js';
+import { readBoundedFile, readLockOwnerFile } from './bounded-file-read.js';
 
 const SHA256 = /^[a-f0-9]{64}$/;
 const TRANSFER_ID = /^[a-f0-9]{32}$/;
@@ -38,8 +39,10 @@ export class OpaqueReplicaStore {
       return this.maxStorageBytes;
     }
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) throw new Error('Storage quota config must be a bounded regular non-symlink file');
-    const saved = JSON.parse(await readFile(this.quotaConfigPath, 'utf8'));
-    if (saved?.version !== 1 || !Number.isSafeInteger(saved.capacityBytes) || saved.capacityBytes < this.maxChunkBytes || saved.capacityBytes > Number.MAX_SAFE_INTEGER) {
+    const saved = JSON.parse((await readBoundedFile(this.quotaConfigPath, 4096)).toString('utf8'));
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved) ||
+        Object.keys(saved).length !== 2 || !['version', 'capacityBytes'].every(k => Object.hasOwn(saved, k)) ||
+        saved.version !== 1 || !Number.isSafeInteger(saved.capacityBytes) || saved.capacityBytes < this.maxChunkBytes || saved.capacityBytes > Number.MAX_SAFE_INTEGER) {
       throw new Error('Invalid persisted storage quota configuration');
     }
     this.maxStorageBytes = saved.capacityBytes;
@@ -94,7 +97,7 @@ export class OpaqueReplicaStore {
     }
     try { return await operation(); }
     finally {
-      try { const owner = JSON.parse(await readFile(path.join(this.lockPath, 'owner.json'), 'utf8'));
+      try { const owner = await readLockOwnerFile(path.join(this.lockPath, 'owner.json'));
         if (owner.pid === process.pid && owner.token === token) await rm(this.lockPath, { recursive: true, force: true });
       } catch { /* fail closed if ownership cannot be verified */ }
     }
@@ -104,7 +107,7 @@ export class OpaqueReplicaStore {
     try {
       info = await lstat(this.lockPath);
       if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Replica storage lock is not a real directory');
-      owner = JSON.parse(await readFile(path.join(this.lockPath, 'owner.json'), 'utf8'));
+      owner = await readLockOwnerFile(path.join(this.lockPath, 'owner.json'));
     } catch (error) {
       if (error.code === 'ENOENT') return;
       if (Date.now() - (info?.mtimeMs ?? Date.now()) < this.lockStaleMs) return;
@@ -147,15 +150,10 @@ export class OpaqueReplicaStore {
     return Object.freeze({ id, bytes: envelope.length, alreadyPresent: false });
   }
   async get(id) {
-    const file = this.#path(id); const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-    const handle = await open(file, fsConstants.O_RDONLY | noFollow);
-    try {
-      const st = await handle.stat();
-      if (!st.isFile() || st.size < 33 || st.size > this.maxChunkBytes) throw new Error('Invalid stored replica file');
-      const bytes = await handle.readFile();
-      if (createHash('sha256').update(bytes).digest('hex') !== id || !bytes.subarray(0, 5).equals(ENVELOPE_MAGIC)) throw new Error('Stored replica integrity check failed');
-      return bytes;
-    } finally { await handle.close(); }
+    const file = this.#path(id);
+    const bytes = await readBoundedFile(file, this.maxChunkBytes);
+    if (bytes.length < 33 || createHash('sha256').update(bytes).digest('hex') !== id || !bytes.subarray(0, 5).equals(ENVELOPE_MAGIC)) throw new Error('Stored replica integrity check failed');
+    return bytes;
   }
   /** Bounded size probe so GET admission can charge its byte budget before reading the chunk. */
   async chunkSize(id) {
@@ -229,8 +227,10 @@ export class OpaqueReplicaStore {
         try {
           const st = await lstat(checkpoint);
           if (!st.isFile() || st.isSymbolicLink() || st.size > 16 * 1024 * 1024) throw new Error('Audit checkpoint is not a bounded regular file');
-          const state = JSON.parse(await readFile(checkpoint, 'utf8'));
-          if (state?.version !== 1 || !Array.isArray(state.ids) || !Number.isSafeInteger(state.nextIndex) ||
+          const state = JSON.parse((await readBoundedFile(checkpoint, 16 * 1024 * 1024)).toString('utf8'));
+          if (!state || typeof state !== 'object' || Array.isArray(state) ||
+              Object.keys(state).length !== 3 || !['version', 'ids', 'nextIndex'].every(k => Object.hasOwn(state, k)) ||
+              state.version !== 1 || !Array.isArray(state.ids) || !Number.isSafeInteger(state.nextIndex) ||
               state.nextIndex < 0 || state.nextIndex > state.ids.length || state.ids.length > maxEntries ||
               state.ids.some(id => typeof id !== 'string' || !SHA256.test(id)) ||
               state.ids.some((id, i) => i > 0 && state.ids[i - 1] >= id)) {

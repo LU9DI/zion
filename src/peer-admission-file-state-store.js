@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
+import { readBoundedFileSync } from './bounded-file-read.js';
 
 const VERSION = 1;
 const DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
@@ -9,16 +10,20 @@ const CONSUMED_INVITATION = /^[a-f0-9]{64}:[a-f0-9]{32}$/;
 const hash = value => createHash('sha256').update(value).digest('hex');
 const payloadFor = state => JSON.stringify({ version: VERSION, state });
 const emptyState = () => ({ version: 1, consumed: [], admissions: [] });
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+
 
 function validState(state) {
-  if (!state || state.version !== 1 ||
+  if (!exactFields(state, ['version', 'consumed', 'admissions']) || state.version !== 1 ||
     !Array.isArray(state.consumed) || state.consumed.length > MAX_RECORDS ||
     !state.consumed.every(x => typeof x === 'string' && CONSUMED_INVITATION.test(x)) ||
     new Set(state.consumed).size !== state.consumed.length ||
     !Array.isArray(state.admissions) || state.admissions.length > MAX_RECORDS ||
-    !state.admissions.every(x => x && typeof x.subjectNodeId === 'string' &&
+    !state.admissions.every(x => exactFields(x, ['subjectNodeId', 'issuerNodeIds']) && typeof x.subjectNodeId === 'string' &&
       /^[a-f0-9]{64}$/.test(x.subjectNodeId) && Array.isArray(x.issuerNodeIds) &&
-      x.issuerNodeIds.length > 0 &&
+      x.issuerNodeIds.length > 0 && x.issuerNodeIds.length <= 64 &&
       x.issuerNodeIds.every(id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)) &&
       new Set(x.issuerNodeIds).size === x.issuerNodeIds.length)) return false;
   return new Set(state.admissions.map(x => x.subjectNodeId)).size === state.admissions.length;
@@ -40,17 +45,21 @@ export class FilePeerAdmissionStateStore {
   }
 
   load() {
-    if (!existsSync(this.path)) return emptyState();
-    const bytes = readFileSync(this.path);
-    if (bytes.length > this.maxBytes) {
-      throw Object.assign(new Error('Peer admission snapshot exceeds configured limit'), { code: 'ZION_ADMISSION_STATE_TOO_LARGE' });
+    let bytes;
+    try { bytes = readBoundedFileSync(this.path, this.maxBytes); }
+    catch (error) {
+      if (error?.code === 'ENOENT') return emptyState();
+      if (error?.code === 'REA_FILE_TOO_LARGE') {
+        throw Object.assign(new Error('Peer admission snapshot exceeds configured limit'), { code: 'ZION_ADMISSION_STATE_TOO_LARGE' });
+      }
+      throw Object.assign(new Error('Peer admission snapshot failed integrity validation'), { code: 'ZION_ADMISSION_STATE_CORRUPT' });
     }
     let parsed;
     try { parsed = JSON.parse(bytes.toString('utf8')); }
     catch {
       throw Object.assign(new Error('Peer admission snapshot is not valid JSON'), { code: 'ZION_ADMISSION_STATE_CORRUPT' });
     }
-    if (!parsed || parsed.version !== VERSION || !validState(parsed.state) ||
+    if (!exactFields(parsed, ['version', 'state', 'checksum']) || parsed.version !== VERSION || !validState(parsed.state) ||
       typeof parsed.checksum !== 'string' || hash(payloadFor(parsed.state)) !== parsed.checksum) {
       throw Object.assign(new Error('Peer admission snapshot failed integrity validation'), { code: 'ZION_ADMISSION_STATE_CORRUPT' });
     }

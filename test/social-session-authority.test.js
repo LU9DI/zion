@@ -146,3 +146,26 @@ test('HTTP session endpoint rejects replayed proof and missing session tokens', 
   const noSession = await fetch(base + '/api/v1/inbox?recipient=' + encodeURIComponent(f.alice.identityId));
   assert.equal(noSession.status, 401);
 });
+
+// Strict v1 conformance (docs/SOCIAL_SESSION_AUTH.md; WHITEPAPER §12).
+// Reproduced before fixing: a signer-authorized unknown proof field and a
+// non-canonical signature both created sessions.
+test('strict conformance rejects unknown proof fields and non-canonical signatures', async t => {
+  const { sign } = await import('node:crypto');
+  const canonical = v => Array.isArray(v) ? `[${v.map(canonical).join(',')}]`
+    : (v && typeof v === 'object' ? `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}` : JSON.stringify(v));
+  const f = await fixture(t);
+  for (const mutate of [
+    proof => {
+      const { signature, ...rest } = proof;
+      const body = { ...rest, admin: true };
+      return { ...body, signature: sign(null, Buffer.from(canonical(body)), f.aliceKeys.signingPrivateKeyPem).toString('base64') };
+    },
+    proof => ({ ...proof, signature: `${proof.signature.replace(/=+$/, '')} \n` }),
+  ]) {
+    const challenge = await f.authority.issueChallenge(f.alice.identityId);
+    const proof = mutate(createSocialAuthenticationProof(challenge, f.aliceKeys.signingPrivateKeyPem));
+    await assert.rejects(f.authority.createSession(proof), /invalid_or_expired_challenge/);
+  }
+  assert.equal((await login(f.authority, f.alice, f.aliceKeys)).identityId, f.alice.identityId);
+});

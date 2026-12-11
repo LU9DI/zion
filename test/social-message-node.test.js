@@ -151,3 +151,24 @@ test('social message node refuses plaintext remote binding without explicit opt-
   assert.equal(node.server.headersTimeout, 10_000);
   assert.equal(node.server.requestTimeout, 15_000);
 });
+
+test('social message node rejects non-JSON bodies and ambiguous query parameters', async t => {
+  const { request, message } = await fixture(t);
+  const wrongType = await request('/api/v1/messages', {
+    method: 'POST', body: JSON.stringify(message), headers: { 'content-type': 'text/plain' },
+  });
+  assert.equal(wrongType.status, 415);
+  for (const path of [
+    '/api/v1/inbox?recipient=bob&recipient=bob',
+    '/api/v1/inbox?recipient=bob&unexpected=1',
+    '/api/v1/inbox?recipient=bob&limit=0',
+    '/api/v1/inbox?recipient=bob&limit=1.5',
+    '/api/v1/inbox?recipient=bob&after=-1',
+  ]) {
+    assert.equal((await request(path)).status, 400, path);
+  }
+  const queryOnPost = await request('/api/v1/messages?unexpected=1', {
+    method: 'POST', body: JSON.stringify(message),
+  });
+  assert.equal(queryOnPost.status, 400);
+});

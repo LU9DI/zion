@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { closeSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -220,4 +220,53 @@ test('resumes cleanup after crash between atomic target link and staging cleanup
   assert.equal(readdirSync(f.stagingDir).length, 0);
   const ledger = JSON.parse(readFileSync(join(f.root, '.witness-replay-ledger.json'), 'utf8'));
   assert.equal(Object.values(ledger.entries)[0].status, 'COMMITTED');
+});
+
+// Strict v1 conformance (docs/WHITEPAPER.md section 12; P2-17).
+// Reproduced before fixing: a signer-authorized unknown sidecar field and
+// a non-canonical signature were recovered/promoted.
+test('strict conformance quarantines signed unknown fields and non-canonical signatures', t => {
+  const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
+    : (value && typeof value === 'object'
+      ? `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${canonical(value[k])}`).join(',')}}`
+      : JSON.stringify(value));
+  for (const mutate of [
+    (meta, keys) => {
+      const { signature, ...rest } = meta;
+      const body = { ...rest, admin: true };
+      return { ...body, signature: sign(null, Buffer.from(canonical(body)), keys.privateKey).toString('base64') };
+    },
+    meta => ({ ...meta, signature: `${meta.signature.replace(/=+$/, '')} \n` }),
+  ]) {
+    const f = fixture(t);
+    const s = f.stage();
+    const meta = JSON.parse(readFileSync(s.metaPath, 'utf8'));
+    writeFileSync(s.metaPath, JSON.stringify(mutate(meta, f.keys)));
+    const result = recoverWitnessTemporaries(f);
+    assert.equal(result.recovered, 0);
+    assert.equal(result.quarantined, 1);
+  }
+});
+
+test('replay ledger with unknown fields or malformed entries fails closed', t => {
+  for (const ledger of [
+    { schemaVersion: 1, entries: {}, unexpected: true },
+    { schemaVersion: 1, entries: { 'publisher-A:not-a-nonce': {
+      metadataId: randomUUID(), status: 'COMMITTED', targetPath: 'published/x.bin', targetHash: 'a'.repeat(64),
+    } } },
+    { schemaVersion: 1, entries: { [`publisher-A:${randomUUID()}`]: {
+      metadataId: randomUUID(), status: 'COMMITTED', targetPath: '../escape.bin', targetHash: 'a'.repeat(64),
+    } } },
+    { schemaVersion: 1, entries: { [`publisher-A:${randomUUID()}`]: {
+      metadataId: randomUUID(), status: 'COMMITTED', targetPath: 'published/x.bin',
+      targetHash: 'a'.repeat(64), unexpected: true,
+    } } },
+  ]) {
+    const f = fixture(t);
+    const staged = f.stage();
+    writeFileSync(join(f.root, '.witness-replay-ledger.json'), JSON.stringify(ledger));
+    assert.throws(() => recoverWitnessTemporaries(f), /replay ledger is corrupt/);
+    assert.equal(awaitlessExists(staged.target), false);
+    assert.equal(awaitlessExists(staged.temp), true);
+  }
 });

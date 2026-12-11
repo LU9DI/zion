@@ -73,3 +73,27 @@ test('fails closed on corrupted durable audit state', t => {
     writeFileSync(path,'corrupt');
   assert.throws(()=>new StorageAuditSessions({auditorIdentity:auditor,stateStore:store}),{code:'ZION_AUDIT_STATE_CORRUPT'});
 });
+
+// Strict v1 conformance (docs/WHITEPAPER.md section 12; P2-17).
+// Reproduced before fixing: unknown envelope fields and non-canonical
+// signatures verified on both challenge and response envelopes.
+test('strict conformance rejects unknown fields and non-canonical signatures', () => {
+  const auditor = identity(), peer = identity(), data = Buffer.alloc(5000, 7);
+  const sessions = new StorageAuditSessions({ auditorIdentity: auditor, now: () => 1_000_000 });
+  const envelope = sessions.issue({ commitment: createStorageCommitment(data, { leafSize: 1024 }), peerNodeId: peer.nodeId, sampleCount: 2 });
+  const trusted = { isTrustedAuditor: () => true, now: 1_000_000 };
+  assert.equal(verifyStorageAuditChallenge(envelope, trusted).ok, true);
+  assert.equal(verifyStorageAuditChallenge({ ...envelope, admin: true }, trusted).ok, false);
+  assert.equal(verifyStorageAuditChallenge(
+    { ...envelope, signature: `${envelope.signature.replace(/=+$/, '')} \n` }, trusted).ok, false);
+  assert.equal(verifyStorageAuditChallenge(
+    { ...envelope, challenge: { ...envelope.challenge, admin: true } }, trusted).ok, false);
+  const signed = signStorageAuditResponse({ response: answerStorageChallenge(data, envelope.challenge), peerIdentity: peer });
+  assert.equal(sessions.verify({ envelope, signedResponse: { ...signed, admin: true } }).reason, 'invalid-peer-envelope');
+  // Rejected envelopes do not consume the challenge.
+  assert.equal(sessions.verify({ envelope, signedResponse: signed }).ok, true);
+  assert.throws(() => signStorageAuditResponse({
+    response: answerStorageChallenge(data, envelope.challenge),
+    peerIdentity: { ...peer, privateKey: identity().privateKey },
+  }), /Invalid peer identity/);
+});

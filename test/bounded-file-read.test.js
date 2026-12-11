@@ -52,3 +52,40 @@ test('B5: identity directory refuses an oversized store file on load', async t =
   const directory = new SocialIdentityDirectory({ filePath, maxFileBytes: 1024 });
   await assert.rejects(directory.init(), /read ceiling/);
 });
+
+test('lock owner records are bounded and closed-shape', async t => {
+  const { readLockOwnerFile } = await import('../src/bounded-file-read.js');
+  const dir = await mkdtemp(join(tmpdir(), 'zion-lock-owner-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const ownerPath = join(dir, 'owner.json');
+  const valid = { pid: 1234, token: 'a'.repeat(32), createdAt: 1000 };
+  await writeFile(ownerPath, JSON.stringify(valid));
+  assert.deepEqual(await readLockOwnerFile(ownerPath), valid);
+
+  for (const invalid of [
+    { ...valid, unexpected: true },
+    { ...valid, token: 'not-a-token' },
+    { ...valid, pid: 0 },
+    { ...valid, createdAt: -1 },
+    { pid: valid.pid, token: valid.token },
+  ]) {
+    await writeFile(ownerPath, JSON.stringify(invalid));
+    await assert.rejects(readLockOwnerFile(ownerPath), error => error.code === 'REA_LOCK_OWNER_INVALID');
+  }
+
+  await writeFile(ownerPath, `${' '.repeat(5000)}${JSON.stringify(valid)}`);
+  await assert.rejects(readLockOwnerFile(ownerPath), error => error.code === 'REA_FILE_TOO_LARGE');
+
+  // A fresh lock directory whose owner record is malformed is not reaped as
+  // a dead owner's lock: contention fails closed instead.
+  const root = await mkdtemp(join(tmpdir(), 'zion-lock-owner-store-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new EncryptedChunkStore(root, randomBytes(32), { maxChunkBytes: 64, maxStorageBytes: 4096 });
+  await store.init();
+  store.lockWaitMs = 100;
+  await mkdir(join(root, '.rea-write-lock'), { mode: 0o700 });
+  await writeFile(join(root, '.rea-write-lock', 'owner.json'), JSON.stringify({
+    pid: 999999, token: 'b'.repeat(32), createdAt: Date.now() - 60_000, unexpected: true,
+  }));
+  await assert.rejects(store.put(Buffer.alloc(10, 1)), error => error.code === 'REA_LOCK_TIMEOUT');
+});

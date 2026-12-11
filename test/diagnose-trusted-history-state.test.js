@@ -41,3 +41,12 @@ test('rejects a symlink state path where O_NOFOLLOW is supported', t => {
   const result = diagnoseTrustedHistoryState({ statePath: link });
   assert.equal(result.state.status, 'invalid-or-unreadable');
 });
+
+test('flags trusted state with unknown fields even when checksum is recomputed', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'zion-state-diag-closed-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'state.json');
+  const body = { schemaVersion: 1, lastRevision: 3, lastCheckpointSha256: 'a'.repeat(64), headIssuedAt: 1234, unexpected: true };
+  writeFileSync(path, JSON.stringify({ ...body, stateSha256: sha256(JSON.stringify(body)) }));
+  const result = diagnoseTrustedHistoryState({ statePath: path });
+  assert.equal(result.state.status, 'invalid-or-unreadable');
+});

@@ -1,0 +1,17 @@
+{
+  "description": "Zion signed gossip event v1 deterministic test vector. The seed below is a public test-only value; never use it as a real identity. canonicalBody is the UTF-8 canonical JSON (sorted keys) of the immutable signed body {originId, type, createdAt, ttlMs, chunkId}; eventId is its lowercase hex SHA-256 and originSignature is the Ed25519 signature over the same bytes. hopsRemaining, originPublicKeyPem and originSignature are forwarding/verification metadata outside the signed body. Strict v1 conformance: unknown fields rejected, Ed25519 origin key only, bounded PEM, canonical base64 signature of 64 bytes.",
+  "version": 1,
+  "originSeedHex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+  "event": {
+    "originId": "8daff2ad9bf0a51ede672f42d6a09a3c1c550f253ec5bef5a4cb9ab8557a8370",
+    "type": "chunk-available",
+    "createdAt": 1735689600000,
+    "ttlMs": 300000,
+    "chunkId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "eventId": "7990aabfddf2f00557c40203ca35ebf54e52b7affec8d3d2f3a9bf78fad96f3e",
+    "hopsRemaining": 8,
+    "originPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAzRSzf5VulTGU/3+3Oz2B3MVh1hp1OAlLfD4aZD7l86o=\n-----END PUBLIC KEY-----\n",
+    "originSignature": "f1oY4mV084GYuPwwl/89AehEHaGvo8+KDZXfxmmqGbddGk7geTmiCAyw6tJsERYA0WTQLYHpQsZt4XFJklrwCA=="
+  },
+  "canonicalBody": "{\"chunkId\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"createdAt\":1735689600000,\"originId\":\"8daff2ad9bf0a51ede672f42d6a09a3c1c550f253ec5bef5a4cb9ab8557a8370\",\"ttlMs\":300000,\"type\":\"chunk-available\"}"
+}

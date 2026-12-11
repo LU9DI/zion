@@ -80,3 +80,29 @@ test('rejects signed decision if its case report becomes stale', () => {
   assert.equal(casebook.read(caseId).reportSha256, envelope.reportSha256);
   assert.equal(store.read(decisionId, { now: now + 1000 }).status, 'stale-invalidated');
 });
+
+// Strict v1 conformance (docs/WHITEPAPER.md section 12; P2-17).
+// Reproduced before fixing: unknown record fields and non-canonical
+// signatures verified as valid, and read() parsed unbounded stored files.
+test('strict conformance rejects unknown fields, non-canonical signature, oversized records', () => {
+  const { store, request, root } = setup();
+  store.signDecision(request);
+  const path = join(root, 'signed-decisions', `signed-decision-${decisionId}.json`);
+  const record = JSON.parse(readFileSync(path, 'utf8'));
+  assert.equal(store.verifyDecision(record, { now: now + 1000 }).status, 'valid');
+  for (const bad of [
+    { ...record, admin: true },
+    { ...record, schemaVersion: 99 },
+    { ...record, approver: ' operator:test ' },
+    { ...record, reportSha256: 'not-a-hash' },
+  ]) {
+    assert.throws(() => store.verifyDecision(bad, { now: now + 1000 }),
+      error => error.code === 'NOTIFICATION_SIGNED_DECISION_INVALID_RECORD');
+  }
+  assert.throws(() => store.verifyDecision(
+    { ...record, signature: record.signature.replace(/=+$/, '') }, { now: now + 1000 }),
+    error => error.code === 'NOTIFICATION_SIGNED_DECISION_INVALID_SIGNATURE');
+  writeFileSync(path, JSON.stringify({ ...record, pad: 'x'.repeat(100_000) }));
+  assert.throws(() => store.read(decisionId, { now: now + 1000 }),
+    error => error.code === 'NOTIFICATION_SIGNED_DECISION_INVALID_RECORD');
+});

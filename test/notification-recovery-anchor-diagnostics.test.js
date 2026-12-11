@@ -358,3 +358,15 @@ test('diagnostics rejects a replayed remote witness response with the wrong nonc
   assert.equal(report.freshness.code, 'challenge-nonce-mismatch');
   assert.equal(report.overall, 'attention_required');
 });
+
+test('diagnostics refuses oversized checkpoint and lock files before parsing', () => {
+  const ctx = fixture();
+  writeFileSync(ctx.anchorPath, `${' '.repeat(5000)}${JSON.stringify(ctx.checkpoint)}`, { mode: 0o600 });
+  writeFileSync(`${ctx.anchorPath}.lock`, `${' '.repeat(5000)}${JSON.stringify({ pid: 1, acquiredAt: 1, token: 'x' })}`, { mode: 0o600 });
+  const report = inspectPersistentAnchorState({ anchorPath: ctx.anchorPath });
+  assert.equal(report.overall, 'attention_required');
+  assert.equal(report.checkpoint.state, 'untrusted');
+  assert.equal(report.checkpoint.issue.code, 'FILE_TOO_LARGE');
+  assert.equal(report.lock.state, 'malformed');
+  assert.equal(report.lock.issue.code, 'FILE_TOO_LARGE');
+});

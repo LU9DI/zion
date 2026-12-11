@@ -1,10 +1,10 @@
 import {
-  createHash, sign as cryptoSign, verify as cryptoVerify, randomUUID,
+  createHash, createPublicKey, sign as cryptoSign, verify as cryptoVerify, randomUUID,
 } from 'node:crypto';
 import {
   closeSync, constants as fsConstants, existsSync, fstatSync, fsyncSync,
-  linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync,
-  renameSync, statSync, unlinkSync, writeFileSync, readFileSync as readFileSync2,
+  linkSync, lstatSync, mkdirSync, openSync, readdirSync, readSync,
+  renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -12,6 +12,88 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const STATES = new Set(['STAGING', 'SYNCED', 'READY_FOR_COMMIT']);
 const HASH_RE = /^[a-f0-9]{64}$/;
 const NONCE_RE = /^[a-f0-9-]{32,64}$/i;
+// Strict v1 wire conformance (docs/WHITEPAPER.md section 12;
+// AUDIT_CURRENT_ZION P2-17): closed sidecar field set even when signed,
+// typed fields, canonical base64 signature, Ed25519 publisher key only.
+const META_FIELDS = ['schemaVersion', 'publisherId', 'sessionNonce', 'sessionTimestamp',
+  'tokenId', 'targetPath', 'targetHash', 'byteLength', 'state', 'fsynced', 'metadataId', 'signature'];
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+function decodeCanonicalSignature(value) {
+  if (typeof value !== 'string' || value.length > 128) return null;
+  const decoded = Buffer.from(value, 'base64');
+  return decoded.length === 64 && decoded.toString('base64') === value ? decoded : null;
+}
+const MAX_LEDGER_BYTES = 64 * 1024 * 1024;
+const MAX_LEDGER_ENTRIES = 100_000;
+const MAX_LOCK_BYTES = 4096;
+function readBoundedRegularFileSync(path, maxBytes) {
+  const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxBytes) throw new Error('bounded regular file required');
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const buffer = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1 - total));
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) throw new Error('bounded regular file required');
+      chunks.push(buffer.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } finally { closeSync(fd); }
+}
+function hashRegularFileNoFollowSync(path, expectedBytes) {
+  const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size !== expectedBytes) throw new Error('temporary-content-hash-mismatch');
+    const hash = createHash('sha256');
+    const buffer = Buffer.alloc(64 * 1024);
+    let total = 0;
+    for (;;) {
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > expectedBytes) throw new Error('temporary-content-hash-mismatch');
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    if (total !== expectedBytes) throw new Error('temporary-content-hash-mismatch');
+    return hash.digest('hex');
+  } finally { closeSync(fd); }
+}
+function validLedgerShape(parsed) {
+  if (!exactFields(parsed, ['schemaVersion', 'entries']) || parsed.schemaVersion !== 1 ||
+      !parsed.entries || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries) ||
+      (Object.getPrototypeOf(parsed.entries) !== Object.prototype && Object.getPrototypeOf(parsed.entries) !== null) ||
+      Object.keys(parsed.entries).length > MAX_LEDGER_ENTRIES) return false;
+  return Object.entries(parsed.entries).every(([key, entry]) => {
+    const separator = key.lastIndexOf(':');
+    return separator > 0 && separator <= 256 && NONCE_RE.test(key.slice(separator + 1)) &&
+      exactFields(entry, ['metadataId', 'status', 'targetPath', 'targetHash']) &&
+      typeof entry.metadataId === 'string' && /^[a-f0-9-]{36}$/i.test(entry.metadataId) &&
+      ['RESERVED', 'COMMITTED'].includes(entry.status) &&
+      typeof entry.targetPath === 'string' && !!entry.targetPath && entry.targetPath.length <= 1024 &&
+      !isAbsolute(entry.targetPath) && !entry.targetPath.split(/[\\/]/).includes('..') &&
+      HASH_RE.test(entry.targetHash ?? '');
+  });
+}
+function validMetaShape(meta) {
+  return exactFields(meta, META_FIELDS) && meta.schemaVersion === 1 &&
+    typeof meta.publisherId === 'string' && !!meta.publisherId.trim() && meta.publisherId.length <= 256 &&
+    typeof meta.sessionNonce === 'string' && NONCE_RE.test(meta.sessionNonce) &&
+    Number.isSafeInteger(meta.sessionTimestamp) && meta.sessionTimestamp >= 0 &&
+    (meta.tokenId === null || (typeof meta.tokenId === 'string' && meta.tokenId.length <= 256)) &&
+    typeof meta.targetPath === 'string' && !!meta.targetPath && meta.targetPath.length <= 1024 &&
+    HASH_RE.test(meta.targetHash ?? '') &&
+    Number.isSafeInteger(meta.byteLength) && meta.byteLength >= 0 &&
+    STATES.has(meta.state) && typeof meta.fsynced === 'boolean' &&
+    typeof meta.metadataId === 'string' && /^[a-f0-9-]{36}$/i.test(meta.metadataId) &&
+    !!decodeCanonicalSignature(meta.signature);
+}
 
 function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
@@ -115,10 +197,10 @@ function recoverWitnessTemporariesUnlocked({ root, stagingDir, quarantineDir, au
   let replayLedger = Object.create(null);
   if (existsSync(ledgerPath)) {
     let parsed;
-    try { parsed = JSON.parse(readFileSync2(ledgerPath, 'utf8')); }
+    try { parsed = JSON.parse(readBoundedRegularFileSync(ledgerPath, MAX_LEDGER_BYTES)); }
     catch { throw new Error('replay ledger is corrupt; refusing recovery'); }
-    if (!parsed || parsed.schemaVersion !== 1 || !parsed.entries || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) throw new Error('replay ledger is corrupt; refusing recovery');
-    replayLedger = parsed.entries;
+    if (!validLedgerShape(parsed)) throw new Error('replay ledger is corrupt; refusing recovery');
+    replayLedger = Object.assign(Object.create(null), parsed.entries);
   }
   const persistLedger = () => {
     const tempPath = `${ledgerPath}.${process.pid}.${randomUUID()}.tmp`;
@@ -143,6 +225,7 @@ function recoverWitnessTemporariesUnlocked({ root, stagingDir, quarantineDir, au
     emit('Witness temporary quarantined', { id, reason, files: moved.map(p => relative(dataRoot, p)) });
   };
   const names = readdirSync(staging).sort();
+  if (names.length > 100_000) throw new Error('witness staging directory exceeds scan limit; refusing recovery');
   const temps = names.filter(n => n.endsWith('.tmp'));
   const pairedMeta = new Set();
   for (const name of temps) {
@@ -150,19 +233,22 @@ function recoverWitnessTemporariesUnlocked({ root, stagingDir, quarantineDir, au
     if (!existsSync(metaPath)) { quarantineItem([temp], 'missing-metadata', id); continue; }
     pairedMeta.add(metaPath);
     try {
-      regularFile(temp); regularFile(metaPath);
-      const bytes = readFileSync(temp); const rawMeta = readFileSync(metaPath);
-      if (rawMeta.length > 64 * 1024) throw new Error('metadata-too-large');
-      const meta = JSON.parse(rawMeta.toString('utf8'));
-      if (meta.schemaVersion !== 1 || !STATES.has(meta.state) || meta.state !== 'READY_FOR_COMMIT' || meta.fsynced !== true) throw new Error('not-ready-or-not-fsynced');
-      const publicKey = publisherKeys.get(meta.publisherId);
-      if (!publicKey || typeof meta.signature !== 'string' || !cryptoVerify(null, signedPayload(meta), publicKey, Buffer.from(meta.signature, 'base64'))) throw new Error('invalid-publisher-signature');
+      const tempStat = regularFile(temp); regularFile(metaPath);
+      const meta = JSON.parse(readBoundedRegularFileSync(metaPath, 64 * 1024));
+      if (!validMetaShape(meta)) throw new Error('invalid-metadata-shape');
+      if (meta.state !== 'READY_FOR_COMMIT' || meta.fsynced !== true) throw new Error('not-ready-or-not-fsynced');
+      // Size gate before reading the payload into memory.
+      if (tempStat.size !== meta.byteLength) throw new Error('temporary-content-hash-mismatch');
+      let publicKey = publisherKeys.get(meta.publisherId);
+      try { publicKey = publicKey?.type === 'public' ? publicKey : publicKey && createPublicKey(publicKey); } catch { publicKey = null; }
+      if (!publicKey || publicKey.asymmetricKeyType !== 'ed25519' ||
+          !cryptoVerify(null, signedPayload(meta), publicKey, decodeCanonicalSignature(meta.signature))) throw new Error('invalid-publisher-signature');
       if (!NONCE_RE.test(meta.sessionNonce ?? '') || !Number.isSafeInteger(meta.sessionTimestamp) || meta.sessionTimestamp > now + 30_000 || now - meta.sessionTimestamp > maxSessionAgeMs) throw new Error('expired-or-invalid-session');
       const nonceKey = `${meta.publisherId}:${meta.sessionNonce}`;
       const priorUse = replayLedger[nonceKey];
       if (priorUse && priorUse.metadataId !== meta.metadataId) throw new Error('replayed-session-nonce');
       if (!isSessionValid({ publisherId: meta.publisherId, sessionNonce: meta.sessionNonce, sessionTimestamp: meta.sessionTimestamp, tokenId: meta.tokenId })) throw new Error('session-revoked-or-invalid');
-      if (bytes.length !== meta.byteLength || sha256(bytes) !== meta.targetHash) throw new Error('temporary-content-hash-mismatch');
+      if (hashRegularFileNoFollowSync(temp, meta.byteLength) !== meta.targetHash) throw new Error('temporary-content-hash-mismatch');
       const target = safeTarget(dataRoot, meta.targetPath);
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
       // Persist nonce reservation before commit. Same metadata may resume after a crash; a different record cannot reuse it.
@@ -170,8 +256,7 @@ function recoverWitnessTemporariesUnlocked({ root, stagingDir, quarantineDir, au
       if (existsSync(target)) {
         // Resume the narrow crash window after link(target) but before staging cleanup.
         const targetStat = regularFile(target);
-        const targetBytes = readFileSync(target);
-        if (priorUse?.metadataId === meta.metadataId && targetStat.size === meta.byteLength && sha256(targetBytes) === meta.targetHash) {
+        if (priorUse?.metadataId === meta.metadataId && targetStat.size === meta.byteLength && hashRegularFileNoFollowSync(target, meta.byteLength) === meta.targetHash) {
           unlinkSync(temp); unlinkSync(metaPath); fsyncDirectory(staging);
           replayLedger[nonceKey] = { ...replayLedger[nonceKey], status: 'COMMITTED' }; persistLedger();
           emit('Recovered Orphaned Commit', { id, publisherId: meta.publisherId, sessionNonce: meta.sessionNonce, targetPath: meta.targetPath, targetHash: meta.targetHash, byteLength: meta.byteLength, resumedAfterCrash: true });
@@ -218,7 +303,11 @@ export function recoverWitnessTemporaries(options = {}) {
       if (error.code !== 'EEXIST') throw error;
       // Reclaim only a parseable lock whose owner process is demonstrably gone.
       try {
-        const lock = JSON.parse(readFileSync2(lockPath, 'utf8'));
+        const lock = JSON.parse(readBoundedRegularFileSync(lockPath, MAX_LOCK_BYTES));
+        if (!exactFields(lock, ['pid', 'startedAt']) || !Number.isSafeInteger(lock.pid) || lock.pid < 1 ||
+            !Number.isSafeInteger(lock.startedAt) || lock.startedAt < 0) {
+          throw new Error('malformed witness recovery lock');
+        }
         let alive = true;
         try { process.kill(lock.pid, 0); } catch (probeError) { if (probeError.code === 'ESRCH') alive = false; }
         if (!alive) { unlinkSync(lockPath); continue; }

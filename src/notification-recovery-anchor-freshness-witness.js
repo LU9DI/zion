@@ -4,6 +4,18 @@ const ID = /^[a-zA-Z0-9._:-]{1,128}$/;
 const HASH = /^[a-f0-9]{64}$/;
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const payload = witness => JSON.stringify({ schemaVersion: witness.schemaVersion, witnessId: witness.witnessId, sequence: witness.sequence, issuedAt: witness.issuedAt, historyHeadSha256: witness.historyHeadSha256, witnessKeyId: witness.witnessKeyId });
+// Strict v1 wire conformance (docs/WHITEPAPER.md section 12;
+// AUDIT_CURRENT_ZION P2-17): closed field set, canonical base64
+// signature of 64 bytes.
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+function decodeCanonicalSignature(value) {
+  if (typeof value !== 'string' || value.length > 128) return null;
+  const decoded = Buffer.from(value, 'base64');
+  return decoded.length === 64 && decoded.toString('base64') === value ? decoded : null;
+}
+
 
 export function notificationRecoveryAnchorFreshnessWitnessSha256(witness) {
   if (!witness || typeof witness.signature !== 'string') throw new TypeError('Malformed freshness witness');
@@ -22,7 +34,7 @@ export function createNotificationRecoveryAnchorFreshnessWitness({ witnessId, se
 /** Verify independent freshness evidence and bind it to the exact head of the supplied history. */
 export function verifyNotificationRecoveryAnchorFreshnessWitness({ witness, publicKey, expectedWitnessKeyId, expectedHistoryHeadSha256, now = Date.now(), maxAgeMs = 300_000, minimumSequence = 1 } = {}) {
   const invalid = code => ({ valid: false, code });
-  if (!witness || witness.schemaVersion !== 1 || !ID.test(witness.witnessId ?? '') || !ID.test(witness.witnessKeyId ?? '') || !Number.isSafeInteger(witness.sequence) || witness.sequence < 1 || !Number.isSafeInteger(witness.issuedAt) || !HASH.test(witness.historyHeadSha256 ?? '') || typeof witness.signature !== 'string') return invalid('witness-malformed');
+  if (!exactFields(witness, ['schemaVersion','witnessId','sequence','issuedAt','historyHeadSha256','witnessKeyId','signature']) || witness.schemaVersion !== 1 || !ID.test(witness.witnessId ?? '') || !ID.test(witness.witnessKeyId ?? '') || !Number.isSafeInteger(witness.sequence) || witness.sequence < 1 || !Number.isSafeInteger(witness.issuedAt) || !HASH.test(witness.historyHeadSha256 ?? '') || witness.issuedAt < 0 || !decodeCanonicalSignature(witness.signature)) return invalid('witness-malformed');
   if (!Number.isSafeInteger(now) || now < 0 || !(maxAgeMs === Infinity || (Number.isSafeInteger(maxAgeMs) && maxAgeMs >= 0)) || !Number.isSafeInteger(minimumSequence) || minimumSequence < 1) throw new TypeError('Invalid freshness verification options');
   if (expectedWitnessKeyId && witness.witnessKeyId !== expectedWitnessKeyId) return invalid('witness-key-id-mismatch');
   if (witness.sequence < minimumSequence) return invalid('witness-sequence-rollback');
@@ -33,6 +45,6 @@ export function verifyNotificationRecoveryAnchorFreshnessWitness({ witness, publ
   try { key = publicKey?.type === 'public' ? publicKey : createPublicKey(publicKey); } catch { return invalid('witness-public-key-invalid'); }
   if (key.asymmetricKeyType !== 'ed25519') return invalid('witness-public-key-invalid');
   let valid = false;
-  try { valid = verify(null, Buffer.from(payload(witness)), key, Buffer.from(witness.signature, 'base64')); } catch {}
+  try { valid = verify(null, Buffer.from(payload(witness)), key, decodeCanonicalSignature(witness.signature)); } catch {}
   return valid ? { valid: true, code: 'verified', witnessId: witness.witnessId, witnessKeyId: witness.witnessKeyId, sequence: witness.sequence, issuedAt: witness.issuedAt, historyHeadSha256: witness.historyHeadSha256, witnessSha256: notificationRecoveryAnchorFreshnessWitnessSha256(witness) } : invalid('witness-signature-invalid');
 }

@@ -1,6 +1,6 @@
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { readFileSync, statSync, openSync, closeSync, fstatSync, constants as fsConstants, writeFileSync, renameSync, unlinkSync, mkdirSync, rmdirSync, existsSync, fsyncSync } from 'node:fs';
+import { statSync, openSync, closeSync, fstatSync, constants as fsConstants, writeFileSync, renameSync, unlinkSync, mkdirSync, rmdirSync, existsSync, fsyncSync, readSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { randomUUID, createPrivateKey, timingSafeEqual } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -35,12 +35,30 @@ if (!Number.isInteger(rateLimit) || rateLimit < 1 || rateLimit > 100_000 || !Num
   console.error('Required env: ZION_WITNESS_ID, ZION_WITNESS_KEY_ID, ZION_WITNESS_PRIVATE_KEY, ZION_WITNESS_STATE, ZION_WITNESS_CLIENT_TOKEN_FILE; optional ZION_WITNESS_HOST (default 127.0.0.1), ZION_WITNESS_PORT (8787)');
   process.exit(2);
 }
-function readRegular(path) {
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+function readRegular(path, maxBytes) {
   let fd;
-  try { fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)); if (!fstatSync(fd).isFile()) throw new Error('not a regular file'); return readFileSync(fd); }
-  finally { if (fd !== undefined) closeSync(fd); }
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error('not a regular file');
+    if (stat.size > maxBytes) throw new Error('file exceeds size limit');
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const buffer = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1 - total));
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) throw new Error('file exceeds size limit');
+      chunks.push(buffer.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, total);
+  } finally { if (fd !== undefined) closeSync(fd); }
 }
-const privateKey = createPrivateKey(readRegular(resolve(privateKeyPath)));
+const privateKey = createPrivateKey(readRegular(resolve(privateKeyPath), 64 * 1024));
 let credentialCache = null;
 function loadClientCredentials() {
   // Cache parsed credentials; a stat per request (cheap) detects rotation or
@@ -52,7 +70,7 @@ function loadClientCredentials() {
   catch (error) { credentialCache = null; throw error; }
   if (credentialCache && credentialCache.stamp === stamp) return credentialCache.clients;
   let clients;
-  try { clients = parseClientCredentials(readRegular(path).toString('utf8').trim()); }
+  try { clients = parseClientCredentials(readRegular(path, 8 * 1024 * 1024).toString('utf8').trim()); }
   catch (error) { credentialCache = null; throw error; } // fail closed, never serve stale credentials
   credentialCache = { stamp, clients };
   return clients;
@@ -61,7 +79,7 @@ function parseClientCredentials(raw) {
   let clients;
   if (raw.startsWith('{')) {
     const document = JSON.parse(raw);
-    if (document.schemaVersion !== 1 || !Array.isArray(document.clients)) throw new Error('Invalid client credential document');
+    if (!exactFields(document, ['schemaVersion', 'clients']) || document.schemaVersion !== 1 || !Array.isArray(document.clients)) throw new Error('Invalid client credential document');
     clients = document.clients;
   } else {
     clients = [{ id: 'legacy', token: raw, enabled: true }];
@@ -70,7 +88,7 @@ function parseClientCredentials(raw) {
   const seenIds = new Set();
   const seenTokens = new Set();
   for (const client of clients) {
-    if (!client || typeof client.id !== 'string' || !/^[a-zA-Z0-9._-]{1,64}$/.test(client.id) || typeof client.token !== 'string' || Buffer.byteLength(client.token) < 32 || /[\r\n]/.test(client.token) || typeof client.enabled !== 'boolean' || seenIds.has(client.id) || seenTokens.has(client.token)) throw new Error('Invalid or duplicate client credential');
+    if (!exactFields(client, ['id', 'token', 'enabled']) || typeof client.id !== 'string' || !/^[a-zA-Z0-9._-]{1,64}$/.test(client.id) || typeof client.token !== 'string' || Buffer.byteLength(client.token) < 32 || Buffer.byteLength(client.token) > 4096 || /[\r\n]/.test(client.token) || typeof client.enabled !== 'boolean' || seenIds.has(client.id) || seenTokens.has(client.token)) throw new Error('Invalid or duplicate client credential');
     seenIds.add(client.id); seenTokens.add(client.token);
   }
   return clients;
@@ -99,10 +117,14 @@ function audit(event, fields = {}) {
 if (privateKey.asymmetricKeyType !== 'ed25519') throw new Error('Witness private key must be Ed25519');
 function readState() {
   try {
-    const state = JSON.parse(readRegular(statePath).toString('utf8'));
-    if (![1, 2].includes(state.schemaVersion) || !Number.isSafeInteger(state.sequence) || state.sequence < 0) throw new Error('Invalid witness sequence state');
+    const state = JSON.parse(readRegular(statePath, 2 * 1024 * 1024).toString('utf8'));
+    if (![1, 2].includes(state?.schemaVersion) ||
+        !exactFields(state, state.schemaVersion === 2 ? ['schemaVersion', 'sequence', 'consumedNonces'] : ['schemaVersion', 'sequence']) ||
+        !Number.isSafeInteger(state.sequence) || state.sequence < 0) throw new Error('Invalid witness sequence state');
     const consumedNonces = state.schemaVersion === 2 ? state.consumedNonces : [];
-    if (!Array.isArray(consumedNonces) || consumedNonces.some(x => !x || !/^[a-f0-9]{64}$/.test(x.nonce ?? '') || !Number.isSafeInteger(x.expiresAt))) throw new Error('Invalid witness nonce state');
+    if (!Array.isArray(consumedNonces) || consumedNonces.length > maxConsumedNonces ||
+        consumedNonces.some(x => !exactFields(x, ['nonce', 'expiresAt']) || !/^[a-f0-9]{64}$/.test(x.nonce ?? '') || !Number.isSafeInteger(x.expiresAt) || x.expiresAt < 0) ||
+        new Set(consumedNonces.map(x => x.nonce)).size !== consumedNonces.length) throw new Error('Invalid witness nonce state');
     return { schemaVersion: 2, sequence: state.sequence, consumedNonces };
   } catch (error) { if (error.code === 'ENOENT') return { schemaVersion: 2, sequence: 0, consumedNonces: [] }; throw error; }
 }
@@ -140,7 +162,7 @@ async function withStateLock(fn) {
   try { return await fn(); }
   finally {
     try {
-      const lockOwner = readFileSync(resolve(lockPath, 'owner'), 'utf8').trim();
+      const lockOwner = readRegular(resolve(lockPath, 'owner'), 4096).toString('utf8').trim();
       if (lockOwner === owner) { unlinkSync(resolve(lockPath, 'owner')); rmdirSync(lockPath); }
     } catch { /* Fail closed on the next request if lock ownership is uncertain. */ }
   }
@@ -162,15 +184,18 @@ async function withExclusiveDirectoryLock(path, fn) {
   try { return await fn(); }
   finally {
     try {
-      const lockOwner = readFileSync(resolve(path, 'owner'), 'utf8').trim();
+      const lockOwner = readRegular(resolve(path, 'owner'), 4096).toString('utf8').trim();
       if (lockOwner === owner) { unlinkSync(resolve(path, 'owner')); rmdirSync(path); }
     } catch { /* Fail closed on subsequent requests if ownership is uncertain. */ }
   }
 }
 function readRateState(now) {
   try {
-    const parsed = JSON.parse(readRegular(rateStatePath).toString('utf8'));
-    if (parsed.schemaVersion !== 1 || !Array.isArray(parsed.windows) || parsed.windows.some(x => !x || typeof x.key !== 'string' || !Number.isSafeInteger(x.count) || x.count < 0 || !Number.isSafeInteger(x.resetAt))) throw new Error('Invalid shared rate-limit state');
+    const parsed = JSON.parse(readRegular(rateStatePath, 1024 * 1024).toString('utf8'));
+    if (!exactFields(parsed, ['schemaVersion', 'windows']) || parsed.schemaVersion !== 1 || !Array.isArray(parsed.windows) ||
+        parsed.windows.length > maxRateLimitKeys ||
+        parsed.windows.some(x => !exactFields(x, ['key', 'count', 'resetAt']) || typeof x.key !== 'string' || !x.key || x.key.length > 256 || !Number.isSafeInteger(x.count) || x.count < 0 || !Number.isSafeInteger(x.resetAt) || x.resetAt < 0) ||
+        new Set(parsed.windows.map(x => x.key)).size !== parsed.windows.length) throw new Error('Invalid shared rate-limit state');
     return { schemaVersion: 1, windows: parsed.windows.filter(x => x.resetAt > now) };
   } catch (error) { if (error.code === 'ENOENT') return { schemaVersion: 1, windows: [] }; throw error; }
 }
@@ -247,7 +272,7 @@ const handler = async (req, res) => {
     let challenge;
     try { challenge = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { send(res, 400, { error: 'invalid_json' }); return; }
     const now = Date.now();
-    if (!challenge || challenge.schemaVersion !== 1 || !/^[a-f0-9]{64}$/.test(challenge.nonce ?? '') || !/^[a-f0-9]{64}$/.test(challenge.expectedHistoryHeadSha256 ?? '') || !Number.isSafeInteger(challenge.issuedAt) || !Number.isSafeInteger(challenge.expiresAt) || challenge.issuedAt > now || challenge.expiresAt < now || challenge.expiresAt <= challenge.issuedAt || challenge.expiresAt - challenge.issuedAt > 300000) { send(res, 400, { error: 'invalid_or_expired_challenge' }); return; }
+    if (!exactFields(challenge, ['schemaVersion', 'nonce', 'issuedAt', 'expiresAt', 'expectedHistoryHeadSha256']) || challenge.schemaVersion !== 1 || !/^[a-f0-9]{64}$/.test(challenge.nonce ?? '') || !/^[a-f0-9]{64}$/.test(challenge.expectedHistoryHeadSha256 ?? '') || !Number.isSafeInteger(challenge.issuedAt) || challenge.issuedAt < 0 || !Number.isSafeInteger(challenge.expiresAt) || challenge.issuedAt > now || challenge.expiresAt < now || challenge.expiresAt <= challenge.issuedAt || challenge.expiresAt - challenge.issuedAt > 300000) { send(res, 400, { error: 'invalid_or_expired_challenge' }); return; }
     withStateLock(async () => {
       const state = readState();
       state.consumedNonces = state.consumedNonces.filter(item => item.expiresAt >= Date.now());
@@ -265,7 +290,7 @@ const handler = async (req, res) => {
   req.on('error', () => { if (!res.headersSent) send(res, 400, { error: 'request_error' }); });
 };
 const server = tlsCertPath
-  ? createHttpsServer({ cert: readRegular(resolve(tlsCertPath)), key: readRegular(resolve(tlsKeyPath)) }, handler)
+  ? createHttpsServer({ cert: readRegular(resolve(tlsCertPath), 1024 * 1024), key: readRegular(resolve(tlsKeyPath), 1024 * 1024) }, handler)
   : createHttpServer(handler);
 server.headersTimeout = 10_000;
 server.requestTimeout = 15_000;

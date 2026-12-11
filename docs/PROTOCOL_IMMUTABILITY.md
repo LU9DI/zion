@@ -31,7 +31,7 @@ Identity authentication is not runtime attestation: a modified program can still
 
 ## 4. Signed Gossip
 
-A Gossip origin MUST sign the canonical immutable event body with Ed25519. The body includes origin ID, event type, creation time, TTL, and applicable content/peer identifiers. The event ID is SHA-256 of that same canonical body. The origin public key must derive the declared origin ID, and the signature must verify before the event is accepted. Forwarding metadata such as remaining hops may change in transit but MUST NOT alter the signed body or event ID. Unknown fields are rejected in this protocol version.
+A Gossip origin MUST sign the canonical immutable event body with Ed25519. The body includes origin ID, event type, creation time, TTL, and applicable content/peer identifiers. The event ID is SHA-256 of that same canonical body. The origin public key must derive the declared origin ID, and the signature must verify before the event is accepted. Forwarding metadata such as remaining hops may change in transit but MUST NOT alter the signed body or event ID. Unknown fields are rejected in this protocol version. The relay enforces this with strict v1 conformance (Ed25519 origin key only, bounded PEM, canonical base64 signature); a deterministic public vector is in `docs/gossip-event-v1-test-vectors.json`, exercised by `test/gossip-event-vectors.test.js`. Gossip is not yet wired to an origin-signed protocol over the authenticated transport (see `docs/ADMISSION_GOSSIP_BANDWIDTH.md`).
 
 Gossip carries discovery hints only; it is not consensus and does not prove content availability. Consumers MUST independently verify provider identity, liveness, manifest authorization, and content hashes.
 
@@ -45,7 +45,7 @@ Every release MUST have a unique version, immutable source commit, source archiv
 
 ## 7. Reference implementation status (v0.32.2)
 
-`src/protocol-genesis.js` implements a strict schema validator, deterministic canonical JSON encoding, a domain-separated SHA-256 NetworkID, and fail-closed compatibility checks. It intentionally contains **no production genesis constants**. Tests use a disposable fixture only; its NetworkID is not a public-network identifier and MUST NOT be copied into a production release.
+`src/protocol-genesis.js` implements a strict schema validator, deterministic canonical JSON encoding, a domain-separated SHA-256 NetworkID, and fail-closed compatibility checks. It intentionally contains **no production genesis constants**. Tests use a disposable fixture only; its NetworkID is not a public-network identifier and MUST NOT be copied into a production release. A canonical-encoding conformance vector for a disposable fixture (`zion-test-vector-not-production`) is published in `docs/genesis-canonical-test-vectors.json` and exercised by `test/protocol-genesis-vectors.test.js`, including a seeded mutation sweep asserting no mutated document validates to the same NetworkID; it freezes no parameter.
 
 This code makes parameter changes detectable; it does not make a binary immutable, prove that a remote executable follows the rules, or create network-wide consensus. Each node must call compatibility checks during a real authenticated handshake and validate every operation before state mutation. The current TCP transport has not yet integrated this genesis contract or a challenge-response handshake, so the network is not ready for public exposure.
 

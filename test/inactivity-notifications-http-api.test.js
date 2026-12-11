@@ -80,3 +80,13 @@ test('does not expose an HTTP route to forge delivery confirmation and rate limi
 test('requires safe local binding unless a trusted ingress is explicitly configured', () => {
   assert.throws(() => new InactivityNotificationsHttpApi({ store: { list() {}, markViewed() {} }, sessionAuthority: { authenticateToken() {} }, host: '0.0.0.0' }), /Remote binding requires/);
 });
+
+test('rejects duplicate query parameters and query on viewed route', async () => {
+  const ctx = await setup();
+  try {
+    assert.equal((await request(ctx.base, '?status=pending&status=delivered', { headers: auth('token-a') })).status, 400);
+    const item = await ctx.store.enqueue({ ownerIdentityId: 'alice', event: event(), eventKey: 'query-viewed' });
+    const path = `/api/v1/notifications/inactivity/${item.notification.id}/viewed?unexpected=1`;
+    assert.equal((await request(ctx.base, path, { method: 'POST', headers: auth('token-a') })).status, 400);
+  } finally { await ctx.api.close(); rmSync(ctx.dir, { recursive: true, force: true }); }
+});

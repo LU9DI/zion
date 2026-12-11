@@ -1,4 +1,4 @@
-import { createHash, createPublicKey, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const MAX_CLOCK_SKEW_MS = 5 * 60_000;
@@ -11,18 +11,52 @@ function stableJson(value) {
 function assertHash(value, name = 'sha256') {
   if (typeof value !== 'string' || !SHA256_RE.test(value)) throw new TypeError(`${name} must be a lowercase SHA-256 hex digest`);
 }
-function signObject(payload, privateKeyPem) {
-  return cryptoSign(null, Buffer.from(stableJson(payload)), privateKeyPem).toString('base64');
+// Strict v1 wire conformance (docs/WHITEPAPER.md section 12;
+// AUDIT_CURRENT_ZION P2-17): closed field sets even when signed, Ed25519
+// keys only, bounded PEM, canonical base64 signature of 64 bytes.
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+function ed25519PublicKey(pem) {
+  if (typeof pem !== 'string' || pem.length > 512) return null;
+  try {
+    const key = createPublicKey(pem);
+    return key.asymmetricKeyType === 'ed25519' ? key : null;
+  } catch { return null; }
+}
+function decodeCanonicalSignature(value) {
+  if (typeof value !== 'string' || value.length > 128) return null;
+  const decoded = Buffer.from(value, 'base64');
+  return decoded.length === 64 && decoded.toString('base64') === value ? decoded : null;
+}
+function signObject(payload, privateKeyPem, expectedPublicKeyPem) {
+  let privateKey;
+  try { privateKey = createPrivateKey(privateKeyPem); } catch { throw new TypeError('privateKeyPem is invalid'); }
+  if (privateKey.asymmetricKeyType !== 'ed25519') throw new TypeError('Signing keys must use Ed25519');
+  if (expectedPublicKeyPem !== undefined) {
+    const expected = ed25519PublicKey(expectedPublicKeyPem);
+    if (!expected || !createPublicKey(privateKey).export({ type: 'spki', format: 'der' })
+        .equals(expected.export({ type: 'spki', format: 'der' }))) {
+      throw new TypeError('privateKeyPem does not match the claimed public key');
+    }
+  }
+  return cryptoSign(null, Buffer.from(stableJson(payload)), privateKey).toString('base64');
 }
 function verifyObject(payload, signature, publicKeyPem) {
-  try { return typeof signature === 'string' && cryptoVerify(null, Buffer.from(stableJson(payload)), createPublicKey(publicKeyPem), Buffer.from(signature, 'base64')); }
+  const key = ed25519PublicKey(publicKeyPem);
+  const decoded = decodeCanonicalSignature(signature);
+  if (!key || !decoded) return false;
+  try { return cryptoVerify(null, Buffer.from(stableJson(payload)), key, decoded); }
   catch { return false; }
 }
 
 /** Local pre-encryption exact-hash screening. Never transmits the digest or content. This is NOT a ZKP. */
 export function screenContentHashLocally(content, { blacklistSha256 = [], maxBytes = 64 * 1024 * 1024 } = {}) {
+  if (!Array.isArray(blacklistSha256) || blacklistSha256.length > 100_000) {
+    throw new TypeError('blacklistSha256 must be an array of at most 100000 SHA-256 digests');
+  }
   const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content);
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || bytes.length > maxBytes) return { accepted: false, reason: 'size-limit', sha256: null };
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 2 * 1024 * 1024 * 1024 || bytes.length > maxBytes) return { accepted: false, reason: 'size-limit', sha256: null };
   const digest = createHash('sha256').update(bytes).digest('hex');
   const blocked = new Set(blacklistSha256);
   for (const item of blocked) assertHash(item, 'blacklist entry');
@@ -32,23 +66,28 @@ export function screenContentHashLocally(content, { blacklistSha256 = [], maxByt
 export function createUploaderAttributionManifest({ cid, contentSha256, uploaderPublicKeyPem, createdAt = Date.now(), nonce, privateKeyPem }) {
   if (typeof cid !== 'string' || !cid.trim() || cid.length > 512) throw new TypeError('cid must be a non-empty string of at most 512 characters');
   assertHash(contentSha256, 'contentSha256');
-  if (typeof uploaderPublicKeyPem !== 'string' || !uploaderPublicKeyPem.includes('PUBLIC KEY')) throw new TypeError('uploaderPublicKeyPem must be a PEM public key');
+  if (!ed25519PublicKey(uploaderPublicKeyPem)) throw new TypeError('uploaderPublicKeyPem must be an Ed25519 PEM public key');
   if (!Number.isSafeInteger(createdAt) || createdAt < 0) throw new TypeError('createdAt must be a non-negative integer timestamp');
   if (typeof nonce !== 'string' || nonce.length < 16 || nonce.length > 256) throw new TypeError('nonce must contain 16 to 256 characters');
   const payload = { schemaVersion: 1, cid, contentSha256, uploaderPublicKeyPem, createdAt, nonce };
-  return { ...payload, signature: signObject(payload, privateKeyPem) };
+  return { ...payload, signature: signObject(payload, privateKeyPem, uploaderPublicKeyPem) };
 }
 
 export function verifyUploaderAttributionManifest(manifest, { expectedCid, now = Date.now(), maxAgeMs = 30 * 24 * 60 * 60_000 } = {}) {
   const fail = (reason) => ({ valid: false, reason });
-  if (!manifest || manifest.schemaVersion !== 1 || typeof manifest.cid !== 'string' || !manifest.cid || manifest.cid.length > 512) return fail('invalid-manifest');
+  if (!exactFields(manifest, ['schemaVersion', 'cid', 'contentSha256', 'uploaderPublicKeyPem', 'createdAt', 'nonce', 'signature']) ||
+      manifest.schemaVersion !== 1 || typeof manifest.cid !== 'string' || !manifest.cid.trim() || manifest.cid.length > 512) return fail('invalid-manifest');
   try { assertHash(manifest.contentSha256, 'contentSha256'); } catch { return fail('invalid-content-hash'); }
   if (expectedCid !== undefined && manifest.cid !== expectedCid) return fail('cid-mismatch');
   if (!Number.isSafeInteger(manifest.createdAt) || manifest.createdAt > now + MAX_CLOCK_SKEW_MS || now - manifest.createdAt > maxAgeMs) return fail('manifest-time-invalid-or-stale');
   if (typeof manifest.nonce !== 'string' || manifest.nonce.length < 16 || manifest.nonce.length > 256) return fail('invalid-nonce');
   const { signature, ...payload } = manifest;
   if (!verifyObject(payload, signature, manifest.uploaderPublicKeyPem)) return fail('invalid-uploader-signature');
-  return { valid: true, cid: manifest.cid, contentSha256: manifest.contentSha256, uploaderPublicKeyFingerprint: createHash('sha256').update(manifest.uploaderPublicKeyPem).digest('hex'), createdAt: manifest.createdAt };
+  // Fingerprint the DER key, not the PEM text: whitespace variants of the
+  // same key must not mint a fresh identity for ban/stake accounting.
+  const fingerprint = createHash('sha256')
+    .update(ed25519PublicKey(manifest.uploaderPublicKeyPem).export({ type: 'spki', format: 'der' })).digest('hex');
+  return { valid: true, cid: manifest.cid, contentSha256: manifest.contentSha256, uploaderPublicKeyFingerprint: fingerprint, createdAt: manifest.createdAt };
 }
 
 export function createGatewayModerationDecision({ cid, action, caseId, authorityId, issuedAt = Date.now(), expiresAt, privateKeyPem }) {
@@ -63,7 +102,11 @@ export function createGatewayModerationDecision({ cid, action, caseId, authority
 
 export function verifyGatewayModerationDecision(decision, { authorityPublicKeyPem, expectedAuthorityId, now = Date.now() } = {}) {
   const fail = (reason) => ({ valid: false, reason });
-  if (!decision || decision.schemaVersion !== 1 || !['block', 'unblock'].includes(decision.action) || typeof decision.cid !== 'string' || !decision.cid || typeof decision.caseId !== 'string' || !decision.caseId) return fail('invalid-decision');
+  if (!exactFields(decision, ['schemaVersion', 'cid', 'action', 'caseId', 'authorityId', 'issuedAt', 'expiresAt', 'signature']) ||
+      decision.schemaVersion !== 1 || !['block', 'unblock'].includes(decision.action) ||
+      typeof decision.cid !== 'string' || !decision.cid.trim() || decision.cid.length > 512 ||
+      typeof decision.caseId !== 'string' || !decision.caseId.trim() || decision.caseId.length > 256 ||
+      typeof decision.authorityId !== 'string' || !decision.authorityId.trim() || decision.authorityId.length > 256) return fail('invalid-decision');
   if (decision.authorityId !== expectedAuthorityId) return fail('unexpected-authority');
   if (!Number.isSafeInteger(decision.issuedAt) || !Number.isSafeInteger(decision.expiresAt) || decision.issuedAt > now + MAX_CLOCK_SKEW_MS || decision.expiresAt <= now || decision.expiresAt <= decision.issuedAt) return fail('decision-expired-or-time-invalid');
   const { signature, ...payload } = decision;

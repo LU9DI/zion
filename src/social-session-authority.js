@@ -1,5 +1,5 @@
 import {
-  createHash, createPublicKey, randomBytes, sign, verify,
+  createHash, createPrivateKey, createPublicKey, randomBytes, sign, verify,
 } from 'node:crypto';
 
 const VERSION = 1;
@@ -12,12 +12,27 @@ function canonical(value) {
   return JSON.stringify(value);
 }
 function digest(token) { return createHash('sha256').update(token).digest('hex'); }
+// Strict v1 wire conformance (docs/SOCIAL_SESSION_AUTH.md;
+// docs/WHITEPAPER.md section 12): closed challenge/proof field sets,
+// Ed25519 keys only, canonical base64 signature of 64 bytes.
+const CHALLENGE_FIELDS = ['version', 'challengeId', 'nonce', 'identityId', 'issuedAt', 'expiresAt'];
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+function decodeCanonicalSignature(value) {
+  if (typeof value !== 'string' || value.length > 128) return null;
+  const decoded = Buffer.from(value, 'base64');
+  return decoded.length === 64 && decoded.toString('base64') === value ? decoded : null;
+}
 
 /** Client helper: signs the exact challenge fields returned by the authority. */
 export function createSocialAuthenticationProof(challenge, signingPrivateKeyPem) {
-  if (!challenge || challenge.version !== VERSION || typeof challenge.challengeId !== 'string' || typeof challenge.nonce !== 'string' || typeof challenge.identityId !== 'string' || !Number.isSafeInteger(challenge.issuedAt) || !Number.isSafeInteger(challenge.expiresAt)) throw new TypeError('invalid authentication challenge');
+  if (!exactFields(challenge, CHALLENGE_FIELDS) || challenge.version !== VERSION || typeof challenge.challengeId !== 'string' || typeof challenge.nonce !== 'string' || typeof challenge.identityId !== 'string' || !Number.isSafeInteger(challenge.issuedAt) || !Number.isSafeInteger(challenge.expiresAt)) throw new TypeError('invalid authentication challenge');
+  let privateKey;
+  try { privateKey = createPrivateKey(signingPrivateKeyPem); } catch { throw new TypeError('signingPrivateKeyPem is invalid'); }
+  if (privateKey.asymmetricKeyType !== 'ed25519') throw new TypeError('Signing keys must use Ed25519');
   const payload = { version: VERSION, challengeId: challenge.challengeId, nonce: challenge.nonce, identityId: challenge.identityId, issuedAt: challenge.issuedAt, expiresAt: challenge.expiresAt };
-  return Object.freeze({ ...payload, signature: sign(null, Buffer.from(canonical(payload)), signingPrivateKeyPem).toString('base64') });
+  return Object.freeze({ ...payload, signature: sign(null, Buffer.from(canonical(payload)), privateKey).toString('base64') });
 }
 
 /**
@@ -82,12 +97,16 @@ export class SocialSessionAuthority {
     // Consume before verification: every proof attempt is one-shot, including invalid attempts.
     this.#deleteChallenge(proof.challengeId);
     const now = this.now();
-    if (!challenge || challenge.expiresAt <= now || proof.version !== VERSION || proof.identityId !== challenge.identityId || proof.nonce !== challenge.nonce || proof.issuedAt !== challenge.issuedAt || proof.expiresAt !== challenge.expiresAt || typeof proof.signature !== 'string' || proof.signature.length > 8192) throw Object.assign(new Error('invalid_or_expired_challenge'), { code: 'INVALID_PROOF' });
+    if (!challenge || challenge.expiresAt <= now || !exactFields(proof, [...CHALLENGE_FIELDS, 'signature']) || proof.version !== VERSION || proof.identityId !== challenge.identityId || proof.nonce !== challenge.nonce || proof.issuedAt !== challenge.issuedAt || proof.expiresAt !== challenge.expiresAt || !decodeCanonicalSignature(proof.signature)) throw Object.assign(new Error('invalid_or_expired_challenge'), { code: 'INVALID_PROOF' });
     const profile = await this.identityDirectory.getById(challenge.identityId);
     if (!profile) throw Object.assign(new Error('identity_not_found'), { code: 'IDENTITY_NOT_FOUND' });
     const { signature, ...payload } = proof;
     let valid = false;
-    try { valid = verify(null, Buffer.from(canonical(payload)), createPublicKey(profile.signingPublicKeyPem), Buffer.from(signature, 'base64')); } catch { valid = false; }
+    try {
+      const key = createPublicKey(profile.signingPublicKeyPem);
+      valid = key.asymmetricKeyType === 'ed25519' &&
+        verify(null, Buffer.from(canonical(payload)), key, decodeCanonicalSignature(signature));
+    } catch { valid = false; }
     if (!valid) throw Object.assign(new Error('invalid_or_expired_challenge'), { code: 'INVALID_PROOF' });
     this.#maybePrune();
     if (this.#sessions.size >= this.maxSessions) this.#prune();

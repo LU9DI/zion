@@ -100,3 +100,16 @@ test('M3: list does not rewrite the store file and byte accounting matches the p
   assert.equal((await f.inbox.stats()).bytes, (await stat(f.filePath)).size);
   assert.equal((await f.inbox.enqueue(envelope('one'))).duplicate, false, 'acknowledged envelope can be queued again');
 });
+
+test('persisted store with unknown fields fails closed on load', async t => {
+  const { writeFile } = await import('node:fs/promises');
+  const f = await fixture({ now: () => 1_000, ttlMs: 10_000 });
+  t.after(() => rm(f.dir, { recursive: true, force: true }));
+  await f.inbox.enqueue(envelope('one'));
+  const saved = JSON.parse(await readFile(f.filePath, 'utf8'));
+  await writeFile(f.filePath, JSON.stringify({ ...saved, admin: true }));
+  await assert.rejects(new SocialMessageInbox({ filePath: f.filePath, now: () => 1_000, ttlMs: 10_000 }).init(), /invalid inbox store schema/);
+  saved.records[0].admin = true;
+  await writeFile(f.filePath, JSON.stringify(saved));
+  await assert.rejects(new SocialMessageInbox({ filePath: f.filePath, now: () => 1_000, ttlMs: 10_000 }).init(), /invalid inbox record/);
+});

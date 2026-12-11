@@ -1,4 +1,4 @@
-import { constants as fsConstants, closeSync, fstatSync, openSync, readFileSync, writeFileSync, fsyncSync, linkSync, unlinkSync } from 'node:fs';
+import { constants as fsConstants, closeSync, fstatSync, openSync, readSync, writeFileSync, fsyncSync, linkSync, unlinkSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID, createPublicKey } from 'node:crypto';
@@ -6,30 +6,52 @@ import { NotificationRecoveryAuditAnchor } from '../src/notification-recovery-au
 import { createNotificationRecoveryAnchorWitnessChallenge, verifyNotificationRecoveryAnchorWitnessChallengeResponse } from '../src/notification-recovery-anchor-witness-challenge.js';
 import { isLoopbackHostLiteral } from '../src/loopback-host.js';
 
-function readRegular(path) {
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+function readRegular(path, maxBytes) {
   let fd;
   try {
     fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-    if (!fstatSync(fd).isFile()) throw new Error('Input must be a regular file');
-    return readFileSync(fd);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error('Input must be a regular file');
+    if (stat.size > maxBytes) throw new Error('Input exceeds size limit');
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const buffer = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1 - total));
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) throw new Error('Input exceeds size limit');
+      chunks.push(buffer.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, total);
   } finally { if (fd !== undefined) closeSync(fd); }
 }
 function readHistory(path) {
-  const parsed = JSON.parse(readRegular(path).toString('utf8'));
-  if (!Array.isArray(parsed) || parsed.length === 0 || !parsed.every(NotificationRecoveryAuditAnchor.verifyCheckpointShape)) throw new Error('History must be a non-empty array of valid checkpoints');
+  const parsed = JSON.parse(readRegular(path, 64 * 1024 * 1024).toString('utf8'));
+  if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > 100_000 || !parsed.every(NotificationRecoveryAuditAnchor.verifyCheckpointShape)) throw new Error('History must be a non-empty array of valid checkpoints');
   return parsed;
 }
 function readToken(path, clientId) {
-  const raw = readRegular(path).toString('utf8').trim();
+  const raw = readRegular(path, 8 * 1024 * 1024).toString('utf8').trim();
   let token = raw;
   if (raw.startsWith('{')) {
     const doc = JSON.parse(raw);
-    if (doc.schemaVersion !== 1 || !Array.isArray(doc.clients) || !clientId) throw new Error('JSON credential file requires --client-id and schemaVersion 1');
-    const client = doc.clients.find(item => item?.id === clientId && item.enabled === true);
-    if (!client || typeof client.token !== 'string') throw new Error('Enabled client credential not found');
+    if (!exactFields(doc, ['schemaVersion', 'clients']) || doc.schemaVersion !== 1 || !Array.isArray(doc.clients) ||
+        doc.clients.length > 1000 || !clientId ||
+        doc.clients.some(item => !exactFields(item, ['id', 'token', 'enabled']) ||
+          typeof item.id !== 'string' || !/^[a-zA-Z0-9._-]{1,64}$/.test(item.id) ||
+          typeof item.token !== 'string' || typeof item.enabled !== 'boolean') ||
+        new Set(doc.clients.map(item => item.id)).size !== doc.clients.length) {
+      throw new Error('JSON credential file requires --client-id and schemaVersion 1');
+    }
+    const client = doc.clients.find(item => item.id === clientId && item.enabled === true);
+    if (!client) throw new Error('Enabled client credential not found');
     token = client.token;
   }
-  if (Buffer.byteLength(token) < 32 || /[\r\n]/.test(token)) throw new Error('Token must be at least 32 bytes and contain no line breaks');
+  if (Buffer.byteLength(token) < 32 || Buffer.byteLength(token) > 4096 || /[\r\n]/.test(token)) throw new Error('Token must be 32-4096 bytes and contain no line breaks');
   return token;
 }
 function writeNewPrivateJson(path, value) {
@@ -68,7 +90,7 @@ export async function requestRemoteWitness({ endpoint, historyPath, tokenFile, p
   const expectedHistoryHeadSha256 = NotificationRecoveryAuditAnchor.checkpointSha256(history.at(-1));
   const challenge = createNotificationRecoveryAnchorWitnessChallenge({ expectedHistoryHeadSha256, now });
   const token = readToken(resolve(tokenFile), clientId);
-  const keyText = readRegular(resolve(publicKeyPath)).toString('utf8');
+  const keyText = readRegular(resolve(publicKeyPath), 64 * 1024).toString('utf8');
   const publicKey = createPublicKey(keyText);
   const response = await fetchImpl(url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000), headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(challenge) });
   if (!response.ok) throw new Error(`Witness request failed with HTTP ${response.status}`);

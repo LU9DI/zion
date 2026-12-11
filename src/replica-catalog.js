@@ -1,11 +1,18 @@
 import { randomBytes, createHash } from 'node:crypto';
-import { mkdir, lstat, open, readFile, rename, unlink, chmod } from 'node:fs/promises';
+import { mkdir, lstat, open, rename, unlink, chmod } from 'node:fs/promises';
+import { readBoundedFile } from './bounded-file-read.js';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 
 const HASH = /^[a-f0-9]{64}$/;
 const NODE = /^[a-f0-9]{64}$/;
 const VERSION = 1;
+// Closed persisted shape (AUDIT_CURRENT_ZION P2-17): unknown fields in a
+// planted/corrupted catalog fail closed instead of being carried forward
+// into every rewrite.
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 
 /** Durable local metadata catalog. Stored receipts are historical claims, not proof of current availability. */
 export class ReplicaCatalog {
@@ -123,20 +130,31 @@ export class ReplicaCatalog {
     let st;
     try { st = await lstat(this.file); } catch (e) { throw e; }
     if (!st.isFile() || st.isSymbolicLink() || st.size > 64 * 1024 * 1024) throw new Error('Invalid or oversized replica catalog file');
-    const text = await readFile(this.file, 'utf8');
+    const text = (await readBoundedFile(this.file, 64 * 1024 * 1024)).toString('utf8');
     let state; try { state = JSON.parse(text); } catch { throw new Error('Replica catalog is corrupt; refusing to overwrite it'); }
-    if (!state || state.version !== VERSION || !state.entries || typeof state.entries !== 'object' || Array.isArray(state.entries)) throw new Error('Unsupported or invalid replica catalog schema');
+    if (!exactFields(state, ['version', 'entries']) || state.version !== VERSION || !state.entries || typeof state.entries !== 'object' || Array.isArray(state.entries)) throw new Error('Unsupported or invalid replica catalog schema');
     const entries = Object.entries(state.entries);
     if (entries.length > this.maxEntries) throw new Error('Replica catalog exceeds configured entry limit');
     for (const [id, item] of entries) {
-      if (!HASH.test(id) || item?.chunkId !== id || !Number.isSafeInteger(item.bytes) || item.bytes < 33 || !Number.isSafeInteger(item.desiredReplicas) || item.desiredReplicas < 1 || !Array.isArray(item.receipts) || !Number.isSafeInteger(item.createdAt) || !Number.isSafeInteger(item.updatedAt)) throw new Error('Replica catalog entry validation failed');
+      if (!HASH.test(id) || !exactFields(item, ['chunkId', 'bytes', 'desiredReplicas', 'receipts', 'createdAt', 'updatedAt', 'status', 'availability']) ||
+          item.chunkId !== id || !Number.isSafeInteger(item.bytes) || item.bytes < 33 || item.bytes > 64 * 1024 * 1024 ||
+          !Number.isSafeInteger(item.desiredReplicas) || item.desiredReplicas < 1 || item.desiredReplicas > 100 ||
+          !Array.isArray(item.receipts) || item.receipts.length > 100 ||
+          !Number.isSafeInteger(item.createdAt) || item.createdAt < 0 || !Number.isSafeInteger(item.updatedAt) || item.updatedAt < 0 ||
+          !['replication-confirmed', 'under-replicated'].includes(item.status)) throw new Error('Replica catalog entry validation failed');
       const seen = new Set();
-      for (const r of item.receipts) { if (!NODE.test(r?.nodeId ?? '') || seen.has(r.nodeId) || !Number.isSafeInteger(r.storedAt)) throw new Error('Replica catalog receipt validation failed'); seen.add(r.nodeId); }
+      for (const r of item.receipts) {
+        if (!(exactFields(r, ['nodeId', 'storedBytes', 'storedAt', 'requestId']) || exactFields(r, ['nodeId', 'storedBytes', 'storedAt'])) || !NODE.test(r.nodeId ?? '') ||
+            seen.has(r.nodeId) || r.storedBytes !== item.bytes || !Number.isSafeInteger(r.storedAt) || r.storedAt < 0 ||
+            !(r.requestId === undefined || /^[a-f0-9]{32}$/.test(r.requestId ?? ''))) throw new Error('Replica catalog receipt validation failed');
+        seen.add(r.nodeId);
+      }
       if (item.availability !== undefined) {
         const a = item.availability;
-        if (!a || !['unverified', 'verified-available', 'partially-verified', 'under-replicated'].includes(a.status) ||
-          !(a.checkedAt === null || Number.isSafeInteger(a.checkedAt)) || !a.observations || typeof a.observations !== 'object' || Array.isArray(a.observations)) throw new Error('Replica catalog availability validation failed');
-        for (const [nodeId, observation] of Object.entries(a.observations)) if (!NODE.test(nodeId) || observation?.nodeId !== nodeId || typeof observation.available !== 'boolean' || !Number.isSafeInteger(observation.checkedAt) || !['verified', 'unavailable-or-invalid', 'timeout', 'not-connected'].includes(observation.reason)) throw new Error('Replica catalog availability observation validation failed');
+        if (!exactFields(a, ['status', 'checkedAt', 'observations']) || !['unverified', 'verified-available', 'partially-verified', 'under-replicated'].includes(a.status) ||
+          !(a.checkedAt === null || (Number.isSafeInteger(a.checkedAt) && a.checkedAt >= 0)) || !a.observations || typeof a.observations !== 'object' || Array.isArray(a.observations) ||
+          Object.keys(a.observations).length > 100) throw new Error('Replica catalog availability validation failed');
+        for (const [nodeId, observation] of Object.entries(a.observations)) if (!NODE.test(nodeId) || !exactFields(observation, ['nodeId', 'available', 'checkedAt', 'reason']) || observation.nodeId !== nodeId || typeof observation.available !== 'boolean' || !Number.isSafeInteger(observation.checkedAt) || observation.checkedAt < 0 || !['verified', 'unavailable-or-invalid', 'timeout', 'not-connected'].includes(observation.reason)) throw new Error('Replica catalog availability observation validation failed');
       }
     }
     return state;
@@ -165,8 +183,18 @@ export class ReplicaCatalog {
         await new Promise(resolve => setTimeout(resolve, 10));
       }
     }
-    try { await handle.writeFile(JSON.stringify({ pid: process.pid, token: randomBytes(8).toString('hex'), createdAt: this.now() })); await handle.sync(); return await fn(); }
-    finally { await handle.close().catch(() => {}); await unlink(this.lock).catch(() => {}); }
+    const token = randomBytes(16).toString('hex');
+    try {
+      await handle.writeFile(JSON.stringify({ pid: process.pid, token, createdAt: this.now() }));
+      await handle.sync();
+      return await fn();
+    } finally {
+      await handle.close().catch(() => {});
+      try {
+        const owner = JSON.parse((await readBoundedFile(this.lock, 4096)).toString('utf8'));
+        if (owner?.pid === process.pid && owner?.token === token) await unlink(this.lock);
+      } catch { /* fail closed: never unlink a replaced lock */ }
+    }
   }
 
   async #write(state) {

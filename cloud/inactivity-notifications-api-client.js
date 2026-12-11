@@ -6,10 +6,16 @@
   function create({ getAccessToken, fetchImpl, baseUrl = '', timeoutMs = 5000 } = {}) {
     if (typeof getAccessToken !== 'function' || typeof fetchImpl !== 'function') throw new TypeError('getAccessToken and fetchImpl are required');
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > MAX_TIMEOUT_MS) throw new RangeError('timeoutMs must be between 100 and 10000');
-    const base = String(baseUrl).replace(/\/$/u, '');
+    if (typeof baseUrl !== 'string' || baseUrl.length > 2048) throw new TypeError('baseUrl is invalid');
+    const base = baseUrl.replace(/\/$/u, '');
+    if (base) {
+      let parsedBase;
+      try { parsedBase = new URL(base); } catch { throw new TypeError('baseUrl is invalid'); }
+      if (parsedBase.protocol !== 'https:' || parsedBase.username || parsedBase.password || parsedBase.search || parsedBase.hash) throw new TypeError('baseUrl must be an HTTPS origin or path prefix without credentials, query, or fragment');
+    }
     async function request(path, method = 'GET') {
       const token = await getAccessToken();
-      if (typeof token !== 'string' || !token.trim()) throw Object.assign(new Error('Sessão autenticada indisponível.'), { code: 'AUTH_REQUIRED' });
+      if (typeof token !== 'string' || !token.trim() || token.trim().length > 4096 || /[\s\u0000-\u001f\u007f]/u.test(token.trim())) throw Object.assign(new Error('Sessão autenticada indisponível.'), { code: 'AUTH_REQUIRED' });
       const controller = typeof AbortController === 'function' ? new AbortController() : null;
       let timer;
       try {
@@ -21,8 +27,15 @@
           ...(controller ? { signal: controller.signal } : {}),
         });
         let payload;
-        try { payload = await response.json(); } catch { throw Object.assign(new Error('Resposta inválida do serviço de notificações.'), { code: 'INVALID_RESPONSE' }); }
-        if (!response.ok) throw Object.assign(new Error(messageFor(payload?.error, response.status)), { code: payload?.error || 'HTTP_ERROR', status: response.status });
+        try {
+          if (typeof response.text === 'function') {
+            const text = await response.text();
+            if (typeof text !== 'string' || text.length > 1048576) throw new Error('response too large');
+            payload = JSON.parse(text);
+          } else payload = await response.json();
+        } catch { throw Object.assign(new Error('Resposta inválida do serviço de notificações.'), { code: 'INVALID_RESPONSE' }); }
+        if (!response.ok) throw Object.assign(new Error(messageFor(payload?.error, response.status)), { code: typeof payload?.error === 'string' && payload.error.length <= 128 ? payload.error : 'HTTP_ERROR', status: response.status });
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload) || payload.ok !== true) throw Object.assign(new Error('Resposta incompleta do serviço de notificações.'), { code: 'INVALID_RESPONSE' });
         return payload;
       } catch (error) {
         if (error?.name === 'AbortError') throw Object.assign(new Error('O serviço de notificações excedeu o tempo limite.'), { code: 'TIMEOUT' });

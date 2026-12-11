@@ -75,3 +75,14 @@ test('credential document with too many clients fails closed', async t => {
   const { endpoint } = await startWitness(t, { tokenDocument: JSON.stringify({ schemaVersion: 1, clients }) });
   assert.equal((await challengeRequest(endpoint, clients[0].token)).status, 503);
 });
+
+test('credential document with unknown fields fails closed', async t => {
+  const token = 'unknown-field-token-' + 'z'.repeat(48);
+  for (const document of [
+    { schemaVersion: 1, clients: [{ id: 'client-a', token, enabled: true }], unexpected: true },
+    { schemaVersion: 1, clients: [{ id: 'client-a', token, enabled: true, admin: true }] },
+  ]) {
+    const { endpoint } = await startWitness(t, { tokenDocument: JSON.stringify(document) });
+    assert.equal((await challengeRequest(endpoint, token)).status, 503);
+  }
+});

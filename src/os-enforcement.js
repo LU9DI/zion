@@ -20,6 +20,8 @@ const safeComponent = value => {
 export class LinuxCgroupV2Adapter {
   constructor({ root = '/sys/fs/cgroup/rea-cloud', name = `worker-${process.pid}`, fs = { mkdir, readFile, writeFile, rm, access } } = {}) {
     if (process.platform !== 'linux') throw new Error('Linux cgroup v2 is only available on Linux');
+    if (typeof root !== 'string' || !root || root.length > 4096 || root.includes('\0')) throw new TypeError('Invalid cgroup root');
+    if (!fs || ['mkdir', 'readFile', 'writeFile', 'rm', 'access'].some(name => typeof fs[name] !== 'function')) throw new TypeError('Invalid cgroup filesystem adapter');
     this.root = path.resolve(root);
     this.name = safeComponent(name);
     this.directory = path.join(this.root, this.name);
@@ -31,14 +33,17 @@ export class LinuxCgroupV2Adapter {
 
   async initialize({ maxCpuPercent = 1, maxMemoryMiB = 128, maxPids = 8 } = {}) {
     if (!Number.isFinite(maxCpuPercent) || maxCpuPercent <= 0 || maxCpuPercent > 100 ||
-        !Number.isSafeInteger(maxMemoryMiB) || maxMemoryMiB < 1 ||
+        !Number.isSafeInteger(maxMemoryMiB) || maxMemoryMiB < 1 || maxMemoryMiB > 1024 * 1024 ||
         !Number.isSafeInteger(maxPids) || maxPids < 1 || maxPids > 4096) {
       throw new RangeError('Invalid cgroup resource limits');
     }
     // Refuse symlink-like path escapes by requiring a direct child name.
     if (path.dirname(this.directory) !== this.root) throw new Error('Invalid cgroup directory');
     await this.fs.access(path.join(this.root, 'cgroup.controllers'));
-    const controllers = (await this.fs.readFile(path.join(this.root, 'cgroup.controllers'), 'utf8')).trim().split(/\s+/);
+    const controllersText = await this.fs.readFile(path.join(this.root, 'cgroup.controllers'), 'utf8');
+    if (typeof controllersText !== 'string' || controllersText.length > 4096) throw new Error('Required cgroup v2 controllers (cpu, memory, pids) are unavailable');
+    const controllers = controllersText.trim().split(/\s+/);
+    if (controllers.length > 64 || controllers.some(name => !/^[a-z][a-z0-9_]*$/.test(name))) throw new Error('Required cgroup v2 controllers (cpu, memory, pids) are unavailable');
     if (!controllers.includes('cpu') || !controllers.includes('memory') || !controllers.includes('pids')) {
       throw new Error('Required cgroup v2 controllers (cpu, memory, pids) are unavailable');
     }
@@ -54,7 +59,7 @@ export class LinuxCgroupV2Adapter {
         this.fs.readFile(path.join(this.directory, 'memory.max'), 'utf8'),
         this.fs.readFile(path.join(this.directory, 'pids.max'), 'utf8'),
       ]);
-      if (cpu.trim() !== `${quota} ${period}` || memory.trim() !== String(maxMemoryMiB * MiB) || pids.trim() !== String(maxPids)) {
+      if ([cpu, memory, pids].some(value => typeof value !== 'string' || value.length > 256) || cpu.trim() !== `${quota} ${period}` || memory.trim() !== String(maxMemoryMiB * MiB) || pids.trim() !== String(maxPids)) {
         throw new Error('cgroup limits did not read back as configured');
       }
       this.verified = true;
@@ -69,7 +74,7 @@ export class LinuxCgroupV2Adapter {
 
   async attachPid(pid) {
     if (!this.verified) throw new Error('cgroup limits must be verified before attaching a process');
-    if (!Number.isSafeInteger(pid) || pid < 2) throw new RangeError('Invalid worker PID');
+    if (!Number.isSafeInteger(pid) || pid < 2 || pid > 4_194_304) throw new RangeError('Invalid worker PID');
     await this.fs.writeFile(path.join(this.directory, 'cgroup.procs'), String(pid));
   }
 
@@ -84,6 +89,7 @@ export class LinuxCgroupV2Adapter {
 
 /** Detect support without pretending that detection itself enforces anything. */
 export function getEnforcementStatus(platform = os.platform()) {
+  if (typeof platform !== 'string' || platform.length > 32) platform = 'unknown';
   if (platform === 'linux') return Object.freeze({ platform, supported: true, complete: false, enforced: false, missing: ['disk-io', 'network-bandwidth', 'thermal-monitoring', 'user-activity-policy'] });
   if (platform === 'win32') return Object.freeze({ platform, supported: false, complete: false, enforced: false, missing: ['Windows Job Objects adapter', 'disk-io', 'network-bandwidth', 'thermal-monitoring', 'user-activity-policy'] });
   if (platform === 'darwin') return Object.freeze({ platform, supported: false, complete: false, enforced: false, missing: ['macOS resource enforcement adapter', 'disk-io', 'network-bandwidth', 'thermal-monitoring', 'user-activity-policy'] });

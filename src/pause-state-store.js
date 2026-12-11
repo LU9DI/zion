@@ -1,6 +1,7 @@
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { readBoundedFileSync } from './bounded-file-read.js';
 
 /** Local durable owner-pause state. A corrupt/unreadable state fails closed. */
 export class PauseStateStore {
@@ -18,8 +19,13 @@ export class PauseStateStore {
       throw error;
     }
     if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Pause state must be a regular, non-symlink file');
-    const parsed = JSON.parse(readFileSync(this.filePath, 'utf8'));
-    if (parsed?.version !== 1 || typeof parsed.paused !== 'boolean' ||
+    // Bounded, closed persisted shape (AUDIT_CURRENT_ZION P2-17): a valid
+    // record is well under 1 KiB.
+    if (stat.size > 4096) throw new Error('Invalid persisted pause state');
+    const parsed = JSON.parse(readBoundedFileSync(this.filePath, 4096).toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+      Object.keys(parsed).length !== 4 || !['version', 'paused', 'reason', 'updatedAt'].every(k => Object.hasOwn(parsed, k)) ||
+      parsed.version !== 1 || typeof parsed.paused !== 'boolean' ||
       (parsed.reason !== null && (typeof parsed.reason !== 'string' || parsed.reason.length < 1 || parsed.reason.length > 128)) ||
       !Number.isSafeInteger(parsed.updatedAt) || parsed.updatedAt < 0) {
       throw new Error('Invalid persisted pause state');

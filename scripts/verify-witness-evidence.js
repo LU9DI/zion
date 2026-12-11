@@ -35,11 +35,11 @@ function parseJson(path, label) {
 
 /** Offline signature and binding verification. This does not prove current freshness or anti-replay. */
 export function verifyStoredWitnessEvidence({ evidencePath, publicKeyPath, historyPath, expectedWitnessId, expectedWitnessKeyId, minimumSequence = 1 } = {}) {
-  if (![evidencePath, publicKeyPath, historyPath, expectedWitnessId, expectedWitnessKeyId].every(value => typeof value === 'string' && value.trim())) throw new TypeError('Evidence, public key, history, expected witness ID, and expected key ID are required');
+  if (![evidencePath, publicKeyPath, historyPath].every(value => typeof value === 'string' && value.trim() && value.length <= 4096) || ![expectedWitnessId, expectedWitnessKeyId].every(value => typeof value === 'string' && value.trim() && value.length <= 128)) throw new TypeError('Evidence, public key, history, expected witness ID, and expected key ID are required');
   if (!Number.isSafeInteger(minimumSequence) || minimumSequence < 1) throw new TypeError('minimumSequence must be a positive safe integer');
   const evidence = parseJson(evidencePath, 'Evidence');
   const history = parseJson(historyPath, 'History');
-  if (!Array.isArray(history) || history.length === 0 || !history.every(NotificationRecoveryAuditAnchor.verifyCheckpointShape)) throw new Error('History must be a non-empty array of valid checkpoint-shaped records');
+  if (!Array.isArray(history) || history.length === 0 || history.length > 100_000 || !history.every(NotificationRecoveryAuditAnchor.verifyCheckpointShape)) throw new Error('History must be a non-empty array of valid checkpoint-shaped records');
   const expectedHistoryHeadSha256 = NotificationRecoveryAuditAnchor.checkpointSha256(history.at(-1));
   let publicKey;
   try { publicKey = createPublicKey(readRegularBounded(publicKeyPath, 64 * 1024).toString('utf8')); }
@@ -64,7 +64,10 @@ export function verifyStoredWitnessEvidence({ evidencePath, publicKeyPath, histo
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [evidencePath, publicKeyPath, historyPath, expectedWitnessId, expectedWitnessKeyId, minSequenceText] = process.argv.slice(2);
-  if (!evidencePath || !publicKeyPath || !historyPath || !expectedWitnessId || !expectedWitnessKeyId || process.argv.length > 8) {
+  if (!evidencePath || evidencePath.length > 4096 || !publicKeyPath || publicKeyPath.length > 4096 ||
+      !historyPath || historyPath.length > 4096 || !expectedWitnessId || expectedWitnessId.length > 128 ||
+      !expectedWitnessKeyId || expectedWitnessKeyId.length > 128 ||
+      (minSequenceText !== undefined && !/^[1-9]\d{0,15}$/.test(minSequenceText)) || process.argv.length > 8) {
     console.error('Usage: node scripts/verify-witness-evidence.js <evidence.json> <public-key.pem> <history.json> <witness-id> <key-id> [minimum-sequence]');
     process.exitCode = 2;
   } else {
@@ -72,6 +75,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       const result = verifyStoredWitnessEvidence({ evidencePath, publicKeyPath, historyPath, expectedWitnessId, expectedWitnessKeyId, minimumSequence: minSequenceText === undefined ? 1 : Number(minSequenceText) });
       console.log(JSON.stringify(result, null, 2));
       if (!result.valid) process.exitCode = 1;
-    } catch (error) { console.error(`Witness evidence verification failed: ${error.message}`); process.exitCode = 1; }
+    } catch (error) { console.error(`Witness evidence verification failed: ${String(error?.message ?? 'failed').slice(0, 512)}`); process.exitCode = 1; }
   }
 }

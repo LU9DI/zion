@@ -27,6 +27,14 @@ function send(res, status, body) {
 }
 
 async function readJson(req) {
+  const contentType = String(req.headers['content-type'] ?? '').split(';', 1)[0].trim().toLowerCase();
+  if (contentType !== 'application/json') {
+    throw Object.assign(new Error('content_type_must_be_application_json'), { statusCode: 415 });
+  }
+  const declaredLength = req.headers['content-length'];
+  if (declaredLength !== undefined && (!/^\d+$/u.test(declaredLength) || Number(declaredLength) > MAX_BODY_BYTES)) {
+    throw Object.assign(new Error('request body too large'), { statusCode: 413 });
+  }
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
@@ -34,8 +42,24 @@ async function readJson(req) {
     if (total > MAX_BODY_BYTES) throw Object.assign(new Error('request body too large'), { statusCode: 413 });
     chunks.push(chunk);
   }
-  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
-  catch { throw Object.assign(new Error('invalid JSON body'), { statusCode: 400 }); }
+  try {
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('body must be an object');
+    return body;
+  } catch { throw Object.assign(new Error('invalid JSON body'), { statusCode: 400 }); }
+}
+
+function queryParams(url, allowed) {
+  const keys = [...url.searchParams.keys()];
+  if (keys.some(key => !allowed.includes(key)) || new Set(keys).size !== keys.length) return null;
+  return url.searchParams;
+}
+function boundedIntegerParam(params, name, fallback, min, max) {
+  const raw = params.get(name);
+  if (raw === null) return fallback;
+  if (!/^(0|[1-9]\d*)$/u.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= min && value <= max ? value : null;
 }
 
 /**
@@ -48,7 +72,7 @@ export class SocialMessageNode {
     authorizeSender = async () => false, authorizeRecipient = async () => false,
     verifyEnvelope = verifySocialEnvelopeSignature, verifyAcknowledgement, identityDirectory = null, authorizeInboxAccess = async () => false, sessionAuthority = null, maxRequestsPerMinute = 120 } = {}) {
     if (!inbox && !filePath) throw new TypeError('inbox or filePath is required');
-    if (typeof bearerToken !== 'string' || Buffer.byteLength(bearerToken) < 32) throw new TypeError('bearerToken must contain at least 32 bytes');
+    if (typeof bearerToken !== 'string' || Buffer.byteLength(bearerToken) < 32 || Buffer.byteLength(bearerToken) > 4096) throw new TypeError('bearerToken must contain 32-4096 bytes');
     if (typeof authorizeSender !== 'function' || typeof authorizeRecipient !== 'function' || typeof verifyEnvelope !== 'function' || typeof authorizeInboxAccess !== 'function' || (verifyAcknowledgement !== undefined && typeof verifyAcknowledgement !== 'function')) throw new TypeError('authorization and verification callbacks are required');
     if (identityDirectory !== null && (typeof identityDirectory.getById !== 'function' || typeof identityDirectory.getByUsername !== 'function')) throw new TypeError('identityDirectory must expose getById and getByUsername');
     if (sessionAuthority !== null && (!(sessionAuthority instanceof SocialSessionAuthority) || !identityDirectory)) throw new TypeError('sessionAuthority requires a SocialSessionAuthority and identityDirectory');
@@ -59,7 +83,7 @@ export class SocialMessageNode {
       throw new TypeError('Remote binding requires allowRemoteBinding=true and a trusted TLS ingress');
     }
     if (!Number.isSafeInteger(port) || port < 0 || port > 65535) throw new RangeError('invalid port');
-    if (!Number.isSafeInteger(maxRequestsPerMinute) || maxRequestsPerMinute < 1) throw new RangeError('invalid rate limit');
+    if (!Number.isSafeInteger(maxRequestsPerMinute) || maxRequestsPerMinute < 1 || maxRequestsPerMinute > 10000) throw new RangeError('invalid rate limit');
     this.inbox = inbox ?? new SocialMessageInbox({ filePath });
     this.bearerToken = bearerToken;
     this.host = host;
@@ -123,16 +147,23 @@ export class SocialMessageNode {
           return send(res, 429, { error: 'rate_limit_exceeded' });
         }
         if (profileUrl.pathname === '/api/v1/profiles') {
-          const username = profileUrl.searchParams.get('username');
-          if (username) {
+          const params = queryParams(profileUrl, ['username', 'limit', 'after']);
+          if (!params) return send(res, 400, { error: 'invalid_query' });
+          const username = params.get('username');
+          if (username !== null) {
+            if (params.has('limit') || params.has('after') || username.length < 1 || username.length > 64) {
+              return send(res, 400, { error: 'invalid_query' });
+            }
             const profile = await this.identityDirectory.getByUsername(username);
             return profile ? send(res, 200, { profile }) : send(res, 404, { error: 'profile_not_found' });
           }
-          const limit = Number(profileUrl.searchParams.get('limit') ?? 50);
-          const after = profileUrl.searchParams.get('after') ?? '';
+          const limit = boundedIntegerParam(params, 'limit', 50, 1, 100);
+          const after = params.get('after') ?? '';
+          if (limit === null || after.length > 128) return send(res, 400, { error: 'invalid_query' });
           return send(res, 200, { profiles: await this.identityDirectory.list({ limit, after }) });
         }
         const profileMatch = profileUrl.pathname.match(/^\/api\/v1\/profiles\/(zion:[a-f0-9]{64})$/);
+        if (profileMatch && profileUrl.search) return send(res, 400, { error: 'invalid_query' });
         if (profileMatch) {
           const profile = await this.identityDirectory.getById(profileMatch[1]);
           return profile ? send(res, 200, { profile }) : send(res, 404, { error: 'profile_not_found' });
@@ -140,6 +171,9 @@ export class SocialMessageNode {
       }
       const url = new URL(req.url, 'http://zion.local');
       const isAuthRoute = req.method === 'POST' && (url.pathname === '/api/v1/auth/challenge' || url.pathname === '/api/v1/auth/session');
+      if ((isAuthRoute || (req.method === 'POST' && ['/api/v1/messages', '/api/v1/inbox/ack'].includes(url.pathname))) && url.search) {
+        return send(res, 400, { error: 'invalid_query' });
+      }
       if (this.sessionAuthority && isAuthRoute && this.#rateLimited(req)) {
         return send(res, 429, { error: 'rate_limit_exceeded' });
       }
@@ -185,15 +219,19 @@ export class SocialMessageNode {
         return send(res, result.duplicate ? 200 : 202, result);
       }
       if (req.method === 'GET' && url.pathname === '/api/v1/inbox') {
-        const recipientId = url.searchParams.get('recipient');
+        const params = queryParams(url, ['recipient', 'limit', 'after']);
+        if (!params) return send(res, 400, { error: 'invalid_query' });
+        const recipientId = params.get('recipient');
+        if (!recipientId || recipientId.length > 256) return send(res, 400, { error: 'invalid_query' });
+        const limit = boundedIntegerParam(params, 'limit', 100, 1, 500);
+        const after = boundedIntegerParam(params, 'after', 0, 0, Number.MAX_SAFE_INTEGER);
+        if (limit === null || after === null) return send(res, 400, { error: 'invalid_query' });
         const recipientAllowed = recipientId && (this.sessionAuthority
           ? session.identityId === recipientId
           : this.identityDirectory
             ? Boolean(await this.identityDirectory.getById(recipientId)) && await this.authorizeInboxAccess({ recipientId, token, request: req })
             : await this.authorizeRecipient({ recipientId, token }));
         if (!recipientAllowed) return send(res, 403, { error: 'recipient_forbidden' });
-        const limit = Number(url.searchParams.get('limit') ?? 100);
-        const after = Number(url.searchParams.get('after') ?? 0);
         return send(res, 200, { messages: await this.inbox.list(recipientId, { limit, after }) });
       }
       if (req.method === 'POST' && url.pathname === '/api/v1/inbox/ack') {

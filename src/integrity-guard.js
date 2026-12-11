@@ -1,9 +1,23 @@
 import { createHash, createPublicKey, verify as verifySignature } from 'node:crypto';
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import path from 'node:path';
 
 const HEX256 = /^[a-f0-9]{64}$/;
 const MAX_FILES = 5000;
+// Strict v1 wire conformance (docs/WHITEPAPER.md section 12;
+// AUDIT_CURRENT_ZION P2-17): closed manifest/file field sets even when
+// signed, exact 64-byte signature, bounded key/version/path text. File
+// hashes are streamed so a planted huge file cannot exhaust memory
+// before its digest is compared.
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+async function hashFileStreaming(target) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(target)) hash.update(chunk);
+  return hash.digest('hex');
+}
 const canonical = value => {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
   if (typeof value === 'number') {
@@ -24,7 +38,7 @@ const canonical = value => {
  */
 export class IntegrityGuard {
   constructor({ root, manifest, trustedPublicKey, expectedReleaseVersion, requiredPaths, verificationIntervalMs = 5000, onQuarantine = null } = {}) {
-    if (typeof root !== 'string' || !root || !manifest || typeof trustedPublicKey !== 'string' || !trustedPublicKey.trim()) {
+    if (typeof root !== 'string' || !root || !manifest || typeof trustedPublicKey !== 'string' || !trustedPublicKey.trim() || trustedPublicKey.length > 512) {
       throw new TypeError('IntegrityGuard requires root, manifest, and an externally trusted public key');
     }
     if (typeof expectedReleaseVersion !== 'string' || !expectedReleaseVersion) throw new TypeError('A pinned expected release version is required');
@@ -54,20 +68,22 @@ export class IntegrityGuard {
       if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('release-root-not-real-directory');
       const resolvedRoot = await realpath(this.root);
       const m = this.manifest;
-      if (!m || m.version !== 1 || typeof m.releaseVersion !== 'string' || !Array.isArray(m.files) || m.files.length < 1 || m.files.length > MAX_FILES) throw new Error('invalid-manifest-shape');
+      if (!exactFields(m, ['version', 'releaseVersion', 'files', 'signature']) || m.version !== 1 ||
+          typeof m.releaseVersion !== 'string' || !m.releaseVersion || m.releaseVersion.length > 128 ||
+          !Array.isArray(m.files) || m.files.length < 1 || m.files.length > MAX_FILES) throw new Error('invalid-manifest-shape');
       if (this.expectedReleaseVersion && m.releaseVersion !== this.expectedReleaseVersion) throw new Error('release-version-mismatch');
       const seen = new Set();
       for (const file of m.files) {
-        if (!file || typeof file.path !== 'string' || !file.path || path.isAbsolute(file.path) || file.path.includes('\\') || file.path.split('/').some(part => !part || part === '.' || part === '..') || !HEX256.test(file.sha256 ?? '')) throw new Error('invalid-manifest-entry');
+        if (!exactFields(file, ['path', 'sha256']) || typeof file.path !== 'string' || !file.path || file.path.length > 1024 || path.isAbsolute(file.path) || file.path.includes('\\') || file.path.split('/').some(part => !part || part === '.' || part === '..') || !HEX256.test(file.sha256 ?? '')) throw new Error('invalid-manifest-entry');
         if (seen.has(file.path)) throw new Error('duplicate-manifest-path');
         seen.add(file.path);
       }
       for (const requiredPath of this.requiredPaths) if (!m.files.some(file => file?.path === requiredPath)) throw new Error(`required-file-missing:${requiredPath}`);
       const { signature, ...core } = m;
       if (Buffer.byteLength(canonical(core), 'utf8') > 2 * 1024 * 1024) throw new Error('manifest-too-large');
-      if (typeof signature !== 'string' || signature.length > 2048) throw new Error('missing-manifest-signature');
+      if (typeof signature !== 'string' || signature.length > 128) throw new Error('missing-manifest-signature');
       const signatureBytes = Buffer.from(signature, 'base64');
-      if (!signatureBytes.length || signatureBytes.toString('base64') !== signature || !verifySignature(null, Buffer.from(canonical(core)), this.trustedPublicKey, signatureBytes)) throw new Error('invalid-manifest-signature');
+      if (signatureBytes.length !== 64 || signatureBytes.toString('base64') !== signature || !verifySignature(null, Buffer.from(canonical(core)), this.trustedPublicKey, signatureBytes)) throw new Error('invalid-manifest-signature');
       const checked = [];
       for (const entry of m.files) {
         const target = path.resolve(this.root, ...entry.path.split('/'));
@@ -82,8 +98,7 @@ export class IntegrityGuard {
         }
         const actualRealPath = await realpath(target);
         if (!actualRealPath.startsWith(`${resolvedRoot}${path.sep}`)) throw new Error(`file-escapes-release-root:${entry.path}`);
-        const bytes = await readFile(target);
-        const actual = createHash('sha256').update(bytes).digest('hex');
+        const actual = await hashFileStreaming(target);
         if (actual !== entry.sha256) throw new Error(`hash-mismatch:${entry.path}`);
         checked.push(entry.path);
       }

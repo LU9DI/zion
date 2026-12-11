@@ -141,3 +141,24 @@ test('send and fetch operations check integrity before touching the transport', 
   await assert.rejects(service.fetchChunk(transport, socket, 'a'.repeat(64), 'b'.repeat(64)), { code: 'ZION_INTEGRITY_QUARANTINED' });
   assert.equal(sends, 0);
 });
+
+// Strict v1 conformance (docs/WHITEPAPER.md section 12; P2-17).
+// Reproduced before fixing: signer-authorized unknown fields at manifest
+// and file-entry level verified, so implementations could disagree about
+// what was authorised.
+test('strict conformance rejects signed unknown fields in manifest and entries', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'zion-integrity-strict-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bytes = Buffer.from('trusted release artifact');
+  await writeFile(path.join(root, 'main.js'), bytes);
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const signCore = core => ({ ...core, signature: sign(null, Buffer.from(canonical(core)), privateKey).toString('base64') });
+  const guardFor = manifest => new IntegrityGuard({
+    root, manifest, trustedPublicKey: publicKey.export({ type: 'spki', format: 'pem' }),
+    expectedReleaseVersion: '0.32.8', requiredPaths: ['main.js'],
+  });
+  const entry = { path: 'main.js', sha256: sha256(bytes) };
+  assert.equal((await guardFor(signCore({ version: 1, releaseVersion: '0.32.8', files: [entry], admin: true })).verify()).ok, false);
+  assert.equal((await guardFor(signCore({ version: 1, releaseVersion: '0.32.8', files: [{ ...entry, exec: true }] })).verify()).ok, false);
+  assert.equal((await guardFor(signCore({ version: 1, releaseVersion: '0.32.8', files: [entry] })).verify()).ok, true);
+});

@@ -1,12 +1,29 @@
-import { closeSync, fsyncSync, lstatSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, linkSync, mkdirSync, openSync, opendirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID, sign as cryptoSign, verify as cryptoVerify, createPublicKey } from 'node:crypto';
 import { join, resolve } from 'node:path';
+import { readBoundedFileSync } from './bounded-file-read.js';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const ID_RE = /^[a-f0-9-]{36}$/i;
 const KEY_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 const ACTIONS = new Set(['keep_pending', 'investigate', 'authorize_manual_retry']);
 const MAX_TTL_MS = 24 * 60 * 60 * 1000;
+// Strict v1 wire conformance (docs/WHITEPAPER.md section 12;
+// AUDIT_CURRENT_ZION P2-17): closed record field set, canonical base64
+// signature, and a bounded read for stored records (a valid envelope is
+// well under 8 KiB: rationale <= 4000 chars, approver <= 200).
+const MAX_RECORD_BYTES = 64 * 1024;
+const RECORD_FIELDS = ['schemaVersion', 'decisionId', 'caseId', 'reportSha256', 'action',
+  'approver', 'rationale', 'keyId', 'issuedAt', 'expiresAt', 'executionPerformed',
+  'signature', 'decisionSha256'];
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+function decodeCanonicalSignature(value) {
+  if (typeof value !== 'string' || value.length > 128) return null;
+  const decoded = Buffer.from(value, 'base64');
+  return decoded.length === 64 && decoded.toString('base64') === value ? decoded : null;
+}
 function fail(code, message) { return Object.assign(new Error(message), { code }); }
 function syncDirectory(path) { const fd = openSync(path, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } }
 function assertDirectory(path) {
@@ -77,18 +94,31 @@ export class NotificationRecoverySignedDecisionStore {
   }
 
   verifyDecision(record, { now = Date.now() } = {}) {
-    if (!record || !ID_RE.test(record.decisionId ?? '') || !ID_RE.test(record.caseId ?? '') || !ACTIONS.has(record.action) || record.executionPerformed !== false || !KEY_ID_RE.test(record.keyId ?? '')) {
+    if (!exactFields(record, RECORD_FIELDS) || record.schemaVersion !== 1 ||
+        !ID_RE.test(record.decisionId ?? '') || !ID_RE.test(record.caseId ?? '') || !ACTIONS.has(record.action) ||
+        record.executionPerformed !== false || !KEY_ID_RE.test(record.keyId ?? '') ||
+        !/^[a-f0-9]{64}$/.test(record.reportSha256 ?? '') || !/^[a-f0-9]{64}$/.test(record.decisionSha256 ?? '') ||
+        typeof record.approver !== 'string' || !record.approver.trim() || record.approver.length > 200 ||
+        record.approver.trim() !== record.approver ||
+        typeof record.rationale !== 'string' || record.rationale.trim().length < 8 || record.rationale.length > 4000 ||
+        record.rationale.trim() !== record.rationale ||
+        typeof record.issuedAt !== 'string' || typeof record.expiresAt !== 'string') {
       throw fail('NOTIFICATION_SIGNED_DECISION_INVALID_RECORD', 'Signed decision schema is invalid');
     }
     const { signature, decisionSha256, ...body } = record;
     const serialized = canonicalBody(body);
     if (sha256(serialized) !== decisionSha256) throw fail('NOTIFICATION_SIGNED_DECISION_INTEGRITY_FAILURE', 'Decision digest mismatch');
-    if (typeof signature !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(signature)) throw fail('NOTIFICATION_SIGNED_DECISION_INVALID_SIGNATURE', 'Signature encoding is invalid');
+    const decodedSignature = decodeCanonicalSignature(signature);
+    if (!decodedSignature) throw fail('NOTIFICATION_SIGNED_DECISION_INVALID_SIGNATURE', 'Signature encoding is invalid');
     if (this.revokedKeyIds.has(record.keyId) || this.trustRegistry?.isRevoked(record.keyId)) return Object.freeze({ ...record, status: 'revoked-key', signatureValid: false, approvalValid: false });
     const publicKey = this.trustRegistry ? this.trustRegistry.getPublicKey(record.keyId) : this.trustedPublicKeys.get(record.keyId);
     if (!publicKey) return Object.freeze({ ...record, status: 'untrusted-key', signatureValid: false, approvalValid: false });
     let signatureValid = false;
-    try { signatureValid = cryptoVerify(null, Buffer.from(serialized), publicKey, Buffer.from(signature, 'base64')); } catch {}
+    try {
+      const key = createPublicKey(publicKey);
+      signatureValid = key.asymmetricKeyType === 'ed25519' &&
+        cryptoVerify(null, Buffer.from(serialized), key, decodedSignature);
+    } catch {}
     if (!signatureValid) throw fail('NOTIFICATION_SIGNED_DECISION_INVALID_SIGNATURE', 'Ed25519 signature verification failed');
     const issued = Date.parse(record.issuedAt), expires = Date.parse(record.expiresAt);
     if (!Number.isFinite(issued) || !Number.isFinite(expires) || expires <= issued || expires - issued > MAX_TTL_MS || now < issued - 60_000) {
@@ -106,14 +136,28 @@ export class NotificationRecoverySignedDecisionStore {
     let stat;
     try { stat = lstatSync(path); } catch (error) { if (error?.code === 'ENOENT') return null; throw error; }
     if (stat.isSymbolicLink() || !stat.isFile()) throw fail('NOTIFICATION_SIGNED_DECISION_UNSAFE_FILE', 'Decision entries must be regular files');
-    return this.verifyDecision(JSON.parse(readFileSync(path, 'utf8')), options);
+    if (stat.size > MAX_RECORD_BYTES) throw fail('NOTIFICATION_SIGNED_DECISION_INVALID_RECORD', 'Signed decision record exceeds size limit');
+    return this.verifyDecision(JSON.parse(readBoundedFileSync(path, MAX_RECORD_BYTES).toString('utf8')), options);
   }
 
   list(options) {
     let stat;
     try { stat = lstatSync(this.directory); } catch (error) { if (error?.code === 'ENOENT') return []; throw error; }
     if (stat.isSymbolicLink() || !stat.isDirectory()) throw fail('NOTIFICATION_SIGNED_DECISION_UNSAFE_DIRECTORY', 'Decision directory must be a real directory');
-    return readdirSync(this.directory).filter(name => /^signed-decision-[a-f0-9-]{36}\.json$/i.test(name))
-      .map(name => this.read(name.slice(16, -5), options)).filter(Boolean).sort((a, b) => a.issuedAt.localeCompare(b.issuedAt));
+    const names = [];
+    const directory = opendirSync(this.directory);
+    try {
+      let scanned = 0;
+      for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+        scanned += 1;
+        if (scanned > 1_000_000) throw fail('NOTIFICATION_SIGNED_DECISION_DIRECTORY_TOO_LARGE', 'Decision directory exceeds scan limit');
+        if (/^signed-decision-[a-f0-9-]{36}\.json$/i.test(entry.name)) {
+          names.push(entry.name);
+          if (names.length > 100_000) throw fail('NOTIFICATION_SIGNED_DECISION_DIRECTORY_TOO_LARGE', 'Decision directory exceeds record limit');
+        }
+      }
+    } finally { directory.closeSync(); }
+    return names.map(name => this.read(name.slice(16, -5), options)).filter(Boolean)
+      .sort((a, b) => a.issuedAt.localeCompare(b.issuedAt));
   }
 }
