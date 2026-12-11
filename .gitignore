@@ -4,3 +4,6 @@ node_modules/
 .rea-data/
 coverage/
 .DS_Store
+
+# ai-memory: hooks de projeto do Claude Code (machine-specific)
+**/.claude/settings.local.json
