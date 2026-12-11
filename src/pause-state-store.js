@@ -5,9 +5,11 @@ import { readBoundedFileSync } from './bounded-file-read.js';
 
 /** Local durable owner-pause state. A corrupt/unreadable state fails closed. */
 export class PauseStateStore {
-  constructor({ filePath } = {}) {
+  constructor({ filePath, now = () => Date.now() } = {}) {
     if (typeof filePath !== 'string' || filePath.trim() === '') throw new TypeError('A pause state filePath is required');
+    if (typeof now !== 'function') throw new TypeError('A pause state clock is required');
     this.filePath = resolve(filePath);
+    this.now = now;
   }
 
   load() {
@@ -36,7 +38,12 @@ export class PauseStateStore {
 
   savePaused(reason) {
     if (typeof reason !== 'string' || reason.trim() === '' || reason.length > 128) throw new TypeError('Invalid pause reason');
-    this.#write({ version: 1, paused: true, reason, updatedAt: Date.now() });
+    // Mirror the load schema on write: a bad clock (e.g. before the epoch)
+    // must fail here instead of persisting a record load() rejects forever,
+    // which would brick the durable pause as unreadable on every restart.
+    const updatedAt = this.now();
+    if (!Number.isSafeInteger(updatedAt) || updatedAt < 0) throw new TypeError('Invalid pause clock timestamp');
+    this.#write({ version: 1, paused: true, reason, updatedAt });
   }
 
   clear() {

@@ -70,3 +70,17 @@ test('persisted pause state with unknown fields or oversized file fails closed',
   writeFileSync(filePath, 'x'.repeat(5000));
   assert.throws(() => new PauseStateStore({ filePath }).load(), /Invalid persisted pause state/);
 });
+
+test('bad clock fails on pause write instead of persisting a record load rejects', async t => {
+  const { PauseStateStore } = await import('../src/pause-state-store.js');
+  const { filePath } = fixture(t);
+  for (const now of [() => -1, () => Number.NaN, () => 1.5, () => Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => new PauseStateStore({ filePath, now }).savePaused('owner-request'), /Invalid pause clock timestamp/);
+    assert.throws(() => readFileSync(filePath, 'utf8'), { code: 'ENOENT' });
+  }
+  // A pre-existing valid pause is not overwritten by a bad-clock write.
+  new PauseStateStore({ filePath, now: () => 1_700_000_000_000 }).savePaused('owner-request');
+  assert.throws(() => new PauseStateStore({ filePath, now: () => -1 }).savePaused('other'), /Invalid pause clock timestamp/);
+  assert.deepEqual(new PauseStateStore({ filePath }).load(), { paused: true, reason: 'owner-request' });
+  assert.equal(JSON.parse(readFileSync(filePath, 'utf8')).updatedAt, 1_700_000_000_000);
+});
