@@ -1,0 +1,46 @@
+{
+  "description": "Zion social message envelope v1 deterministic test vectors. All seeds are public test-only values; never use them as real identities. Note: the HKDF salt input is the UTF-8 bytes of the hex salt string, and the AES-GCM AAD is \"1:<id>:<senderId>:<recipientId>\".",
+  "version": 1,
+  "sender": {
+    "signingSeedHex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "signingPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAKay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc=\n-----END PUBLIC KEY-----\n"
+  },
+  "recipient": {
+    "encryptionSeedHex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "encryptionPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VuAyEAeaYx7t4b+cmPEgMs3q3Q56B5OY/HhriMyEbsia+FpRo=\n-----END PUBLIC KEY-----\n"
+  },
+  "ephemeral": {
+    "seedHex": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VuAyEAZ13VdO13iTELPS52gfN5C0ZsdzsVIf7PNld5WDcepS8=\n-----END PUBLIC KEY-----\n"
+  },
+  "envelopeVector": {
+    "plaintext": "olá, Zion — vetor de teste 🚀",
+    "envelope": {
+      "version": 1,
+      "id": "0123456789abcdef0123456789abcdef",
+      "senderId": "zion:vector-sender",
+      "recipientId": "zion:vector-recipient",
+      "createdAt": 1765440000000,
+      "salt": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "senderSigningPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAKay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc=\n-----END PUBLIC KEY-----\n",
+      "ephemeralPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VuAyEAZ13VdO13iTELPS52gfN5C0ZsdzsVIf7PNld5WDcepS8=\n-----END PUBLIC KEY-----\n",
+      "nonce": "AAECAwQFBgcICQoL",
+      "ciphertext": "cSULNLB+qmlGpxvECcpPhHrQVDvrekr3MRV1euufYl2cjw==",
+      "tag": "k3gwvx6RnJRswMwKXIW/YA==",
+      "signature": "3MQPDJ0Tcvk0mnZZr/rPxbYr+obFR0o4lbHHtq1KF5QKoyevPTLwFh2TIOrbbkch58Q+3JKAjC4wAqTQcCr3Ag=="
+    }
+  },
+  "acknowledgementVector": {
+    "ack": {
+      "version": 1,
+      "recipientId": "zion:vector-recipient",
+      "queueIds": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "createdAt": 1765440000000,
+      "signature": "VqV8l8NyBcU1yRG64jbwv1I2z/JVoAoEc2ZNY8Vv9woSKxa+YYHgIVYKrmNmpzhJl7kfIpsKUtEeiQDrKNlBAw=="
+    },
+    "trustedRecipientSigningPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAKay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc=\n-----END PUBLIC KEY-----\n"
+  }
+}

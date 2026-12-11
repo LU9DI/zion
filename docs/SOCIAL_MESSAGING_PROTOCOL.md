@@ -28,7 +28,7 @@ Run `node --test test/social-message-protocol.test.js` and `npm test` from the r
 ## Next required integration steps
 
 1. Establish and verify user identity/profile keys.
-2. Define a versioned, canonical wire format and cross-implementation test vectors.
+2. Define a versioned, canonical wire format and cross-implementation test vectors. Deterministic v1 vectors for the envelope and acknowledgement now live in `docs/social-message-v1-test-vectors.json` (exercised by `test/social-message-test-vectors.test.js`); note the HKDF salt input is the UTF-8 bytes of the hex salt string and the AES-GCM AAD is `1:<id>:<senderId>:<recipientId>`. Stricter wire-format conformance for other implementations remains open.
 3. Add authenticated peer transport and a bounded offline mailbox/queue with explicit retention policy.
 4. Persist replay protection and delivery state transactionally.
 5. Add block/report/rate-limit controls and protect against spam, key substitution, replay, metadata leakage, and denial of service.

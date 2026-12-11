@@ -43,9 +43,9 @@ The signature covers the UTF-8 canonical serialisation of exactly this object
 
 ## Limits of these vectors
 
-They pin the peer envelope v1 only. The social message envelope
-(`docs/SOCIAL_MESSAGING_PROTOCOL.md`, next-step 2) still needs its own
-versioned wire format and vectors; its encryption currently uses
-non-injectable randomness, so a deterministic vector needs an API decision
-first. Passing these vectors proves byte-level agreement on the cases shown,
+They pin the peer envelope v1 only. The social message envelope has its own
+deterministic v1 vectors in `docs/social-message-v1-test-vectors.json`
+(constructed offline with fixed ephemeral key/salt/nonce, because
+`encryptSocialMessage` does not accept injected randomness). Passing these
+vectors proves byte-level agreement on the cases shown,
 not interoperability of a deployed network and not production readiness.
