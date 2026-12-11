@@ -1,0 +1,41 @@
+{
+  "description": "Zion file-key envelope v1 deterministic test vector. All seeds and the file key are public test-only values; never use them as real identities or keys. Construction: ephemeral X25519 DH with the recipient key, HKDF-SHA-256 (salt = raw 32 bytes below, info = UTF-8 \"zion-file-key-envelope-v1\"), AES-256-GCM with AAD = JSON.stringify({protocol,cid,recipientKeyId,senderNodeId}) in that key order, payload signed as a peer message v1 envelope. The envelope is constructed offline because createFileKeyEnvelope does not accept injected randomness.",
+  "version": 1,
+  "sender": {
+    "seedHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAT9CZzNR9eJPf6ewkQU7LDZtUICMqrTDZHEZb4zy+ZcQ=\n-----END PUBLIC KEY-----\n",
+    "nodeId": "1f0c09d0953e74e7d5d1f9537dc9b3f004d3137584386a520f5f03251cbd7f2d"
+  },
+  "recipient": {
+    "seedHex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VuAyEA3CzKMejkO72R3/fkdcyjNH60eBB9W9dlq6SuSjDDXUQ=\n-----END PUBLIC KEY-----\n",
+    "recipientKeyId": "7bc895cbe814dd8c7503806fb305ad7249cf3d17362f08551f42a45e1c721980"
+  },
+  "ephemeral": {
+    "seedHex": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VuAyEAc2hF1U6H3gnWuxFKpwQsUKSgFb2ZAdGgAm9ZVlM6FRk=\n-----END PUBLIC KEY-----\n"
+  },
+  "cid": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "fileKeyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "saltHex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "nonceHex": "404142434445464748494a4b",
+  "envelope": {
+    "version": 1,
+    "nodeId": "1f0c09d0953e74e7d5d1f9537dc9b3f004d3137584386a520f5f03251cbd7f2d",
+    "timestamp": 1735689600000,
+    "nonce": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "payload": {
+      "type": "FILE_KEY_ENVELOPE",
+      "protocol": "zion-file-key-envelope-v1",
+      "cid": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "recipientKeyId": "7bc895cbe814dd8c7503806fb305ad7249cf3d17362f08551f42a45e1c721980",
+      "ephemeralPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VuAyEAc2hF1U6H3gnWuxFKpwQsUKSgFb2ZAdGgAm9ZVlM6FRk=\n-----END PUBLIC KEY-----\n",
+      "salt": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+      "nonce": "QEFCQ0RFRkdISUpL",
+      "ciphertext": "KQR5fytWCyXObX0dLMzdE+7vYtbPLQiKeoQK7kR+xsw=",
+      "tag": "1859gO2nXsI+p72JvMWsmw=="
+    },
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAT9CZzNR9eJPf6ewkQU7LDZtUICMqrTDZHEZb4zy+ZcQ=\n-----END PUBLIC KEY-----\n",
+    "signature": "k8Ej+kuJpTwskHRjnMFXAwUq3xNvudg3uxs3gnCAXwKalbTNn6j/cp7ZuWcK6Bt6VI0Z85a4Pn9uj8uVwdT2Aw=="
+  }
+}

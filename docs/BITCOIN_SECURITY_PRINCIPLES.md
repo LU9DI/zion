@@ -22,7 +22,7 @@ REA Cloud borrows security principles from Bitcoin's peer-to-peer design, not Bi
 
 ## Security caveats
 
-Ed25519 identity keys are generated in memory by the current helper; secure persistence, rotation, revocation, trust-on-first-use, and identity recovery are not implemented. ReplayGuard is bounded in-memory state and must be integrated after signature validation; it is not durable across restarts. Canonical serialization is internal to this protocol version; public test vectors now live in `docs/PEER_MESSAGE_TEST_VECTORS_V1.md` / `docs/peer-message-v1-test-vectors.json` (peer envelope), `docs/social-message-v1-test-vectors.json` (social envelope) and `docs/signed-manifest-v1-test-vectors.json` (signed manifest); any other envelope still requires its own vectors before interoperability. Do not expose this prototype to untrusted public peers yet.
+Ed25519 identity keys are generated in memory by the current helper; secure persistence, rotation, revocation, trust-on-first-use, and identity recovery are not implemented. ReplayGuard is bounded in-memory state and must be integrated after signature validation; it is not durable across restarts. Canonical serialization is internal to this protocol version; public test vectors now live in `docs/PEER_MESSAGE_TEST_VECTORS_V1.md` / `docs/peer-message-v1-test-vectors.json` (peer envelope), `docs/social-message-v1-test-vectors.json` (social envelope) and `docs/signed-manifest-v1-test-vectors.json` (signed manifest) and `docs/file-key-envelope-v1-test-vectors.json` (file-key envelope); any other envelope still requires its own vectors before interoperability. Do not expose this prototype to untrusted public peers yet.
 
 ## Signed manifests (REA-specific adaptation)
 

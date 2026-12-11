@@ -33,6 +33,13 @@ function decodeBase64(value, expectedLength, label) {
   }
   return bytes;
 }
+// Small-order X25519 public keys make the DH derivation fail in the
+// provider (all-zero shared secret); surface that as a clean validation
+// error instead of leaking a raw provider error to callers.
+function sharedSecretOrThrow(privateKey, publicKey, message) {
+  try { return diffieHellman({ privateKey, publicKey }); }
+  catch { throw new Error(message); }
+}
 function aad({ cid, recipientKeyId, senderNodeId }) {
   return Buffer.from(JSON.stringify({ protocol: PROTOCOL, cid, recipientKeyId, senderNodeId }));
 }
@@ -64,7 +71,7 @@ export function createFileKeyEnvelope(senderIdentity, recipientPublicKeyPem, { c
   let sharedSecret;
   let wrappingKey;
   try {
-    sharedSecret = diffieHellman({ privateKey: ephemeralPrivateKey, publicKey: recipientPublicKey });
+    sharedSecret = sharedSecretOrThrow(ephemeralPrivateKey, recipientPublicKey, 'Invalid X25519 recipient public key');
     const salt = randomBytes(32);
     wrappingKey = Buffer.from(hkdfSync('sha256', sharedSecret, salt, Buffer.from(PROTOCOL), KEY_BYTES));
     const nonce = randomBytes(12);
@@ -128,7 +135,7 @@ export function openFileKeyEnvelope(message, recipientPrivateKeyPem, {
   let sharedSecret;
   let wrappingKey;
   try {
-    sharedSecret = diffieHellman({ privateKey: recipientPrivateKey, publicKey: ephemeralPublicKey });
+    sharedSecret = sharedSecretOrThrow(recipientPrivateKey, ephemeralPublicKey, 'Invalid key envelope ephemeral key');
     wrappingKey = Buffer.from(hkdfSync('sha256', sharedSecret, salt, Buffer.from(PROTOCOL), KEY_BYTES));
     const decipher = createDecipheriv('aes-256-gcm', wrappingKey, nonce);
     decipher.setAAD(aad({ cid: payload.cid, recipientKeyId: payload.recipientKeyId, senderNodeId: checked.nodeId }));
