@@ -4,7 +4,7 @@
 
 Zion includes local storage and cryptographic primitives, resource-policy logic, signed Witness recovery, a bounded TCP peer transport with mutual-TLS admission requirements, and a cloud UI preview. The project is being engineered toward production operation. Capabilities described as experimental, adapter-based, local-only, or incomplete below must not be treated as fully deployed product features.
 
-> **Production release gate:** do not expose a public network or store sensitive data / the only copy of important files until the production gates in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md), [SECURITY.md](SECURITY.md), and [AUDIT_CURRENT_ZION.md](AUDIT_CURRENT_ZION.md) have been closed and independently verified for the intended deployment. This is a deployment-safety requirement, not a change to Zion's production objective.
+> **Production release gate:** do not expose a public network or store sensitive data / the only copy of important files until the production gates in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md), [SECURITY.md](SECURITY.md), and [pesquisa/auditorias/AUDIT_CURRENT_ZION.md](pesquisa/auditorias/AUDIT_CURRENT_ZION.md) have been closed and independently verified for the intended deployment. This is a deployment-safety requirement, not a change to Zion's production objective.
 
 ## Current implementation and production gates
 
@@ -36,7 +36,7 @@ cargo test --locked
 
 Run these commands on a clean checkout and retain the CI results for the exact commit being evaluated. The repository commits `package-lock.json` and `Cargo.lock`; the Rust sidecar is tested locally and through CI, but application-level quota accounting is not the same as an OS-enforced quota. Unix directory sync and bounded reads improve local crash behavior; they do not certify cross-platform power-loss durability or resistance to coordinated distributed attacks.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [AUDIT_CURRENT_ZION.md](AUDIT_CURRENT_ZION.md) for architecture, contribution rules, security assumptions, known gaps, and release gates.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [pesquisa/auditorias/AUDIT_CURRENT_ZION.md](pesquisa/auditorias/AUDIT_CURRENT_ZION.md) for architecture, contribution rules, security assumptions, known gaps, and release gates.
 
 Consumer apps can call `ZionClient.upload()` and `ZionClient.download()` instead of orchestrating encryption and chunking directly. The client screens input locally, encrypts chunks with AES-256-GCM before passing them to a pluggable storage adapter, and keeps the file key outside the manifest. Do not use the in-memory adapter for real data. Production use requires a configured, integrated, and independently verified storage path and key-management flow.
 
@@ -50,7 +50,7 @@ The sections below preserve older version notes and audit history; they are not 
 - Bloqueios existentes, abandonados ou substituídos não são removidos automaticamente quando a propriedade não pode ser provada.
 - O teste adicional verifica o modo privado `0600` do lock enquanto ele está adquirido; o checkpoint também é criado com modo `0600` em sistemas compatíveis.
 - A publicação usa arquivo temporário, `fsync` do arquivo e sincronização do diretório pai; falhas de durabilidade são reportadas explicitamente.
-- Consulte [`AUDIT_V0.33.17.md`](AUDIT_V0.33.17.md) para comandos reproduzíveis e limites da auditoria.
+- Consulte [`pesquisa/auditorias/AUDIT_V0.33.17.md`](pesquisa/auditorias/AUDIT_V0.33.17.md) para comandos reproduzíveis e limites da auditoria.
 
 **Limites:** testes locais não comprovam exposição pública segura, configuração real de certificados TLS, semântica de filesystem distribuído ou resistência a rollback de snapshots. Nenhum deploy nem publicação no GitHub é declarado.
 
@@ -952,7 +952,7 @@ Run `npm run anchor:diagnose-trusted-state -- <state-file>` to inspect the local
 - The exported `GatewayModerationRegistry` verifies signed, expiring block/unblock decisions for CIDs.
 - The exported `UploadStakeLedger` is an in-memory accounting example, not a real token or consensus implementation.
 
-**Privacy and legal caveats:** local hash screening is not a zero-knowledge proof; never assume a shared hash cannot reveal information. Signatures attribute an action to a public key, not automatically to a real-world person or legal liability. See `AUDIT_V0.33.26.md` before production use.
+**Privacy and legal caveats:** local hash screening is not a zero-knowledge proof; never assume a shared hash cannot reveal information. Signatures attribute an action to a public key, not automatically to a real-world person or legal liability. See `pesquisa/auditorias/AUDIT_V0.33.26.md` before production use.
 
 
 ## Signed Witness temporary recovery

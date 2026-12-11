@@ -14,7 +14,7 @@ Until the relevant release gates are implemented, tested, independently reviewed
 - Do not treat signed receipts, hashes, local signatures, or `fsync` calls as independent proof of remote persistence or physical durability.
 - Do not claim production readiness based solely on a passing CI run.
 
-Consult [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) and [AUDIT_CURRENT_ZION.md](AUDIT_CURRENT_ZION.md) for current trust boundaries and known blockers. Update those documents when implementation or validation changes materially.
+Consult [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) and [pesquisa/auditorias/AUDIT_CURRENT_ZION.md](pesquisa/auditorias/AUDIT_CURRENT_ZION.md) for current trust boundaries and known blockers. Update those documents when implementation or validation changes materially.
 
 ## Reporting a vulnerability
 
