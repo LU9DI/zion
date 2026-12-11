@@ -18,7 +18,7 @@ Durations and reduction factor can be configured. All durations must be at least
 - The controller does not delete user files and does not evict replicas itself.
 - If occupied bytes exceed the target offer, `migrateReplicas` must prove safe migration and the usage check must then fit the target. Otherwise reduction stays pending and the old capacity is retained.
 - Missing or inconsistent capacity/usage telemetry fails closed.
-- Policy state is atomically written to a regular file with restrictive permissions; symlink state files are rejected.
+- Policy state is atomically written to a regular file with restrictive permissions; symlink state files are rejected. The initial state and every write are validated against the same closed schema the restart load enforces (including the 4 KiB bound), so a bad clock or corrupt in-memory state fails at construction/write — before any pause or capacity side effect — instead of persisting a snapshot the next restart would refuse as corrupt.
 - A node integration must wire `pauseContribution`, `resumeContribution`, capacity callbacks, notification delivery and migration to real, independently verified services. The controller alone does not prove that OS resources have stopped or replicas have migrated.
 
 ## API sketch
