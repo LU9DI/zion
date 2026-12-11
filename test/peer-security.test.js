@@ -160,3 +160,60 @@ test('rate limiter fails closed on clock rollback without granting duplicate ref
   now = 2000;
   assert.equal(limiter.allow('peer'), true, 'tokens refill after genuinely advancing beyond the prior timestamp');
 });
+
+test('signPeerFrame produces a wire frame equivalent to signPeerMessage and reports exact payload size', async () => {
+  const { signPeerFrame } = await import('../src/peer-security.js');
+  const id = createNodeIdentity();
+  const payload = { type: 'CHUNK_DATA', b: [1, 'é"\n', null, true], a: { z: 1, y: 'x'.repeat(1000) } };
+  const opts = { now: 5000, nonce: 'c'.repeat(32) };
+  const { frame, payloadBytes } = signPeerFrame(id, payload, opts);
+  assert.equal(frame.at(-1), 0x0a);
+  const parsed = JSON.parse(frame.subarray(0, -1).toString('utf8'));
+  const checked = verifyPeerMessage(parsed, { now: 5000 });
+  assert.equal(checked.ok, true);
+  assert.deepEqual(checked.payload, payload);
+  assert.equal(checked.payloadBytes, payloadBytes);
+  assert.equal(payloadBytes, Buffer.byteLength(JSON.stringify(payload)));
+  const reference = signPeerMessage(id, payload, opts);
+  assert.equal(parsed.signature, reference.signature); // Ed25519 is deterministic: identical signed bytes
+  assert.deepEqual(Object.keys(parsed).sort(), Object.keys(reference).sort());
+  assert.throws(() => signPeerFrame(id, { type: 'X', bad: undefined }, opts), TypeError);
+  assert.throws(() => signPeerFrame(id, { type: 'X', big: 'a'.repeat(300 * 1024) }, opts), RangeError);
+  // multi-byte text: character count is under the limit but the UTF-8 size is over it
+  assert.throws(() => signPeerFrame(id, { type: 'X', t: '€'.repeat(60) }, { ...opts, maxPayloadBytes: 100 }), /too large/);
+  // text-assembled frames validate inputs JSON.stringify would silently drop or mangle
+  assert.throws(() => signPeerFrame({ ...id, publicKeyPem: undefined }, payload, opts), TypeError);
+  assert.throws(() => signPeerFrame(id, payload, { now: 1.5, nonce: 'c'.repeat(32) }), TypeError);
+  assert.throws(() => signPeerFrame(id, payload, { now: 5000, nonce: 'not-hex' }), TypeError);
+});
+
+test('canonical string fast path is byte-identical to an independent JSON.stringify canonicalisation', async () => {
+  const { signPeerFrame } = await import('../src/peer-security.js');
+  const { createPublicKey, verify } = await import('node:crypto');
+  // Independent reference: plain JSON.stringify for every string, sorted keys. Comparing signPeerFrame
+  // against signPeerMessage alone would not catch a fast-path divergence, since both share canonical().
+  const referenceCanonical = value => {
+    if (value === null || typeof value !== 'object') return JSON.stringify(value);
+    if (Array.isArray(value)) return `[${value.map(referenceCanonical).join(',')}]`;
+    return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${referenceCanonical(value[k])}`).join(',')}}`;
+  };
+  const id = createNodeIdentity();
+  const samples = [
+    'A'.repeat(5000), Buffer.alloc(70_000, 7).toString('base64'),
+    'x'.repeat(2000) + '"' + 'y'.repeat(2000), 'x'.repeat(2000) + '\\', 'x'.repeat(2000) + '\n',
+    'x'.repeat(2000) + 'é', 'x'.repeat(2000) + '\u007f', 'x'.repeat(2000) + '\ud800', '',
+  ];
+  for (let i = 0; i < 200; i++) {
+    const length = 1024 + Math.floor(Math.random() * 3000);
+    samples.push(Array.from({ length }, () => String.fromCharCode(Math.floor(Math.random() * 0x250))).join(''));
+  }
+  for (const text of samples) {
+    const payload = { type: 'T', data: text };
+    const { frame, payloadBytes } = signPeerFrame(id, payload, { now: 1, nonce: 'd'.repeat(32), maxPayloadBytes: 1 << 20 });
+    const parsed = JSON.parse(frame.subarray(0, -1).toString('utf8'));
+    const body = { version: 1, nodeId: id.nodeId, timestamp: 1, nonce: 'd'.repeat(32), payload };
+    const expectedBytes = Buffer.from(referenceCanonical(body));
+    assert.equal(verify(null, expectedBytes, createPublicKey(id.publicKeyPem), Buffer.from(parsed.signature, 'base64')), true);
+    assert.equal(payloadBytes, Buffer.byteLength(referenceCanonical(payload)));
+  }
+});

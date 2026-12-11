@@ -2,7 +2,7 @@ import { createServer as createTcpServer, createConnection } from 'node:net';
 import { createServer as createTlsServer, connect as createTlsConnection } from 'node:tls';
 import { isIP as netIsIpAddress } from 'node:net';
 import { randomBytes } from 'node:crypto';
-import { signPeerMessage, verifyPeerMessage, ReplayGuard, PeerRateLimiter } from './peer-security.js';
+import { signPeerFrame, verifyPeerMessage, ReplayGuard, PeerRateLimiter } from './peer-security.js';
 import { calculateNetworkId, validateGenesisDocument } from './protocol-genesis.js';
 import { validateProtocolOperation } from './protocol-operation-validator.js';
 
@@ -346,8 +346,7 @@ export class PeerTransport {
       ? { ...payload, channelBinding: this.#channelBinding(socket) } : payload;
     const handshakePayload = boundPayload?.type === 'ZION_HANDSHAKE' && this.admissionVouchers.length
       ? { ...boundPayload, vouchers: this.admissionVouchers } : boundPayload;
-    const signed = signPeerMessage(this.identity, handshakePayload, { now: this.now() });
-    const frame = Buffer.from(`${JSON.stringify(signed)}\n`);
+    const { frame } = signPeerFrame(this.identity, handshakePayload, { now: this.now() });
     if (frame.length > this.maxFrameBytes) { socket.destroy(); return; }
     socket.write(frame);
   }
@@ -402,10 +401,9 @@ export class PeerTransport {
     } finally {
       this.inFlightMessages.delete(inFlightKey);
     }
-    let payloadBytes;
-    try { payloadBytes = Buffer.byteLength(JSON.stringify(checked.payload), 'utf8'); }
-    catch { socket.destroy(); return; }
-    if (payloadBytes > this.maxMessageBytes || !checked.payload || typeof checked.payload !== 'object' || Array.isArray(checked.payload)) { socket.destroy(); return; }
+    // Size comes from the canonical text verifyPeerMessage already built; no second serialisation.
+    const payloadBytes = checked.payloadBytes;
+    if (!Number.isSafeInteger(payloadBytes) || payloadBytes > this.maxMessageBytes || !checked.payload || typeof checked.payload !== 'object' || Array.isArray(checked.payload)) { socket.destroy(); return; }
     if (this.genesis && !socket.__zionSession?.authenticated) {
       const session = socket.__zionSession; const payload = checked.payload;
       if (payload?.type === 'ZION_HANDSHAKE' && payload.networkId === this.networkId &&
@@ -499,13 +497,13 @@ export class PeerTransport {
     if (!socket || socket.destroyed || !socket.writable) throw new Error('Peer socket is not writable');
     if (this.genesis && !socket.__zionSession?.authenticated) throw new Error('Protocol handshake has not completed');
     if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.type !== 'string' || !this.allowedTypes.has(payload.type)) throw new TypeError('Unsupported protocol message type');
-    if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > this.maxMessageBytes) throw new RangeError('Protocol message exceeds configured genesis limit');
+    // One canonicalisation pass yields both the exact payload size and the signed frame. The size check keeps its
+    // original precedence over operation validation; nothing is written to the socket unless every check passes.
+    const { frame } = signPeerFrame(this.identity, payload, { now: this.now(), maxPayloadBytes: this.maxMessageBytes, payloadTooLargeMessage: 'Protocol message exceeds configured genesis limit' });
     if (this.networkMode === 'official') {
       const operation = validateProtocolOperation(payload, { genesis: this.genesis, now: this.now() });
       if (!operation.ok) throw new TypeError(`Invalid official protocol operation: ${operation.reason}`);
     }
-    const signed = signPeerMessage(this.identity, payload, { now: this.now() });
-    const frame = Buffer.from(`${JSON.stringify(signed)}\n`);
     if (frame.length > this.maxFrameBytes) throw new RangeError('Protocol frame too large');
     if (this.transferScheduler) return this.transferScheduler.enqueue(socket, frame);
     return socket.write(frame);
