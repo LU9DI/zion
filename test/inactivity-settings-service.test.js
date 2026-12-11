@@ -65,3 +65,25 @@ test('converts validated UI settings into policy durations without claiming appl
   assert.equal(options.reductionNoticeBeforeMs, 7 * 86_400_000);
   assert.equal(options.reductionFactor, 0.6);
 });
+
+test('refuses to persist state its restart would reject as corrupt', async () => {
+  const { dir, service } = setup();
+  try {
+    await service.updateSettings('token-user-a', custom);
+    const statePath = join(dir, 'private', 'settings.json');
+    const auth = { authenticateToken: token => token === 'token-user-a' ? { identityId: 'user-a' } : null };
+    // Clock before the epoch (or fractional): updatedAt would fail the load
+    // schema, bricking every identity's settings on the next restart. The
+    // write must fail instead, leaving the previous snapshot untouched.
+    for (const now of [() => -1, () => 1_800_000_000_000.5, () => Number.NaN]) {
+      const broken = new InactivitySettingsService({ sessionAuthority: auth, statePath, now });
+      await assert.rejects(broken.updateSettings('token-user-a', { ...custom, reductionPercent: 25 }),
+        /Refusing to persist invalid inactivity settings state/);
+    }
+    const restarted = new InactivitySettingsService({ sessionAuthority: auth, statePath, now: () => 1_800_000_000_000 });
+    assert.deepEqual((await restarted.getSettings('token-user-a')).settings, custom);
+    // A healthy clock still writes after the refused attempts.
+    const updated = await restarted.updateSettings('token-user-a', { ...custom, reductionPercent: 25 });
+    assert.equal(updated.settings.reductionPercent, 25);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
