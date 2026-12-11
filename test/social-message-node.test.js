@@ -138,3 +138,16 @@ test('identity directory mode denies inbox reads unless per-recipient authorizat
   const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/inbox?recipient=${encodeURIComponent(bobRegistration.identityId)}`, { headers: { authorization: `Bearer ${token}` } });
   assert.equal(response.status, 403);
 });
+
+test('social message node refuses plaintext remote binding without explicit opt-in', () => {
+  assert.throws(
+    () => new SocialMessageNode({ filePath: join(tmpdir(), 'zion-social-remote.json'), bearerToken: token, host: '0.0.0.0' }),
+    /allowRemoteBinding/,
+  );
+  const node = new SocialMessageNode({
+    filePath: join(tmpdir(), 'zion-social-remote-optin.json'), bearerToken: token,
+    host: '0.0.0.0', allowRemoteBinding: true,
+  });
+  assert.equal(node.server.headersTimeout, 10_000);
+  assert.equal(node.server.requestTimeout, 15_000);
+});
