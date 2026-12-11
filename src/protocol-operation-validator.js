@@ -54,10 +54,10 @@ export function validateProtocolOperation(payload, { genesis, now = Date.now() }
         Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
       if (!exactKeys(payload, ['type', 'manifest']) ||
         !exactKeys(m, ['version', 'ownerNodeId', 'publicKeyPem', 'createdAt', 'fileId', 'totalBytes', 'chunks', 'signature']) ||
-        m.version !== 1 || !HEX64.test(m.ownerNodeId ?? '') || !text(m.publicKeyPem, 8192) ||
+        m.version !== 1 || !HEX64.test(m.ownerNodeId ?? '') || !text(m.publicKeyPem, 512) ||
         !int(m.createdAt, 0, now + limits.maxClockSkewMs) || !HEX64.test(m.fileId ?? '') ||
         !int(m.totalBytes, 0, Number.MAX_SAFE_INTEGER) || !Array.isArray(m.chunks) || m.chunks.length > 4096 ||
-        !text(m.signature, 512) || !canonicalBase64(m.signature)) return fail('invalid-manifest-envelope');
+        !text(m.signature, 128) || !canonicalBase64(m.signature)) return fail('invalid-manifest-envelope');
       const seen = new Set(); let total = 0;
       for (const chunk of m.chunks) {
         if (!exactKeys(chunk, ['id', 'bytes']) || !HEX64.test(chunk.id ?? '') ||

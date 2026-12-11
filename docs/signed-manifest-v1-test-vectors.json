@@ -1,0 +1,34 @@
+{
+  "description": "Zion signed manifest v1 deterministic test vector. The Ed25519 seed below is a public test-only value; never use it as a real identity. The signature covers the UTF-8 canonical serialisation of the manifest without the signature field; ownerNodeId is the lowercase hex SHA-256 of the DER-encoded SPKI public key, and fileId defaults to the SHA-256 of the canonical chunk list.",
+  "version": 1,
+  "identity": {
+    "seedHex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAzRSzf5VulTGU/3+3Oz2B3MVh1hp1OAlLfD4aZD7l86o=\n-----END PUBLIC KEY-----\n",
+    "nodeId": "8daff2ad9bf0a51ede672f42d6a09a3c1c550f253ec5bef5a4cb9ab8557a8370"
+  },
+  "manifest": {
+    "version": 1,
+    "ownerNodeId": "8daff2ad9bf0a51ede672f42d6a09a3c1c550f253ec5bef5a4cb9ab8557a8370",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAzRSzf5VulTGU/3+3Oz2B3MVh1hp1OAlLfD4aZD7l86o=\n-----END PUBLIC KEY-----\n",
+    "createdAt": 1735689600000,
+    "fileId": "cd300408fc9feaf2ed7cf13e6418d901f1f883e93b5879f7a2d4735c501d3028",
+    "totalBytes": 200,
+    "chunks": [
+      {
+        "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bytes": 120
+      },
+      {
+        "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "bytes": 80
+      },
+      {
+        "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "bytes": 0
+      }
+    ],
+    "signature": "WBEFHKayEJ2cFmaF02MCprv8S6AMGG/YDkA5of3XoR0xcWmGuOf/joKPG0RSWq4+ePyXBttTygfciUSnUo+5BQ=="
+  },
+  "canonicalCore": "{\"chunks\":[{\"bytes\":120,\"id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},{\"bytes\":80,\"id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},{\"bytes\":0,\"id\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}],\"createdAt\":1735689600000,\"fileId\":\"cd300408fc9feaf2ed7cf13e6418d901f1f883e93b5879f7a2d4735c501d3028\",\"ownerNodeId\":\"8daff2ad9bf0a51ede672f42d6a09a3c1c550f253ec5bef5a4cb9ab8557a8370\",\"publicKeyPem\":\"-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEAzRSzf5VulTGU/3+3Oz2B3MVh1hp1OAlLfD4aZD7l86o=\\n-----END PUBLIC KEY-----\\n\",\"totalBytes\":200,\"version\":1}",
+  "canonicalCoreSha256": "3e55ef5111b44bbd9a7091717e374db194b4be16cd6ef61d4e1d52fd21b0fe33"
+}

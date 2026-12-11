@@ -51,4 +51,11 @@ not verify the manifest signature or authorize its claimed owner, and there
 is currently no `MANIFEST` handler in `src/`. A future handler must verify
 the signature with `verifySignedManifest()` and apply its own authorization
 before trusting any chunk id from a manifest; hashes alone do not prove who
-authorized it.
+authorized it. `verifySignedManifest()` enforces the same closed v1 schema
+(exact manifest/chunk fields, unknown fields rejected even when owner-signed),
+pins the owner key to Ed25519, and requires a canonical base64 64-byte
+signature with bounded PEM/signature text, matching the peer envelope
+verifier. A deterministic public vector lives in
+`signed-manifest-v1-test-vectors.json` (exercised by
+`test/signed-manifest-test-vectors.test.js`, including a seeded adversarial
+mutation sweep); the seed there is a public test-only value.
