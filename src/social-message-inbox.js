@@ -21,6 +21,10 @@ function nonEmpty(value, field, max = MAX_ID_LENGTH) {
 }
 
 function validateEnvelope(envelope, now, maxTtlMs) {
+  // A non-finite/fractional clock makes every window comparison below false,
+  // which would wave any envelope through and persist a queuedAt the load
+  // schema rejects forever. Fail closed on the clock itself.
+  if (!Number.isSafeInteger(now) || now < 0) throw new TypeError('Invalid inbox clock timestamp');
   if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) throw new TypeError('envelope must be an object');
   if (envelope.version !== 1) throw new TypeError('unsupported envelope version');
   nonEmpty(envelope.id, 'envelope.id');
@@ -67,6 +71,7 @@ export class SocialMessageInbox {
 
   async init() {
     if (this.#loaded) return this;
+    this.#nowMs(); // fail before touching state or disk on a bad clock
     await mkdir(dirname(this.filePath), { recursive: true });
     try {
       // The persisted form is bounded by maxBytes on write; enforce the same
@@ -76,7 +81,7 @@ export class SocialMessageInbox {
       const parsed = JSON.parse(raw);
       if (!exactFields(parsed, ['schema', 'records']) || parsed.schema !== 1 || !Array.isArray(parsed.records)) throw new Error('invalid inbox store schema');
       if (parsed.records.length > this.maxMessages) throw new Error('inbox record limit exceeded');
-      const now = this.now();
+      const now = this.#nowMs();
       for (const record of parsed.records) {
         if (!exactFields(record, ['queueId', 'queuedAt', 'envelope']) || !/^[a-f0-9]{32}$/.test(record.queueId ?? '') ||
           !Number.isSafeInteger(record.queuedAt) || record.queuedAt < 0 || !record.envelope) throw new Error('invalid inbox record');
@@ -92,14 +97,17 @@ export class SocialMessageInbox {
     } catch (error) {
       if (error.code !== 'ENOENT') throw new Error(`Unable to load social inbox: ${error.message}`);
     }
-    this.#loaded = true;
     await this.#pruneAndPersist();
+    this.#loaded = true;
     return this;
   }
 
   async enqueue(envelope) {
     await this.init();
-    validateEnvelope(envelope, this.now(), this.ttlMs);
+    // One validated sample for both the window check and queuedAt, so the
+    // persisted record always mirrors the load schema (safe integer >= 0).
+    const queuedAt = this.#nowMs();
+    validateEnvelope(envelope, queuedAt, this.ttlMs);
     return this.#mutate(() => {
       if (this.#envelopeKeys.has(`${envelope.senderId}\0${envelope.id}`)) {
         const duplicate = this.#records.find(r => r.envelope.senderId === envelope.senderId && r.envelope.id === envelope.id);
@@ -107,7 +115,7 @@ export class SocialMessageInbox {
       }
       if (this.#records.length >= this.maxMessages) throw new Error('inbox capacity reached');
       if ((this.#recipientCounts.get(envelope.recipientId) ?? 0) >= this.maxPerRecipient) throw new Error('recipient inbox capacity reached');
-      const record = { queueId: randomBytes(16).toString('hex'), queuedAt: this.now(), envelope: structuredClone(envelope) };
+      const record = { queueId: randomBytes(16).toString('hex'), queuedAt, envelope: structuredClone(envelope) };
       const recordBytes = Buffer.byteLength(JSON.stringify(record), 'utf8');
       if (this.#serializedBytes() + recordBytes + (this.#records.length ? 1 : 0) > this.maxBytes) {
         throw new Error('inbox storage quota reached');
@@ -167,8 +175,16 @@ export class SocialMessageInbox {
     return task;
   }
 
+  #nowMs() {
+    const now = this.now();
+    if (!Number.isSafeInteger(now) || now < 0) throw new TypeError('Invalid inbox clock timestamp');
+    return now;
+  }
+
   async #prune() {
-    const cutoff = this.now() - this.ttlMs;
+    // Validated before filtering: a NaN cutoff would prune (and then persist)
+    // every queued message instead of failing closed.
+    const cutoff = this.#nowMs() - this.ttlMs;
     this.#records = this.#records.filter(r => {
       const keep = r.queuedAt >= cutoff && r.envelope.createdAt >= cutoff;
       if (!keep) this.#unindexRecord(r);

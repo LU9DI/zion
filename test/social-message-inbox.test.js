@@ -113,3 +113,26 @@ test('persisted store with unknown fields fails closed on load', async t => {
   await writeFile(f.filePath, JSON.stringify(saved));
   await assert.rejects(new SocialMessageInbox({ filePath: f.filePath, now: () => 1_000, ttlMs: 10_000 }).init(), /invalid inbox record/);
 });
+
+test('bad clock fails closed instead of persisting a queuedAt load rejects or pruning everything', async t => {
+  const f = await fixture({ now: () => 1_000, ttlMs: 10_000 });
+  t.after(() => rm(f.dir, { recursive: true, force: true }));
+  await f.inbox.enqueue(envelope('kept'));
+  const before = await readFile(f.filePath, 'utf8');
+  for (const bad of [Number.NaN, 1.5, -1, Number.MAX_SAFE_INTEGER + 1, Number.POSITIVE_INFINITY]) {
+    const broken = new SocialMessageInbox({ filePath: f.filePath, now: () => bad, ttlMs: 10_000 });
+    await assert.rejects(broken.enqueue(envelope('lost')), /Invalid inbox clock timestamp/);
+    await assert.rejects(broken.list('bob'), /Invalid inbox clock timestamp/);
+    assert.equal(await readFile(f.filePath, 'utf8'), before, 'bad clock must not rewrite or prune the store');
+  }
+  // The queued message survives and the inbox still loads with a sane clock.
+  const restarted = new SocialMessageInbox({ filePath: f.filePath, now: () => 1_000, ttlMs: 10_000 });
+  assert.equal((await restarted.list('bob')).length, 1);
+  // A clock that turns bad after init also fails the write, keeping prior state.
+  let now = 1_000;
+  const live = new SocialMessageInbox({ filePath: f.filePath, now: () => now, ttlMs: 10_000 });
+  await live.init();
+  now = Number.NaN;
+  await assert.rejects(live.enqueue(envelope('second')), /Invalid inbox clock timestamp/);
+  assert.equal(await readFile(f.filePath, 'utf8'), before);
+});
