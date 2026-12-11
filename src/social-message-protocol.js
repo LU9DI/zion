@@ -7,6 +7,37 @@ const VERSION = 1;
 const MAX_MESSAGE_BYTES = 64 * 1024;
 const MAX_ID_LENGTH = 128;
 const KEY_DER_TYPE = 'spki';
+// Strict v1 wire conformance (docs/SOCIAL_MESSAGING_PROTOCOL.md step 2):
+// closed field sets, Ed25519 signing / X25519 encryption keys only, and
+// canonical base64. Bounds match the peer envelope verifier: an Ed25519 or
+// X25519 SPKI PEM is ~113 chars and an Ed25519 signature is 64 bytes.
+const MAX_KEY_PEM_CHARS = 512;
+const MAX_SIGNATURE_CHARS = 128;
+const ENVELOPE_FIELDS = ['version', 'id', 'senderId', 'recipientId', 'createdAt', 'salt',
+  'senderSigningPublicKeyPem', 'ephemeralPublicKeyPem', 'nonce', 'ciphertext', 'tag', 'signature'];
+const ACK_FIELDS = ['version', 'recipientId', 'queueIds', 'createdAt', 'signature'];
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+// Canonical base64 only: Buffer.from(..., 'base64') silently ignores
+// whitespace/junk and tolerates missing padding, so the same bytes would
+// verify under many wire encodings.
+function decodeCanonicalBase64(value, { exactLength, maxLength } = {}) {
+  if (typeof value !== 'string') return null;
+  if (value.length === 0) return exactLength === undefined ? Buffer.alloc(0) : null;
+  const decoded = Buffer.from(value, 'base64');
+  if (decoded.toString('base64') !== value) return null;
+  if (exactLength !== undefined && decoded.length !== exactLength) return null;
+  if (maxLength !== undefined && decoded.length > maxLength) return null;
+  return decoded;
+}
+function publicKeyOfType(pem, type) {
+  if (typeof pem !== 'string' || pem.length > MAX_KEY_PEM_CHARS) return null;
+  try {
+    const key = createPublicKey(pem);
+    return key.asymmetricKeyType === type ? key : null;
+  } catch { return null; }
+}
 
 function requiredString(value, field, max = MAX_ID_LENGTH) {
   if (typeof value !== 'string' || value.length === 0 || value.length > max) {
@@ -29,10 +60,19 @@ function unsignedEnvelope(envelope) {
 }
 
 function deriveKey(privateKeyPem, publicKeyPem, salt) {
-  const shared = diffieHellman({
-    privateKey: createPrivateKey(privateKeyPem),
-    publicKey: createPublicKey(publicKeyPem),
-  });
+  const privateKey = createPrivateKey(privateKeyPem);
+  const publicKey = publicKeyOfType(publicKeyPem, 'x25519');
+  if (privateKey.asymmetricKeyType !== 'x25519' || !publicKey) {
+    throw new TypeError('Encryption keys must use X25519');
+  }
+  let shared;
+  try {
+    shared = diffieHellman({ privateKey, publicKey });
+  } catch {
+    // Small-order public keys fail derivation (all-zero shared secret);
+    // surface a clean validation error, not a raw provider error.
+    throw new Error('Invalid X25519 public key');
+  }
   try {
     return Buffer.from(hkdfSync('sha256', shared, Buffer.from(salt), Buffer.from('zion-social-message-v1'), 32));
   } finally {
@@ -41,12 +81,42 @@ function deriveKey(privateKeyPem, publicKeyPem, salt) {
 }
 
 function signPayload(payload, privateKeyPem) {
-  return sign(null, Buffer.from(canonical(payload)), createPrivateKey(privateKeyPem)).toString('base64');
+  const privateKey = createPrivateKey(privateKeyPem);
+  if (privateKey.asymmetricKeyType !== 'ed25519') throw new TypeError('Signing keys must use Ed25519');
+  return sign(null, Buffer.from(canonical(payload)), privateKey).toString('base64');
 }
 
 function verifyPayload(payload, signature, publicKeyPem) {
-  try { return verify(null, Buffer.from(canonical(payload)), createPublicKey(publicKeyPem), Buffer.from(signature, 'base64')); }
-  catch { return false; }
+  try {
+    const publicKey = publicKeyOfType(publicKeyPem, 'ed25519');
+    const decoded = typeof signature === 'string' && signature.length <= MAX_SIGNATURE_CHARS
+      ? decodeCanonicalBase64(signature, { exactLength: 64 }) : null;
+    if (!publicKey || !decoded) return false;
+    return verify(null, Buffer.from(canonical(payload)), publicKey, decoded);
+  } catch { return false; }
+}
+
+// Shape shared by verify and decrypt: exact fields, bounded ids, hex salt
+// (16 bytes as generated), canonical base64 nonce/tag/ciphertext/signature
+// and pinned key types. Unknown fields are rejected even when signed, so
+// implementations cannot disagree about what was authorised.
+function validEnvelopeShape(envelope) {
+  if (!exactFields(envelope, ENVELOPE_FIELDS) || envelope.version !== VERSION) return false;
+  try {
+    requiredString(envelope.id, 'envelope.id');
+    requiredString(envelope.senderId, 'envelope.senderId');
+    requiredString(envelope.recipientId, 'envelope.recipientId');
+  } catch { return false; }
+  if (envelope.senderId === envelope.recipientId) return false;
+  if (!Number.isSafeInteger(envelope.createdAt) || envelope.createdAt < 0) return false;
+  if (typeof envelope.salt !== 'string' || !/^[a-f0-9]{32}$/.test(envelope.salt)) return false;
+  if (!publicKeyOfType(envelope.senderSigningPublicKeyPem, 'ed25519')) return false;
+  if (!publicKeyOfType(envelope.ephemeralPublicKeyPem, 'x25519')) return false;
+  if (!decodeCanonicalBase64(envelope.nonce, { exactLength: 12 })) return false;
+  if (!decodeCanonicalBase64(envelope.tag, { exactLength: 16 })) return false;
+  if (!decodeCanonicalBase64(envelope.ciphertext, { maxLength: MAX_MESSAGE_BYTES })) return false;
+  return typeof envelope.signature === 'string' && envelope.signature.length <= MAX_SIGNATURE_CHARS &&
+    !!decodeCanonicalBase64(envelope.signature, { exactLength: 64 });
 }
 
 export function generateSocialIdentityKeys() {
@@ -74,6 +144,17 @@ export function encryptSocialMessage({
     throw new TypeError(`plaintext must be a string of at most ${MAX_MESSAGE_BYTES} UTF-8 bytes`);
   }
   if (!Number.isSafeInteger(createdAt) || createdAt < 0) throw new TypeError('createdAt must be a non-negative safe integer');
+  // Refuse to mint an envelope strict verification would reject.
+  const signingPublicKey = publicKeyOfType(senderSigningPublicKeyPem, 'ed25519');
+  const signingPrivateKey = createPrivateKey(senderSigningPrivateKeyPem);
+  if (!signingPublicKey || signingPrivateKey.asymmetricKeyType !== 'ed25519' ||
+      !createPublicKey(signingPrivateKey).export({ type: KEY_DER_TYPE, format: 'der' })
+        .equals(signingPublicKey.export({ type: KEY_DER_TYPE, format: 'der' }))) {
+    throw new TypeError('Sender signing key pair must be a matching Ed25519 pair');
+  }
+  if (!publicKeyOfType(recipientEncryptionPublicKeyPem, 'x25519')) {
+    throw new TypeError('Recipient encryption key must use X25519');
+  }
   const ephemeral = generateKeyPairSync('x25519');
   const ephemeralPrivatePem = ephemeral.privateKey.export({ type: 'pkcs8', format: 'pem' });
   const ephemeralPublicKeyPem = ephemeral.publicKey.export({ type: KEY_DER_TYPE, format: 'pem' });
@@ -102,16 +183,8 @@ export function encryptSocialMessage({
 /** Verifies the signature and envelope dimensions without decrypting message content. */
 export function verifySocialEnvelopeSignature(envelope, { trustedSenderSigningPublicKeyPem } = {}) {
   try {
-    if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope) || envelope.version !== VERSION) return false;
-    for (const field of ['id', 'senderId', 'recipientId', 'salt', 'senderSigningPublicKeyPem', 'ephemeralPublicKeyPem', 'nonce', 'ciphertext', 'tag', 'signature']) {
-      requiredString(envelope[field], `envelope.${field}`, field === 'ciphertext' ? MAX_MESSAGE_BYTES * 2 : 8192);
-    }
-    if (envelope.senderId === envelope.recipientId || !Number.isSafeInteger(envelope.createdAt) || envelope.createdAt < 0) return false;
+    if (!validEnvelopeShape(envelope)) return false;
     if (trustedSenderSigningPublicKeyPem && trustedSenderSigningPublicKeyPem !== envelope.senderSigningPublicKeyPem) return false;
-    const nonce = Buffer.from(envelope.nonce, 'base64');
-    const tag = Buffer.from(envelope.tag, 'base64');
-    const ciphertext = Buffer.from(envelope.ciphertext, 'base64');
-    if (nonce.length !== 12 || tag.length !== 16 || ciphertext.length > MAX_MESSAGE_BYTES) return false;
     return verifyPayload(unsignedEnvelope(envelope), envelope.signature, envelope.senderSigningPublicKeyPem);
   } catch { return false; }
 }
@@ -131,10 +204,10 @@ export function createSocialMessageAcknowledgement({ recipientId, queueIds, reci
 /** Verifies a recipient acknowledgement against a previously trusted profile key. */
 export function verifySocialMessageAcknowledgement(ack, { trustedRecipientSigningPublicKeyPem, now = Date.now(), maxAgeMs = 5 * 60 * 1000 } = {}) {
   try {
-    if (!ack || typeof ack !== 'object' || Array.isArray(ack) || ack.version !== VERSION) return false;
-    if (typeof trustedRecipientSigningPublicKeyPem !== 'string' || !trustedRecipientSigningPublicKeyPem) return false;
+    if (!exactFields(ack, ACK_FIELDS) || ack.version !== VERSION) return false;
+    if (!publicKeyOfType(trustedRecipientSigningPublicKeyPem, 'ed25519')) return false;
     requiredString(ack.recipientId, 'ack.recipientId');
-    requiredString(ack.signature, 'ack.signature', 8192);
+    requiredString(ack.signature, 'ack.signature', MAX_SIGNATURE_CHARS);
     if (!Array.isArray(ack.queueIds) || ack.queueIds.length < 1 || ack.queueIds.length > 500 || ack.queueIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id))) return false;
     if (new Set(ack.queueIds).size !== ack.queueIds.length || [...ack.queueIds].sort().some((id, i) => id !== ack.queueIds[i])) return false;
     if (!Number.isSafeInteger(ack.createdAt) || ack.createdAt > now + 30_000 || now - ack.createdAt > maxAgeMs) return false;
@@ -150,11 +223,8 @@ export function decryptSocialMessage({
 }) {
   if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) throw new TypeError('envelope must be an object');
   if (envelope.version !== VERSION) throw new Error('Unsupported Zion social message version');
-  for (const field of ['id', 'senderId', 'recipientId', 'salt', 'senderSigningPublicKeyPem', 'ephemeralPublicKeyPem', 'nonce', 'ciphertext', 'tag', 'signature']) {
-    requiredString(envelope[field], `envelope.${field}`, field === 'ciphertext' ? MAX_MESSAGE_BYTES * 2 : 8192);
-  }
+  if (!validEnvelopeShape(envelope)) throw new Error('Invalid Zion social message envelope');
   if (envelope.recipientId !== recipientId) throw new Error('Message is addressed to a different recipient');
-  if (!Number.isSafeInteger(envelope.createdAt) || envelope.createdAt < 0) throw new Error('Invalid message timestamp');
   if (trustedSenderSigningPublicKeyPem && trustedSenderSigningPublicKeyPem !== envelope.senderSigningPublicKeyPem) {
     throw new Error('Sender signing key does not match the trusted profile key');
   }

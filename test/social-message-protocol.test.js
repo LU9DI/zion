@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  decryptSocialMessage, encryptSocialMessage, generateSocialIdentityKeys, SocialMessageReplayGuard,
+  createSocialMessageAcknowledgement, decryptSocialMessage, encryptSocialMessage,
+  generateSocialIdentityKeys, SocialMessageReplayGuard, verifySocialEnvelopeSignature,
+  verifySocialMessageAcknowledgement,
 } from '../src/social-message-protocol.js';
 
 function pair() {
@@ -59,4 +61,122 @@ test('replay guard rejects duplicate sender/message IDs and bounds memory', () =
   assert.equal(guard.size, 2);
   now = 40;
   assert.equal(guard.accept({ senderId: 'alice', id: '1' }), true);
+});
+
+// Strict v1 wire conformance (docs/SOCIAL_MESSAGING_PROTOCOL.md step 2
+// residual): closed schema, pinned key types, canonical base64. Reproduced
+// before fixing: owner-signed unknown fields verified and decrypted, EC
+// signing keys verified, and non-canonical base64 signatures/nonce/tag/
+// ciphertext plus non-hex salts were accepted.
+test('strict conformance rejects signed unknown fields and non-canonical encodings', async () => {
+  const { generateKeyPairSync, sign } = await import('node:crypto');
+  const sender = generateSocialIdentityKeys();
+  const recipient = generateSocialIdentityKeys();
+  const envelope = encryptSocialMessage({
+    senderId: 'alice', recipientId: 'bob', plaintext: 'oi',
+    senderSigningPrivateKeyPem: sender.signingPrivateKeyPem,
+    senderSigningPublicKeyPem: sender.signingPublicKeyPem,
+    recipientEncryptionPublicKeyPem: recipient.encryptionPublicKeyPem,
+    id: 'strict-1', createdAt: 1000,
+  });
+  const canonical = value => {
+    if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+    if (value && typeof value === 'object') {
+      return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${canonical(value[k])}`).join(',')}}`;
+    }
+    return JSON.stringify(value);
+  };
+  const resign = mutated => {
+    const { signature, ...unsigned } = mutated;
+    return { ...unsigned, signature: sign(null, Buffer.from(canonical(unsigned)), sender.signingPrivateKeyPem).toString('base64') };
+  };
+  const decrypt = env => decryptSocialMessage({
+    envelope: env, recipientId: 'bob', recipientEncryptionPrivateKeyPem: recipient.encryptionPrivateKeyPem,
+  });
+  // Unknown field, even owner-signed.
+  const extra = resign({ ...envelope, admin: true });
+  assert.equal(verifySocialEnvelopeSignature(extra), false);
+  assert.throws(() => decrypt(extra), /Invalid Zion social message envelope/);
+  // Non-canonical base64 signature encodings of the same bytes.
+  for (const signature of [
+    `${envelope.signature.slice(0, 8)} \n${envelope.signature.slice(8)}`,
+    envelope.signature.replace(/=+$/, ''),
+    `${envelope.signature}!!!`,
+  ]) {
+    assert.equal(verifySocialEnvelopeSignature({ ...envelope, signature }), false);
+  }
+  // Signed but non-canonical nonce/tag/ciphertext and non-hex salt.
+  for (const field of ['nonce', 'tag', 'ciphertext']) {
+    const mutated = resign({ ...envelope, [field]: `${envelope[field].replace(/=+$/, '')} ` });
+    assert.equal(verifySocialEnvelopeSignature(mutated), false, field);
+  }
+  assert.equal(verifySocialEnvelopeSignature(resign({ ...envelope, salt: 'not-hex!!' })), false);
+  // EC signing keys are not the protocol identity type, on create or verify.
+  const ec = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  assert.throws(() => encryptSocialMessage({
+    senderId: 'alice', recipientId: 'bob', plaintext: 'oi',
+    senderSigningPrivateKeyPem: ec.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    senderSigningPublicKeyPem: ec.publicKey.export({ type: 'spki', format: 'pem' }),
+    recipientEncryptionPublicKeyPem: recipient.encryptionPublicKeyPem,
+  }), /matching Ed25519 pair/);
+  // Small-order recipient encryption key fails cleanly.
+  const { createPublicKey } = await import('node:crypto');
+  const smallOrderPem = createPublicKey({
+    key: Buffer.concat([Buffer.from('302a300506032b656e032100', 'hex'), Buffer.alloc(32)]),
+    format: 'der', type: 'spki',
+  }).export({ type: 'spki', format: 'pem' }).toString();
+  assert.throws(() => encryptSocialMessage({
+    senderId: 'alice', recipientId: 'bob', plaintext: 'oi',
+    senderSigningPrivateKeyPem: sender.signingPrivateKeyPem,
+    senderSigningPublicKeyPem: sender.signingPublicKeyPem,
+    recipientEncryptionPublicKeyPem: smallOrderPem,
+  }), /Invalid X25519 public key/);
+  // Acknowledgement: closed schema and canonical signature too.
+  const ack = createSocialMessageAcknowledgement({
+    recipientId: 'bob', queueIds: ['a'.repeat(32)],
+    recipientSigningPrivateKeyPem: recipient.signingPrivateKeyPem, createdAt: 1000,
+  });
+  const ackOptions = { trustedRecipientSigningPublicKeyPem: recipient.signingPublicKeyPem, now: 1000 };
+  assert.equal(verifySocialMessageAcknowledgement(ack, ackOptions), true);
+  const { signature: _ackSig, ...ackPayload } = ack;
+  const ackExtra = { ...ackPayload, admin: true };
+  ackExtra.signature = sign(null, Buffer.from(canonical(ackExtra)), recipient.signingPrivateKeyPem).toString('base64');
+  assert.equal(verifySocialMessageAcknowledgement(ackExtra, ackOptions), false);
+  assert.equal(verifySocialMessageAcknowledgement(
+    { ...ack, signature: `${ack.signature.slice(0, 8)} ${ack.signature.slice(8)}` }, ackOptions,
+  ), false);
+});
+
+test('seeded mutations of a social envelope never verify or decrypt', () => {
+  const sender = generateSocialIdentityKeys();
+  const recipient = generateSocialIdentityKeys();
+  const envelope = encryptSocialMessage({
+    senderId: 'alice', recipientId: 'bob', plaintext: 'oi, Zion',
+    senderSigningPrivateKeyPem: sender.signingPrivateKeyPem,
+    senderSigningPublicKeyPem: sender.signingPublicKeyPem,
+    recipientEncryptionPublicKeyPem: recipient.encryptionPublicKeyPem,
+    id: 'strict-sweep', createdAt: 1000,
+  });
+  let state = 0x5eed1357;
+  const next = () => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state;
+  };
+  const flip = text => {
+    const index = next() % text.length;
+    const replacement = text[index] === 'A' ? 'B' : 'A';
+    return text.slice(0, index) + replacement + text.slice(index + 1);
+  };
+  const fields = ['signature', 'ciphertext', 'tag', 'nonce', 'salt', 'id', 'senderId',
+    'ephemeralPublicKeyPem', 'senderSigningPublicKeyPem'];
+  for (let round = 0; round < 300; round += 1) {
+    const mutated = { ...envelope };
+    const field = fields[next() % fields.length];
+    mutated[field] = flip(mutated[field]);
+    assert.equal(verifySocialEnvelopeSignature(mutated), false, `round ${round} ${field}`);
+    assert.throws(() => decryptSocialMessage({
+      envelope: mutated, recipientId: 'bob',
+      recipientEncryptionPrivateKeyPem: recipient.encryptionPrivateKeyPem,
+    }), Error, `round ${round} ${field}`);
+  }
 });
