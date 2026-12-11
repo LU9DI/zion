@@ -45,6 +45,6 @@ The `bearerToken` constructor argument remains required for backwards-compatible
 
 - No TLS, reverse-proxy policy, distributed rate limiting, device/session management UI, persistent sessions, refresh tokens, key rotation, or recovery.
 - The authority is in-memory and local to one process; sessions do not synchronize across nodes.
-- Public challenge endpoints have a global pending-challenge cap but need robust per-IP/per-identity abuse controls at deployment edge.
+- Public challenge endpoints have a global pending-challenge cap and a per-identity cap; at the per-identity cap only the oldest pending challenge is evicted, so filling the cap cannot lock the owner out, but sustained challenge spam can still evict a pending login and robust per-IP abuse controls are still needed at the deployment edge. `revokeIdentity()` also fences in-flight challenge/session issuance for that identity.
 - The directory is local and does not resolve identity conflicts between independent nodes.
 - This implementation is not independently audited and is not production-ready authentication.

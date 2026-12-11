@@ -470,7 +470,7 @@ export class PeerTransport {
           // allowlist) are subject to periodic revocation re-checks below.
           session.admittedViaController = Boolean(this.admissionController) && !trustedByAllowlist;
           session.lastAdmissionCheckAt = this.now();
-          if (session.admittedViaController) this.admittedPeerIds.add(checked.nodeId);
+          if (session.admittedViaController) { this.admittedPeerIds.add(checked.nodeId); this.#ensureAdmissionRecheckTimer(); }
           session.remoteNonce = payload.nonce;
           this.#sendHandshake(socket, { type: 'ZION_HANDSHAKE_ACK', networkId: this.networkId, protocolMajor: this.genesis.protocolMajor, nonce: session.localNonce, echo: session.remoteNonce });
           return;
@@ -490,14 +490,8 @@ export class PeerTransport {
       // Revocation re-check: an admitted peer that is later revoked must not
       // keep using an already-authenticated socket indefinitely. Bounded to
       // one controller read per interval per session; fail closed on error.
-      if (this.genesis && session?.authenticated && session.admittedViaController && this.admissionController &&
-          this.admissionRecheckIntervalMs > 0 && this.now() - (session.lastAdmissionCheckAt ?? 0) >= this.admissionRecheckIntervalMs) {
-        let stillAdmitted;
-        try { stillAdmitted = await this.admissionController.isAdmitted(session.boundNodeId) === true; }
-        catch { socket.destroy(); return; }
-        if (socket.destroyed) return;
-        if (!stillAdmitted) { this.admittedPeerIds.delete(session.boundNodeId); socket.destroy(); return; }
-        session.lastAdmissionCheckAt = this.now();
+      if (this.#admissionRecheckDue(session)) {
+        if (!await this.#recheckAdmission(socket, session)) return;
       }
       if (!this.allowedTypes.has(checked.payload?.type)) { socket.destroy(); return; }
       if (this.networkMode === 'official') {
@@ -558,10 +552,59 @@ export class PeerTransport {
     return false;
   }
 
+  #admissionRecheckDue(session) {
+    return Boolean(this.genesis && session?.authenticated && session.admittedViaController && this.admissionController &&
+      this.admissionRecheckIntervalMs > 0 && this.now() - (session.lastAdmissionCheckAt ?? 0) >= this.admissionRecheckIntervalMs);
+  }
+
+  // One controller read per session at a time; fail closed (destroy the
+  // socket) on revocation or backend error. Returns true only when the
+  // peer is still admitted and the socket is still usable.
+  #recheckAdmission(socket, session) {
+    if (session.admissionRecheckInFlight) return session.admissionRecheckInFlight;
+    session.admissionRecheckInFlight = (async () => {
+      let stillAdmitted;
+      try { stillAdmitted = await this.admissionController.isAdmitted(session.boundNodeId) === true; }
+      catch { socket.destroy(); return false; }
+      if (socket.destroyed) return false;
+      if (!stillAdmitted) { this.admittedPeerIds.delete(session.boundNodeId); socket.destroy(); return false; }
+      session.lastAdmissionCheckAt = this.now();
+      return true;
+    })().finally(() => { session.admissionRecheckInFlight = null; });
+    return session.admissionRecheckInFlight;
+  }
+
+  // Revocation must also bite when the peer goes quiet: without a timer, a
+  // revoked peer that stops sending could still receive outbound payloads
+  // indefinitely. The timer pre-refreshes sessions before they come due
+  // (tick = half the interval, bounded), so send() only has to fail closed
+  // when a re-check is genuinely overdue.
+  #ensureAdmissionRecheckTimer() {
+    if (this.admissionRecheckTimer || !this.admissionController || this.admissionRecheckIntervalMs <= 0) return;
+    const tickMs = Math.max(10, Math.min(30_000, Math.floor(this.admissionRecheckIntervalMs / 2)));
+    this.admissionRecheckTimer = setInterval(() => {
+      for (const socket of this.connections) {
+        const session = socket.__zionSession;
+        if (!session?.admittedViaController || socket.destroyed) continue;
+        const ageMs = this.now() - (session.lastAdmissionCheckAt ?? 0);
+        if (ageMs >= this.admissionRecheckIntervalMs - tickMs) void this.#recheckAdmission(socket, session);
+      }
+    }, tickMs);
+    this.admissionRecheckTimer.unref?.();
+  }
+
   send(socket, payload) {
     if (this.networkMode === 'official') this.integrityGuard.assertHealthy();
     if (!socket || socket.destroyed || !socket.writable) throw new Error('Peer socket is not writable');
     if (this.genesis && !socket.__zionSession?.authenticated) throw new Error('Protocol handshake has not completed');
+    // Outbound path enforces the same revocation deadline as inbound:
+    // never write to a controller-admitted session whose re-check is
+    // overdue. Kick the re-check and fail this send closed; the socket
+    // is destroyed by the re-check if the peer was actually revoked.
+    if (this.#admissionRecheckDue(socket.__zionSession)) {
+      void this.#recheckAdmission(socket, socket.__zionSession);
+      throw new Error('Peer admission re-check overdue; send refused until revocation status is refreshed');
+    }
     if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.type !== 'string' || !this.allowedTypes.has(payload.type)) throw new TypeError('Unsupported protocol message type');
     // One canonicalisation pass yields both the exact payload size and the signed frame. The size check keeps its
     // original precedence over operation validation; nothing is written to the socket unless every check passes.
@@ -598,6 +641,7 @@ export class PeerTransport {
     // transport was successfully closed by the other caller.
     if (this.closeCompletion) return this.closeCompletion;
     this.closeOperations++;
+    if (this.admissionRecheckTimer) { clearInterval(this.admissionRecheckTimer); this.admissionRecheckTimer = null; }
     this.closing = true;
     this.closeCompletion = (async () => {
       try {

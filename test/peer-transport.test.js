@@ -1459,8 +1459,41 @@ test('revoked admitted peer loses its active session at the next admission re-ch
   // rejected and the server-side socket is torn down.
   admitted = false;
   await new Promise(resolve => setTimeout(resolve, 80));
-  client.send(socket, { type: 'PING', nonce: 'after-revocation' });
+  // The periodic re-check may already have torn the socket down; if not,
+  // this frame triggers the inbound re-check instead.
+  try { client.send(socket, { type: 'PING', nonce: 'after-revocation' }); } catch { /* already closed */ }
   await waitFor(() => server.connections.size === 0);
   assert.equal(handled, 1, 'revoked peer frame must not reach the handler');
+  assert.equal(server.admittedPeerIds.has(clientIdentity.nodeId), false);
+});
+
+test('revoked admitted peer receives no outbound payload and its quiet session is torn down', async t => {
+  const genesis = testGenesis();
+  const serverIdentity = createNodeIdentity(); const clientIdentity = createNodeIdentity();
+  let admitted = true; let clientHandled = 0;
+  const integrityGuard = { async checkHealthy() {}, assertHealthy() {} };
+  const admissionController = {
+    async isAdmitted() { return admitted; },
+    async admit() { return { ok: admitted }; },
+  };
+  const server = new PeerTransport({
+    identity: serverIdentity, networkMode: 'official', protocolGenesis: genesis, integrityGuard,
+    trustedPeerIds: [serverIdentity.nodeId], admissionController, admissionRecheckIntervalMs: 50,
+    onMessage: async () => {},
+  });
+  const addr = await server.listen(); t.after(() => server.close());
+  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis, onMessage: async () => { clientHandled += 1; } });
+  const socket = await client.connect('127.0.0.1', addr.port); t.after(() => { socket.destroy(); client.close(); });
+  await waitFor(() => socket.__zionSession?.authenticated && [...server.connections][0]?.__zionSession?.authenticated);
+  const serverSocket = [...server.connections][0];
+  // Revoke and stay quiet: no inbound frame arrives to trigger a re-check.
+  admitted = false;
+  await new Promise(resolve => setTimeout(resolve, 80));
+  // Outbound send must refuse (re-check overdue) or the timer already
+  // destroyed the socket; either way nothing reaches the revoked peer.
+  assert.throws(() => server.send(serverSocket, { type: 'PING', nonce: 'after-revocation' }),
+    /re-check overdue|not writable/);
+  await waitFor(() => server.connections.size === 0);
+  assert.equal(clientHandled, 0, 'revoked peer must not receive outbound payloads');
   assert.equal(server.admittedPeerIds.has(clientIdentity.nodeId), false);
 });

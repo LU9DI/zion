@@ -54,17 +54,42 @@ test('a new challenge does not invalidate an earlier pending challenge (anti-gri
   assert.equal(session.identityId, f.alice.identityId);
 });
 
-test('pending challenges are capped per identity without evicting existing ones', async t => {
+test('pending challenges are capped per identity; at the cap only the oldest is evicted (no lockout)', async t => {
   const f = await fixture(t, { maxPendingChallengesPerIdentity: 2 });
   const first = await f.authority.issueChallenge(f.alice.identityId);
-  await f.authority.issueChallenge(f.alice.identityId);
-  await assert.rejects(f.authority.issueChallenge(f.alice.identityId), /challenge_capacity_reached/);
-  // Other identities are unaffected, and the first challenge still works.
-  await f.authority.issueChallenge(f.bob.identityId);
-  const session = await f.authority.createSession(createSocialAuthenticationProof(first, f.aliceKeys.signingPrivateKeyPem));
+  const second = await f.authority.issueChallenge(f.alice.identityId);
+  // Public requests filling the cap must not lock the owner out: a fresh
+  // challenge is always issued, evicting only the oldest pending one.
+  const third = await f.authority.issueChallenge(f.alice.identityId);
+  await assert.rejects(
+    f.authority.createSession(createSocialAuthenticationProof(first, f.aliceKeys.signingPrivateKeyPem)),
+    /invalid_or_expired_challenge/);
+  // The non-oldest pending challenge and the fresh one both still work.
+  const session = await f.authority.createSession(createSocialAuthenticationProof(second, f.aliceKeys.signingPrivateKeyPem));
   assert.ok(f.authority.authenticateToken(session.token));
-  // Consuming a challenge frees a slot.
-  await f.authority.issueChallenge(f.alice.identityId);
+  const session2 = await f.authority.createSession(createSocialAuthenticationProof(third, f.aliceKeys.signingPrivateKeyPem));
+  assert.ok(f.authority.authenticateToken(session2.token));
+  // Other identities are unaffected.
+  await f.authority.issueChallenge(f.bob.identityId);
+});
+
+test('revokeIdentity fences an in-flight createSession awaiting the directory', async t => {
+  const f = await fixture(t);
+  // Directory lookup that only resolves when the test releases it.
+  let release;
+  const slowDirectory = { getById: id => new Promise(resolve => { release = () => f.directory.getById(id).then(resolve); }) };
+  const authority = new SocialSessionAuthority({ identityDirectory: slowDirectory });
+  const challengePromise = authority.issueChallenge(f.alice.identityId);
+  release();
+  const challenge = await challengePromise;
+  const proof = createSocialAuthenticationProof(challenge, f.aliceKeys.signingPrivateKeyPem);
+  const pending = authority.createSession(proof);
+  // Revocation runs while createSession awaits the directory: it sees no
+  // session yet, but must still win over the in-flight login.
+  assert.equal(authority.revokeIdentity(f.alice.identityId), 0);
+  release();
+  await assert.rejects(pending, /invalid_or_expired_challenge/);
+  assert.equal(authority.stats().activeSessions, 0);
 });
 
 test('revokeIdentity ends all sessions and pending challenges for that identity only', async t => {
