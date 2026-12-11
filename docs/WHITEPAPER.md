@@ -219,7 +219,7 @@ O módulo `src/storage-audit-sessions.js` acrescenta uma camada de sessão sobre
 
 ## Estado durável das auditorias de armazenamento
 
-A camada de auditoria agora pode usar `FileStorageAuditStateStore` (`src/storage-audit-state-store.js`) para salvar sessões pendentes e IDs já consumidos em snapshots JSON atômicos. O snapshot é escrito em arquivo temporário exclusivo, sincronizado com `fsync`, renomeado e seguido de sincronização do diretório. A carga valida versão, estrutura, tamanho máximo e checksum; estado corrompido causa falha explícita, sem reiniciar silenciosamente a lista anti-replay vazia.
+A camada de auditoria agora pode usar `FileStorageAuditStateStore` (`src/storage-audit-state-store.js`) para salvar sessões pendentes e IDs já consumidos em snapshots JSON atômicos. O snapshot é escrito em arquivo temporário exclusivo, sincronizado com `fsync`, renomeado e seguido de sincronização do diretório. A carga valida versão, estrutura, tamanho máximo e checksum; estado corrompido causa falha explícita, sem reiniciar silenciosamente a lista anti-replay vazia. A escrita aplica o mesmo schema fechado da carga (registros pendentes/consumidos, IDs únicos e sem sobreposição, tetos de contagem), então um estado inválido é recusado no `save()` em vez de persistir um snapshot que o próximo restart rejeitaria como corrompido.
 
 Para ativar, passe uma instância de `FileStorageAuditStateStore` como `stateStore` para `StorageAuditSessions`. A opção continua desativada por padrão para manter compatibilidade.
 
