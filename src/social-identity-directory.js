@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
-import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { readBoundedFile } from './bounded-file-read.js';
 import { dirname, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -167,17 +167,42 @@ export class SocialIdentityDirectory {
 
   #mutate(operation) {
     const task = this.#writeChain.then(async () => {
-      const result = operation();
-      await this.#persist();
-      return result;
+      // Snapshot before mutating: if persistence fails (including the
+      // maxFileBytes write ceiling below), memory must not keep serving a
+      // profile that was never durably stored.
+      const records = new Map(this.#records);
+      const usernames = new Map(this.#usernames);
+      const sortedIds = [...this.#sortedIds];
+      try {
+        const result = operation();
+        await this.#persist();
+        return result;
+      } catch (error) {
+        this.#records = records;
+        this.#usernames = usernames;
+        this.#sortedIds = sortedIds;
+        throw error;
+      }
     });
     this.#writeChain = task.catch(() => {});
     return task;
   }
   async #persist() {
+    const serialized = JSON.stringify({ schema: SCHEMA, profiles: [...this.#records.values()] });
+    // Mirror the load ceiling on write: init() refuses a file larger than
+    // maxFileBytes, so persisting one would brick the directory on the
+    // next restart even though register() reported success.
+    if (Buffer.byteLength(serialized, 'utf8') > this.maxFileBytes) {
+      throw Object.assign(new Error('identity directory storage capacity reached'), { code: 'DIRECTORY_STORAGE_CAPACITY' });
+    }
     const temp = `${this.filePath}.${randomBytes(8).toString('hex')}.tmp`;
-    await writeFile(temp, JSON.stringify({ schema: SCHEMA, profiles: [...this.#records.values()] }), { mode: 0o600, flag: 'wx' });
-    await rename(temp, this.filePath);
+    try {
+      await writeFile(temp, serialized, { mode: 0o600, flag: 'wx' });
+      await rename(temp, this.filePath);
+    } catch (error) {
+      try { await unlink(temp); } catch {}
+      throw error;
+    }
   }
 }
 
