@@ -91,6 +91,15 @@ function cleanText(value, max, label) {
   return value.trim();
 }
 
+// Write side of the persisted timestamp schema (AUDIT_CURRENT_ZION P2-17):
+// a clock returning unparseable text must fail at the mutation, not persist
+// a record #load would reject as corrupt and brick the outbox on restart.
+function cleanTimestamp(value) {
+  const timestamp = cleanText(value, 64, 'timestamp');
+  if (!isTimestamp(timestamp)) throw new TypeError('Invalid timestamp');
+  return timestamp;
+}
+
 /** Durable owner-scoped notification outbox. Delivery is only confirmed by an adapter receipt. */
 export class InactivityNotificationStore {
   /**
@@ -468,7 +477,7 @@ export class InactivityNotificationStore {
       }
       const record = {
         id: randomUUID(), ownerIdentityId: owner, type, message,
-        createdAt: cleanText(this.now(), 64, 'timestamp'), eventKey: key,
+        createdAt: cleanTimestamp(this.now()), eventKey: key,
         metadata: this.#safeMetadata(event), deliveryStatus: 'pending', attempts: 0,
         lastAttemptAt: null, deliveredAt: null, deliveryReceipt: null, viewedAt: null,
       };
@@ -493,14 +502,14 @@ export class InactivityNotificationStore {
     return this.#exclusive(async () => {
       const record = this.#findOwned(owner, id);
       if (record.deliveryStatus === 'delivered') return null;
-      const nowMs = Date.parse(this.now());
+      const nowMs = Date.parse(cleanTimestamp(this.now()));
       const leaseUntilMs = Date.parse(record.deliveryLeaseUntil ?? '');
       if (Number.isFinite(leaseUntilMs) && leaseUntilMs > nowMs) return null;
       // A process that died after persisting dispatch intent may have reached the provider.
       // Never blindly resend it: convert the expired in-flight attempt to ambiguous.
       if (record.deliveryStatus === 'pending' && record.deliveryStartedAt !== undefined) {
         record.deliveryStatus = 'ambiguous';
-        record.deliveryAmbiguousAt = cleanText(this.now(), 64, 'timestamp');
+        record.deliveryAmbiguousAt = cleanTimestamp(this.now());
         record.deliveryAmbiguityReason = 'worker-crash-during-delivery';
         delete record.deliveryStartedAt;
         delete record.deliveryClaimToken;
@@ -509,8 +518,11 @@ export class InactivityNotificationStore {
         return null;
       }
       const claimToken = randomUUID();
+      // Compute before mutating so an out-of-range clock cannot leave a
+      // claim token without its lease in memory.
+      const leaseUntil = new Date(nowMs + leaseMs).toISOString();
       record.deliveryClaimToken = claimToken;
-      record.deliveryLeaseUntil = new Date(nowMs + leaseMs).toISOString();
+      record.deliveryLeaseUntil = leaseUntil;
       this.#save();
       return Object.freeze({ claimToken, leaseUntil: record.deliveryLeaseUntil, id: record.id });
     });
@@ -524,7 +536,7 @@ export class InactivityNotificationStore {
       const record = this.#findOwned(owner, id);
       if (record.deliveryClaimToken !== token) throw new Error('Delivery claim is no longer valid');
       if (record.deliveryStatus !== 'pending') throw new Error('Notification is not pending delivery');
-      record.deliveryStartedAt = cleanText(this.now(), 64, 'timestamp');
+      record.deliveryStartedAt = cleanTimestamp(this.now());
       this.#save();
       return Object.freeze({ ...record });
     });
@@ -540,7 +552,7 @@ export class InactivityNotificationStore {
       if (record.deliveryClaimToken !== token) throw new Error('Delivery claim is no longer valid');
       if (record.deliveryStatus === 'delivered') return Object.freeze({ ...record });
       record.deliveryStatus = 'ambiguous';
-      record.deliveryAmbiguousAt = cleanText(this.now(), 64, 'timestamp');
+      record.deliveryAmbiguousAt = cleanTimestamp(this.now());
       record.deliveryAmbiguityReason = safeReason;
       delete record.deliveryClaimToken;
       delete record.deliveryLeaseUntil;
@@ -563,16 +575,16 @@ export class InactivityNotificationStore {
       if (outcome === 'delivered') {
         record.deliveryStatus = 'delivered';
         record.deliveryReceipt = safeReceipt;
-        record.deliveredAt = cleanText(this.now(), 64, 'timestamp');
+        record.deliveredAt = cleanTimestamp(this.now());
         delete record.deliveryAmbiguousAt;
         delete record.deliveryAmbiguityReason;
       } else if (outcome === 'not-delivered') {
         record.deliveryStatus = 'pending';
-        record.lastAttemptAt = cleanText(this.now(), 64, 'timestamp');
+        record.lastAttemptAt = cleanTimestamp(this.now());
         delete record.deliveryAmbiguousAt;
         delete record.deliveryAmbiguityReason;
       } else {
-        record.deliveryAmbiguousAt = cleanText(this.now(), 64, 'timestamp');
+        record.deliveryAmbiguousAt = cleanTimestamp(this.now());
       }
       delete record.deliveryClaimToken;
       delete record.deliveryLeaseUntil;
@@ -604,7 +616,7 @@ export class InactivityNotificationStore {
       if (claimToken !== null && record.deliveryClaimToken !== claimToken) throw new Error('Delivery claim is no longer valid');
       if (record.deliveryStatus === 'delivered') return Object.freeze({ ...record });
       record.attempts += 1;
-      record.lastAttemptAt = cleanText(this.now(), 64, 'timestamp');
+      record.lastAttemptAt = cleanTimestamp(this.now());
       this.#save();
       return Object.freeze({ ...record });
     });
@@ -622,7 +634,7 @@ export class InactivityNotificationStore {
         return Object.freeze({ ...record });
       }
       record.deliveryStatus = 'delivered';
-      record.deliveredAt = cleanText(this.now(), 64, 'timestamp');
+      record.deliveredAt = cleanTimestamp(this.now());
       record.deliveryReceipt = receipt;
       delete record.deliveryClaimToken;
       delete record.deliveryLeaseUntil;
@@ -637,7 +649,7 @@ export class InactivityNotificationStore {
     const id = cleanText(notificationId, 64, 'notification ID');
     return this.#exclusive(async () => {
       const record = this.#findOwned(owner, id);
-      if (!record.viewedAt) { record.viewedAt = cleanText(this.now(), 64, 'timestamp'); this.#save(); }
+      if (!record.viewedAt) { record.viewedAt = cleanTimestamp(this.now()); this.#save(); }
       return Object.freeze({ ...record });
     });
   }
@@ -778,9 +790,19 @@ export class InactivityNotificationStore {
     const temp = `${this.statePath}.${randomUUID()}.tmp`;
     let fd;
     try {
+      // Mirror the load schema on write: never persist a snapshot the next
+      // restart would refuse as corrupt. Throwing here leaves the canonical
+      // file untouched and restores in-memory state from the last snapshot.
+      const serialized = `${JSON.stringify(this.state)}\n`;
+      if (Buffer.byteLength(serialized, 'utf8') > stateByteLimit(this.maxRecords)) {
+        throw Object.assign(new Error('Refusing to persist oversized notification state; original file was preserved'), {
+          code: 'NOTIFICATION_STORE_TOO_LARGE', statePath: this.statePath,
+        });
+      }
+      this.#validatePersistedState(serialized);
       this.#writeLastGoodSnapshot(directory);
       fd = openSync(temp, 'wx', 0o600);
-      writeFileSync(fd, `${JSON.stringify(this.state)}\n`, 'utf8');
+      writeFileSync(fd, serialized, 'utf8');
       fsyncSync(fd);
       closeSync(fd);
       fd = undefined;
