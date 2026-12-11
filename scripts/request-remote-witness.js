@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { randomUUID, createPublicKey } from 'node:crypto';
 import { NotificationRecoveryAuditAnchor } from '../src/notification-recovery-audit-anchor.js';
 import { createNotificationRecoveryAnchorWitnessChallenge, verifyNotificationRecoveryAnchorWitnessChallengeResponse } from '../src/notification-recovery-anchor-witness-challenge.js';
+import { isLoopbackHostLiteral } from '../src/loopback-host.js';
 
 function readRegular(path) {
   let fd;
@@ -61,7 +62,7 @@ function writeNewPrivateJson(path, value) {
 export async function requestRemoteWitness({ endpoint, historyPath, tokenFile, publicKeyPath, expectedWitnessId, expectedWitnessKeyId, outputPath, clientId, fetchImpl = fetch, now = Date.now() } = {}) {
   const url = new URL(endpoint);
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.hash || url.search || url.pathname !== '/v1/witness/challenge') throw new Error('Endpoint must be an HTTP(S) URL ending exactly in /v1/witness/challenge, without credentials, query, or fragment');
-  if (url.protocol !== 'https:' && !['127.0.0.1', '::1', 'localhost'].includes(url.hostname)) throw new Error('Plain HTTP is permitted only for loopback witness endpoints');
+  if (url.protocol !== 'https:' && !isLoopbackHostLiteral(url.hostname)) throw new Error('Plain HTTP is permitted only for loopback witness endpoints');
   if (!expectedWitnessId || !expectedWitnessKeyId || !outputPath) throw new Error('Expected witness ID, key ID, and output path are required');
   const history = readHistory(resolve(historyPath));
   const expectedHistoryHeadSha256 = NotificationRecoveryAuditAnchor.checkpointSha256(history.at(-1));

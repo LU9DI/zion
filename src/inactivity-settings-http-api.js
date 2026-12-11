@@ -1,3 +1,4 @@
+import { isLoopbackHostLiteral } from './loopback-host.js';
 import { createServer } from 'node:http';
 
 const MAX_BODY_BYTES = 8 * 1024;
@@ -53,7 +54,7 @@ export class InactivitySettingsHttpApi {
     if (!service || typeof service.getSettings !== 'function' || typeof service.updateSettings !== 'function' || typeof service.resetSettings !== 'function') {
       throw new TypeError('service must implement getSettings, updateSettings, and resetSettings');
     }
-    if (typeof host !== 'string' || !host.trim() || (!allowRemoteBinding && !['127.0.0.1', '::1', 'localhost'].includes(host))) {
+    if (typeof host !== 'string' || !host.trim() || (!allowRemoteBinding && !isLoopbackHostLiteral(host))) {
       throw new TypeError('Remote binding requires allowRemoteBinding=true and a trusted TLS ingress');
     }
     if (!Number.isSafeInteger(port) || port < 0 || port > 65535) throw new RangeError('invalid port');

@@ -43,11 +43,39 @@ test('authentication challenges are one-time and wrong-key proof fails', async t
   await assert.rejects(f.authority.createSession(right), /invalid_or_expired_challenge/);
 });
 
-test('a new challenge invalidates an earlier challenge for the same identity', async t => {
+test('a new challenge does not invalidate an earlier pending challenge (anti-griefing)', async t => {
   const f = await fixture(t);
-  const oldChallenge = await f.authority.issueChallenge(f.alice.identityId);
+  const victimChallenge = await f.authority.issueChallenge(f.alice.identityId);
+  // Anyone who knows the public identityId can request challenges; that must
+  // not kill the victim's in-flight login.
   await f.authority.issueChallenge(f.alice.identityId);
-  await assert.rejects(f.authority.createSession(createSocialAuthenticationProof(oldChallenge, f.aliceKeys.signingPrivateKeyPem)), /invalid_or_expired_challenge/);
+  await f.authority.issueChallenge(f.alice.identityId);
+  const session = await f.authority.createSession(createSocialAuthenticationProof(victimChallenge, f.aliceKeys.signingPrivateKeyPem));
+  assert.equal(session.identityId, f.alice.identityId);
+});
+
+test('pending challenges are capped per identity without evicting existing ones', async t => {
+  const f = await fixture(t, { maxPendingChallengesPerIdentity: 2 });
+  const first = await f.authority.issueChallenge(f.alice.identityId);
+  await f.authority.issueChallenge(f.alice.identityId);
+  await assert.rejects(f.authority.issueChallenge(f.alice.identityId), /challenge_capacity_reached/);
+  // Other identities are unaffected, and the first challenge still works.
+  await f.authority.issueChallenge(f.bob.identityId);
+  const session = await f.authority.createSession(createSocialAuthenticationProof(first, f.aliceKeys.signingPrivateKeyPem));
+  assert.ok(f.authority.authenticateToken(session.token));
+  // Consuming a challenge frees a slot.
+  await f.authority.issueChallenge(f.alice.identityId);
+});
+
+test('revokeIdentity ends all sessions and pending challenges for that identity only', async t => {
+  const f = await fixture(t);
+  const aliceSession = await login(f.authority, f.alice, f.aliceKeys);
+  const bobSession = await login(f.authority, f.bob, f.bobKeys);
+  const pending = await f.authority.issueChallenge(f.alice.identityId);
+  assert.equal(f.authority.revokeIdentity(f.alice.identityId), 1);
+  assert.equal(f.authority.authenticateToken(aliceSession.token), null);
+  assert.ok(f.authority.authenticateToken(bobSession.token));
+  await assert.rejects(f.authority.createSession(createSocialAuthenticationProof(pending, f.aliceKeys.signingPrivateKeyPem)), /invalid_or_expired_challenge/);
 });
 
 test('expired sessions cannot authenticate and tokens can be revoked', async t => {

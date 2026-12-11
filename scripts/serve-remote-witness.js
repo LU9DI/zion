@@ -1,10 +1,11 @@
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { readFileSync, openSync, closeSync, fstatSync, constants as fsConstants, writeFileSync, renameSync, unlinkSync, mkdirSync, rmdirSync, existsSync, fsyncSync } from 'node:fs';
+import { readFileSync, statSync, openSync, closeSync, fstatSync, constants as fsConstants, writeFileSync, renameSync, unlinkSync, mkdirSync, rmdirSync, existsSync, fsyncSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { randomUUID, createPrivateKey, timingSafeEqual } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createNotificationRecoveryAnchorWitnessChallengeResponse } from '../src/notification-recovery-anchor-witness-challenge.js';
+import { isLoopbackHostLiteral } from '../src/loopback-host.js';
 
 const env = process.env;
 const port = Number(env.ZION_WITNESS_PORT ?? 8787);
@@ -25,10 +26,12 @@ const lockAttempts = 80;
 const rateWindowMs = 60_000;
 const rateLimit = Number(env.ZION_WITNESS_RATE_LIMIT_PER_MINUTE ?? 60);
 const maxRateLimitKeys = 1_000;
+const maxClients = 1_000;
+const preAuthRateLimit = Number(env.ZION_WITNESS_PREAUTH_RATE_LIMIT_PER_MINUTE ?? 120);
+const maxConnections = Number(env.ZION_WITNESS_MAX_CONNECTIONS ?? 64);
 if ((tlsCertPath && !tlsKeyPath) || (!tlsCertPath && tlsKeyPath)) throw new Error('TLS requires both ZION_WITNESS_TLS_CERT and ZION_WITNESS_TLS_KEY');
-const loopbackHosts = new Set(['127.0.0.1', '::1', 'localhost']);
-if (!loopbackHosts.has(host) && !tlsCertPath) throw new Error('Non-loopback bind requires TLS; configure ZION_WITNESS_TLS_CERT and ZION_WITNESS_TLS_KEY');
-if (!Number.isInteger(rateLimit) || rateLimit < 1 || rateLimit > 100_000 || !Number.isInteger(port) || port < 1 || port > 65535 || !witnessId || !witnessKeyId || !privateKeyPath || !clientTokenPath || !env.ZION_WITNESS_STATE) {
+if (!isLoopbackHostLiteral(host) && !tlsCertPath) throw new Error('Non-loopback bind requires TLS; configure ZION_WITNESS_TLS_CERT and ZION_WITNESS_TLS_KEY');
+if (!Number.isInteger(rateLimit) || rateLimit < 1 || rateLimit > 100_000 || !Number.isInteger(preAuthRateLimit) || preAuthRateLimit < 1 || preAuthRateLimit > 100_000 || !Number.isInteger(maxConnections) || maxConnections < 1 || maxConnections > 10_000 || !Number.isInteger(port) || port < 1 || port > 65535 || !witnessId || !witnessKeyId || !privateKeyPath || !clientTokenPath || !env.ZION_WITNESS_STATE) {
   console.error('Required env: ZION_WITNESS_ID, ZION_WITNESS_KEY_ID, ZION_WITNESS_PRIVATE_KEY, ZION_WITNESS_STATE, ZION_WITNESS_CLIENT_TOKEN_FILE; optional ZION_WITNESS_HOST (default 127.0.0.1), ZION_WITNESS_PORT (8787)');
   process.exit(2);
 }
@@ -38,8 +41,23 @@ function readRegular(path) {
   finally { if (fd !== undefined) closeSync(fd); }
 }
 const privateKey = createPrivateKey(readRegular(resolve(privateKeyPath)));
+let credentialCache = null;
 function loadClientCredentials() {
-  const raw = readRegular(resolve(clientTokenPath)).toString('utf8').trim();
+  // Cache parsed credentials; a stat per request (cheap) detects rotation or
+  // revocation via inode/size/mtime/ctime change without re-reading and
+  // re-parsing the file on every (possibly unauthenticated) request.
+  const path = resolve(clientTokenPath);
+  let stamp;
+  try { const st = statSync(path); stamp = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`; }
+  catch (error) { credentialCache = null; throw error; }
+  if (credentialCache && credentialCache.stamp === stamp) return credentialCache.clients;
+  let clients;
+  try { clients = parseClientCredentials(readRegular(path).toString('utf8').trim()); }
+  catch (error) { credentialCache = null; throw error; } // fail closed, never serve stale credentials
+  credentialCache = { stamp, clients };
+  return clients;
+}
+function parseClientCredentials(raw) {
   let clients;
   if (raw.startsWith('{')) {
     const document = JSON.parse(raw);
@@ -48,6 +66,7 @@ function loadClientCredentials() {
   } else {
     clients = [{ id: 'legacy', token: raw, enabled: true }];
   }
+  if (clients.length > maxClients) throw new Error('Too many client credentials');
   const seenIds = new Set();
   const seenTokens = new Set();
   for (const client of clients) {
@@ -188,8 +207,30 @@ async function isRateLimited(req, clientId) {
   });
 }
 function send(res, status, body) { if (res.destroyed || res.writableEnded) return; res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(JSON.stringify(body)); }
+// Per-process, per-IP limiter applied BEFORE authentication so an
+// unauthenticated flood cannot force credential-file reads or audit-log
+// writes. Bounded key set; expired windows are pruned opportunistically.
+const preAuthWindows = new Map();
+function isPreAuthRateLimited(req) {
+  const now = Date.now();
+  const key = req.socket.remoteAddress ?? 'unknown';
+  let window = preAuthWindows.get(key);
+  if (!window || window.resetAt <= now) {
+    if (preAuthWindows.size >= maxRateLimitKeys) {
+      for (const [k, w] of preAuthWindows) if (w.resetAt <= now) preAuthWindows.delete(k);
+      if (preAuthWindows.size >= maxRateLimitKeys && !preAuthWindows.has(key)) return true;
+    }
+    window = { count: 0, resetAt: now + rateWindowMs, logged: false };
+    preAuthWindows.set(key, window);
+  }
+  window.count += 1;
+  if (window.count <= preAuthRateLimit) return false;
+  if (!window.logged) { window.logged = true; audit('preauth_rate_limit_exceeded', { remoteAddress: key }); }
+  return true;
+}
 const handler = async (req, res) => {
   if (req.method !== 'POST' || req.url !== '/v1/witness/challenge') { send(res, 404, { error: 'not_found' }); return; }
+  if (isPreAuthRateLimited(req)) { res.setHeader('retry-after', '60'); send(res, 429, { error: 'rate_limit_exceeded' }); return; }
   let clientId;
   try { clientId = authenticate(req); } catch (error) { audit('credential_store_error'); send(res, 503, { error: 'authentication_unavailable' }); console.error(error.message); return; }
   if (!clientId) { audit('authentication_failed', { remoteAddress: req.socket.remoteAddress ?? 'unknown' }); res.setHeader('www-authenticate', 'Bearer'); send(res, 401, { error: 'unauthorized' }); return; }
@@ -226,5 +267,9 @@ const handler = async (req, res) => {
 const server = tlsCertPath
   ? createHttpsServer({ cert: readRegular(resolve(tlsCertPath)), key: readRegular(resolve(tlsKeyPath)) }, handler)
   : createHttpServer(handler);
+server.headersTimeout = 10_000;
+server.requestTimeout = 15_000;
+server.maxHeadersCount = 50;
+server.maxConnections = maxConnections;
 server.listen(port, host, () => console.log(`Zion remote witness listening on ${host}:${port} (${tlsCertPath ? 'https' : 'http'})`));
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => server.close(() => process.exit(0)));

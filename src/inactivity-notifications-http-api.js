@@ -1,3 +1,4 @@
+import { isLoopbackHostLiteral } from './loopback-host.js';
 import { createServer } from 'node:http';
 
 const ROUTE = '/api/v1/notifications/inactivity';
@@ -35,7 +36,7 @@ export class InactivityNotificationsHttpApi {
         !sessionAuthority || typeof sessionAuthority.authenticateToken !== 'function') {
       throw new TypeError('store and sessionAuthority with authenticateToken are required');
     }
-    if (typeof host !== 'string' || !host.trim() || (!allowRemoteBinding && !['127.0.0.1', '::1', 'localhost'].includes(host))) {
+    if (typeof host !== 'string' || !host.trim() || (!allowRemoteBinding && !isLoopbackHostLiteral(host))) {
       throw new TypeError('Remote binding requires allowRemoteBinding=true and a trusted TLS ingress');
     }
     if (!Number.isSafeInteger(port) || port < 0 || port > 65535 || !Number.isSafeInteger(maxRequestsPerMinute) ||

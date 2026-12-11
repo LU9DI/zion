@@ -1,3 +1,4 @@
+import { isLoopbackHostLiteral } from './loopback-host.js';
 import { createServer } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { SocialMessageInbox } from './social-message-inbox.js';
@@ -54,7 +55,7 @@ export class SocialMessageNode {
     // Plain HTTP: bearer/session tokens are only safe on loopback or behind a
     // trusted TLS ingress the operator explicitly opts into, mirroring the
     // inactivity HTTP APIs. Silently accepting 0.0.0.0 exposed tokens in clear.
-    if (typeof host !== 'string' || !host.trim() || (!allowRemoteBinding && !['127.0.0.1', '::1', 'localhost'].includes(host))) {
+    if (typeof host !== 'string' || !host.trim() || (!allowRemoteBinding && !isLoopbackHostLiteral(host))) {
       throw new TypeError('Remote binding requires allowRemoteBinding=true and a trusted TLS ingress');
     }
     if (!Number.isSafeInteger(port) || port < 0 || port > 65535) throw new RangeError('invalid port');

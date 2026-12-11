@@ -39,12 +39,13 @@ export class PeerTransport {
     socketRateLimiter = new PeerRateLimiter({ capacity: 256, refillPerSecond: 200 }),
     // Global pre-verification budget caps CPU across rapid reconnects that obtain fresh socket IDs.
     globalRateLimiter = new PeerRateLimiter({ capacity: 4096, refillPerSecond: 2000, maxPeers: 1 }), transferScheduler = null,
-    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, now = () => Date.now() } = {}) {
+    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now() } = {}) {
     if (!identity?.privateKey || typeof identity.nodeId !== 'string') throw new TypeError('A node identity is required');
     if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid bind address');
     if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 256) throw new RangeError('Invalid transport limits');
     if (!Number.isSafeInteger(tlsHandshakeTimeoutMs) || tlsHandshakeTimeoutMs < 100 || tlsHandshakeTimeoutMs > 60_000) throw new RangeError('Invalid TLS handshake timeout');
     if (!Number.isSafeInteger(frameAssemblyTimeoutMs) || frameAssemblyTimeoutMs < 100 || frameAssemblyTimeoutMs > 60_000) throw new RangeError('Invalid frame assembly timeout');
+    if (!Number.isSafeInteger(admissionRecheckIntervalMs) || admissionRecheckIntervalMs < 0 || admissionRecheckIntervalMs > 3_600_000) throw new RangeError('Invalid admission recheck interval');
     if (typeof onMessage !== 'function') throw new TypeError('onMessage must be a function');
     if (!['legacy', 'official'].includes(networkMode)) throw new TypeError('networkMode must be legacy or official');
     if (networkMode === 'official' && protocolGenesis === null) throw new Error('Official Zion network mode requires a reviewed protocol genesis');
@@ -60,6 +61,7 @@ export class PeerTransport {
     this.tlsOptions = tlsReady ? tlsOptions : null;
     this.tlsHandshakeTimeoutMs = tlsHandshakeTimeoutMs;
     this.frameAssemblyTimeoutMs = frameAssemblyTimeoutMs;
+    this.admissionRecheckIntervalMs = admissionRecheckIntervalMs;
     this.identity = identity; this.host = host; this.port = port; this.maxConnections = maxConnections;
     this.networkMode = networkMode;
     this.genesis = protocolGenesis === null ? null : validateGenesisDocument(protocolGenesis);
@@ -439,8 +441,9 @@ export class PeerTransport {
           // store read for every authenticated application frame from an already connected peer.
           let previouslyAdmitted;
           try {
-            previouslyAdmitted = this.admittedPeerIds.has(checked.nodeId) ||
-              (this.admissionController ? await this.admissionController.isAdmitted(checked.nodeId) === true : false);
+            // Always consult the controller on a new handshake: the active-session
+            // cache must not mask a revocation that happened after admission.
+            previouslyAdmitted = this.admissionController ? await this.admissionController.isAdmitted(checked.nodeId) === true : false;
           } catch {
             // Backend failure is not the peer's fault: refund its tier token and
             // fail closed without consuming replay-cache capacity.
@@ -463,6 +466,11 @@ export class PeerTransport {
           if (!acceptReplay()) { socket.destroy(); return; }
           session.boundNodeId = checked.nodeId;
           session.peerNodeId = checked.nodeId;
+          // Peers admitted via the controller (not the static bootstrap
+          // allowlist) are subject to periodic revocation re-checks below.
+          session.admittedViaController = Boolean(this.admissionController) && !trustedByAllowlist;
+          session.lastAdmissionCheckAt = this.now();
+          if (session.admittedViaController) this.admittedPeerIds.add(checked.nodeId);
           session.remoteNonce = payload.nonce;
           this.#sendHandshake(socket, { type: 'ZION_HANDSHAKE_ACK', networkId: this.networkId, protocolMajor: this.genesis.protocolMajor, nonce: session.localNonce, echo: session.remoteNonce });
           return;
@@ -479,6 +487,18 @@ export class PeerTransport {
         socket.destroy(); return;
       }
       if (this.genesis && (checked.payload?.type === 'ZION_HANDSHAKE' || checked.payload?.type === 'ZION_HANDSHAKE_ACK')) { socket.destroy(); return; }
+      // Revocation re-check: an admitted peer that is later revoked must not
+      // keep using an already-authenticated socket indefinitely. Bounded to
+      // one controller read per interval per session; fail closed on error.
+      if (this.genesis && session?.authenticated && session.admittedViaController && this.admissionController &&
+          this.admissionRecheckIntervalMs > 0 && this.now() - (session.lastAdmissionCheckAt ?? 0) >= this.admissionRecheckIntervalMs) {
+        let stillAdmitted;
+        try { stillAdmitted = await this.admissionController.isAdmitted(session.boundNodeId) === true; }
+        catch { socket.destroy(); return; }
+        if (socket.destroyed) return;
+        if (!stillAdmitted) { this.admittedPeerIds.delete(session.boundNodeId); socket.destroy(); return; }
+        session.lastAdmissionCheckAt = this.now();
+      }
       if (!this.allowedTypes.has(checked.payload?.type)) { socket.destroy(); return; }
       if (this.networkMode === 'official') {
         const operation = validateProtocolOperation(checked.payload, { genesis: this.genesis, now: this.now() });

@@ -1434,3 +1434,33 @@ test('a trickled incomplete frame is closed by the absolute assembly deadline', 
   clearInterval(trickle);
   assert.ok(Date.now() - started < 2000, 'incomplete frame must not outlive its assembly deadline');
 });
+
+test('revoked admitted peer loses its active session at the next admission re-check', async t => {
+  const genesis = testGenesis();
+  const serverIdentity = createNodeIdentity(); const clientIdentity = createNodeIdentity();
+  let admitted = true; let handled = 0;
+  const integrityGuard = { async checkHealthy() {}, assertHealthy() {} };
+  const admissionController = {
+    async isAdmitted() { return admitted; },
+    async admit() { return { ok: admitted }; },
+  };
+  const server = new PeerTransport({
+    identity: serverIdentity, networkMode: 'official', protocolGenesis: genesis, integrityGuard,
+    trustedPeerIds: [serverIdentity.nodeId], admissionController, admissionRecheckIntervalMs: 50,
+    onMessage: async () => { handled += 1; },
+  });
+  const addr = await server.listen(); t.after(() => server.close());
+  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis });
+  const socket = await client.connect('127.0.0.1', addr.port); t.after(() => { socket.destroy(); client.close(); });
+  await waitFor(() => socket.__zionSession?.authenticated && [...server.connections][0]?.__zionSession?.authenticated);
+  client.send(socket, { type: 'PING', nonce: 'before-revocation' });
+  await waitFor(() => handled === 1);
+  // Revoke, wait past the re-check interval, and confirm the next frame is
+  // rejected and the server-side socket is torn down.
+  admitted = false;
+  await new Promise(resolve => setTimeout(resolve, 80));
+  client.send(socket, { type: 'PING', nonce: 'after-revocation' });
+  await waitFor(() => server.connections.size === 0);
+  assert.equal(handled, 1, 'revoked peer frame must not reach the handler');
+  assert.equal(server.admittedPeerIds.has(clientIdentity.nodeId), false);
+});
