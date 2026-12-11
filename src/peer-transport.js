@@ -39,11 +39,12 @@ export class PeerTransport {
     socketRateLimiter = new PeerRateLimiter({ capacity: 256, refillPerSecond: 200 }),
     // Global pre-verification budget caps CPU across rapid reconnects that obtain fresh socket IDs.
     globalRateLimiter = new PeerRateLimiter({ capacity: 4096, refillPerSecond: 2000, maxPeers: 1 }), transferScheduler = null,
-    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, now = () => Date.now() } = {}) {
+    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, now = () => Date.now() } = {}) {
     if (!identity?.privateKey || typeof identity.nodeId !== 'string') throw new TypeError('A node identity is required');
     if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid bind address');
     if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 256) throw new RangeError('Invalid transport limits');
     if (!Number.isSafeInteger(tlsHandshakeTimeoutMs) || tlsHandshakeTimeoutMs < 100 || tlsHandshakeTimeoutMs > 60_000) throw new RangeError('Invalid TLS handshake timeout');
+    if (!Number.isSafeInteger(frameAssemblyTimeoutMs) || frameAssemblyTimeoutMs < 100 || frameAssemblyTimeoutMs > 60_000) throw new RangeError('Invalid frame assembly timeout');
     if (typeof onMessage !== 'function') throw new TypeError('onMessage must be a function');
     if (!['legacy', 'official'].includes(networkMode)) throw new TypeError('networkMode must be legacy or official');
     if (networkMode === 'official' && protocolGenesis === null) throw new Error('Official Zion network mode requires a reviewed protocol genesis');
@@ -58,6 +59,7 @@ export class PeerTransport {
     if (tlsOptions !== null && !tlsReady) throw new TypeError('tlsOptions must provide key, cert, and CA material for mutual TLS');
     this.tlsOptions = tlsReady ? tlsOptions : null;
     this.tlsHandshakeTimeoutMs = tlsHandshakeTimeoutMs;
+    this.frameAssemblyTimeoutMs = frameAssemblyTimeoutMs;
     this.identity = identity; this.host = host; this.port = port; this.maxConnections = maxConnections;
     this.networkMode = networkMode;
     this.genesis = protocolGenesis === null ? null : validateGenesisDocument(protocolGenesis);
@@ -196,6 +198,19 @@ export class PeerTransport {
     socket.setNoDelay(true);
     let pendingSegments = [];
     let pendingBytes = 0;
+    // Absolute deadline for one incomplete frame. The socket idle timeout resets on
+    // every received byte, so trickling one byte at a time would otherwise hold a
+    // connection slot (and its buffers) indefinitely: a classic Slowloris.
+    let assemblyTimer = null;
+    const armAssemblyDeadline = () => {
+      if (assemblyTimer) return;
+      assemblyTimer = setTimeout(() => socket.destroy(), this.frameAssemblyTimeoutMs);
+      assemblyTimer.unref?.();
+    };
+    const clearAssemblyDeadline = () => {
+      if (assemblyTimer) { clearTimeout(assemblyTimer); assemblyTimer = null; }
+    };
+    socket.once('close', clearAssemblyDeadline);
     let queuedFrames = 0;
     let queuedFrameBytes = 0;
     let processing = Promise.resolve();
@@ -210,9 +225,11 @@ export class PeerTransport {
         if (newline === -1) {
           pendingSegments.push(remaining);
           pendingBytes += remaining.length;
+          armAssemblyDeadline();
           if (pendingBytes > this.maxFrameBytes) socket.destroy();
           return;
         }
+        clearAssemblyDeadline();
         const frameLength = pendingBytes + newline;
         let frame;
         if (pendingSegments.length === 0) frame = remaining.subarray(0, newline);
@@ -369,16 +386,24 @@ export class PeerTransport {
     catch { socket.destroy(); return; }
     const checked = verifyPeerMessage(message, { now: this.now(), maxBytes: this.maxFrameBytes });
     if (!checked.ok) { socket.destroy(); return; }
-    if (socket.__zionSession) socket.__zionSession.peerNodeId = checked.nodeId;
+    const session = socket.__zionSession;
     const trustedByAllowlist = !this.trustedPeerIds || this.trustedPeerIds.has(checked.nodeId);
     if (!trustedByAllowlist && !this.admissionController) { socket.destroy(); return; }
+    // A genesis session is bound to the single identity that completed (or is
+    // completing) its handshake. Without this binding, one admitted peer could
+    // send application frames signed by fresh, never-admitted Sybil identities
+    // over its authenticated socket, bypassing voucher admission, per-issuer
+    // quotas and the authenticated rate tier (each new identity gets a fresh
+    // bucket). Legacy mode has no handshake, so it keeps per-frame identity.
+    if (this.genesis && session?.boundNodeId && session.boundNodeId !== checked.nodeId) { socket.destroy(); return; }
+    if (!this.genesis && session) session.peerNodeId = checked.nodeId;
     // Reject an already-seen envelope before the identity tier is charged. Replayed frames
     // are signed by a third party, so charging them would let an attacker replay one captured
     // frame from fresh sockets and drain the victim's tier budget to lock out its real traffic.
     if (this.replayGuard.has?.(message) === true) { socket.destroy(); return; }
     // Reserve only transient processing ownership, not replay-cache admission. This
-    // synchronous claim closes the gap between has() and the awaited limiter: two
-    // sockets carrying the same captured envelope must not both spend identity tokens.
+    // synchronous claim closes the gap between has() and the awaited limiter/admission
+    // decision: two sockets carrying the same captured envelope must not both proceed.
     // Processing is serialized per socket and connections are capped, so this set is
     // bounded by the number of concurrently processing sockets.
     const inFlightKey = checked.nodeId + ':' + message.nonce;
@@ -387,7 +412,7 @@ export class PeerTransport {
     try {
       // Enforce the peer tier before any potentially remote/transactional admission lookup.
       // Otherwise a validly signed pre-handshake flood can still force one backend read per frame.
-      const tierLimiter = socket.__zionSession?.authenticated ? this.rateLimiter : this.unauthenticatedRateLimiter;
+      const tierLimiter = session?.authenticated ? this.rateLimiter : this.unauthenticatedRateLimiter;
       if (!(await this.#admitWithinRate(socket, tierLimiter, checked.nodeId))) { socket.destroy(); return; }
       // The async admission helper yields even for an immediate allow. A close can
       // run before this continuation, so recheck before mutating replay state or dispatching.
@@ -397,56 +422,77 @@ export class PeerTransport {
         tierLimiter.refund?.(checked.nodeId);
         return;
       }
-      if (!this.replayGuard.accept(message, this.now())) { socket.destroy(); return; }
+      // Size comes from the canonical text verifyPeerMessage already built; no second serialisation.
+      const payloadBytes = checked.payloadBytes;
+      if (!Number.isSafeInteger(payloadBytes) || payloadBytes > this.maxMessageBytes || !checked.payload || typeof checked.payload !== 'object' || Array.isArray(checked.payload)) { socket.destroy(); return; }
+      // Replay-cache admission happens only after authorization is decided (below),
+      // never for a rejected invite peer: unknown identities could otherwise fill
+      // the bounded, fail-closed cache with validly signed junk handshakes and deny
+      // service to legitimate peers until entries expire.
+      const acceptReplay = () => this.replayGuard.accept(message, this.now());
+      if (this.genesis && !session?.authenticated) {
+        const payload = checked.payload;
+        if (payload?.type === 'ZION_HANDSHAKE' && payload.networkId === this.networkId &&
+            payload.channelBinding === this.#channelBinding(socket) && payload.protocolMajor === this.genesis.protocolMajor && typeof payload.nonce === 'string' && /^[a-f0-9]{64}$/.test(payload.nonce) &&
+            payload.nonce !== session.localNonce && (!session.remoteNonce || session.remoteNonce === payload.nonce)) {
+          // Admission state is only needed for a new handshake. Avoid a remote/transactional
+          // store read for every authenticated application frame from an already connected peer.
+          let previouslyAdmitted;
+          try {
+            previouslyAdmitted = this.admittedPeerIds.has(checked.nodeId) ||
+              (this.admissionController ? await this.admissionController.isAdmitted(checked.nodeId) === true : false);
+          } catch {
+            // Backend failure is not the peer's fault: refund its tier token and
+            // fail closed without consuming replay-cache capacity.
+            tierLimiter.refund?.(checked.nodeId);
+            socket.destroy(); return;
+          }
+          if (socket.destroyed) { tierLimiter.refund?.(checked.nodeId); return; }
+          if (!trustedByAllowlist && !previouslyAdmitted) {
+            let admission;
+            try { admission = await this.admissionController.admit({ subjectNodeId: checked.nodeId, vouchers: payload.vouchers }); }
+            catch { tierLimiter.refund?.(checked.nodeId); socket.destroy(); return; }
+            if (socket.destroyed) { tierLimiter.refund?.(checked.nodeId); return; }
+            let admittedAfterAttempt;
+            try { admittedAfterAttempt = await this.admissionController.isAdmitted(checked.nodeId); }
+            catch { tierLimiter.refund?.(checked.nodeId); socket.destroy(); return; }
+            if (socket.destroyed) { tierLimiter.refund?.(checked.nodeId); return; }
+            if (!admission?.ok && !admittedAfterAttempt) { socket.destroy(); return; }
+            this.admittedPeerIds.add(checked.nodeId);
+          }
+          if (!acceptReplay()) { socket.destroy(); return; }
+          session.boundNodeId = checked.nodeId;
+          session.peerNodeId = checked.nodeId;
+          session.remoteNonce = payload.nonce;
+          this.#sendHandshake(socket, { type: 'ZION_HANDSHAKE_ACK', networkId: this.networkId, protocolMajor: this.genesis.protocolMajor, nonce: session.localNonce, echo: session.remoteNonce });
+          return;
+        }
+        if (payload?.type === 'ZION_HANDSHAKE_ACK' && payload.networkId === this.networkId &&
+            payload.channelBinding === this.#channelBinding(socket) && payload.protocolMajor === this.genesis.protocolMajor && payload.echo === session.localNonce &&
+            typeof payload.nonce === 'string' && payload.nonce === session.remoteNonce) {
+          if (!acceptReplay()) { socket.destroy(); return; }
+          session.boundNodeId = checked.nodeId;
+          session.peerNodeId = checked.nodeId;
+          session.authenticated = true;
+          return;
+        }
+        socket.destroy(); return;
+      }
+      if (this.genesis && (checked.payload?.type === 'ZION_HANDSHAKE' || checked.payload?.type === 'ZION_HANDSHAKE_ACK')) { socket.destroy(); return; }
+      if (!this.allowedTypes.has(checked.payload?.type)) { socket.destroy(); return; }
+      if (this.networkMode === 'official') {
+        const operation = validateProtocolOperation(checked.payload, { genesis: this.genesis, now: this.now() });
+        if (!operation.ok) { socket.destroy(); return; }
+      }
+      if (!acceptReplay()) { socket.destroy(); return; }
+      try {
+        await this.onMessage(Object.freeze({ nodeId: checked.nodeId, payload: checked.payload, envelope: message }), socket);
+      } catch {
+        // Fail closed on handler errors; do not leak internal error details to peers.
+        socket.destroy();
+      }
     } finally {
       this.inFlightMessages.delete(inFlightKey);
-    }
-    // Size comes from the canonical text verifyPeerMessage already built; no second serialisation.
-    const payloadBytes = checked.payloadBytes;
-    if (!Number.isSafeInteger(payloadBytes) || payloadBytes > this.maxMessageBytes || !checked.payload || typeof checked.payload !== 'object' || Array.isArray(checked.payload)) { socket.destroy(); return; }
-    if (this.genesis && !socket.__zionSession?.authenticated) {
-      const session = socket.__zionSession; const payload = checked.payload;
-      if (payload?.type === 'ZION_HANDSHAKE' && payload.networkId === this.networkId &&
-          payload.channelBinding === this.#channelBinding(socket) && payload.protocolMajor === this.genesis.protocolMajor && typeof payload.nonce === 'string' && /^[a-f0-9]{64}$/.test(payload.nonce) &&
-          payload.nonce !== session.localNonce && (!session.remoteNonce || session.remoteNonce === payload.nonce)) {
-        // Admission state is only needed for a new handshake. Avoid a remote/transactional
-        // store read for every authenticated application frame from an already connected peer.
-        const previouslyAdmitted = this.admittedPeerIds.has(checked.nodeId) ||
-          (this.admissionController ? await this.admissionController.isAdmitted(checked.nodeId) === true : false);
-        if (socket.destroyed) return;
-        if (!trustedByAllowlist && !previouslyAdmitted) {
-          let admission;
-          try { admission = await this.admissionController.admit({ subjectNodeId: checked.nodeId, vouchers: payload.vouchers }); }
-          catch { socket.destroy(); return; }
-          if (socket.destroyed) return;
-          const admittedAfterAttempt = await this.admissionController.isAdmitted(checked.nodeId);
-          if (socket.destroyed) return;
-          if (!admission?.ok && !admittedAfterAttempt) { socket.destroy(); return; }
-          this.admittedPeerIds.add(checked.nodeId);
-        }
-        session.remoteNonce = payload.nonce;
-        this.#sendHandshake(socket, { type: 'ZION_HANDSHAKE_ACK', networkId: this.networkId, protocolMajor: this.genesis.protocolMajor, nonce: session.localNonce, echo: session.remoteNonce });
-        return;
-      }
-      if (payload?.type === 'ZION_HANDSHAKE_ACK' && payload.networkId === this.networkId &&
-          payload.channelBinding === this.#channelBinding(socket) && payload.protocolMajor === this.genesis.protocolMajor && payload.echo === session.localNonce &&
-          typeof payload.nonce === 'string' && payload.nonce === session.remoteNonce) {
-        session.authenticated = true;
-        return;
-      }
-      socket.destroy(); return;
-    }
-    if (this.genesis && (checked.payload?.type === 'ZION_HANDSHAKE' || checked.payload?.type === 'ZION_HANDSHAKE_ACK')) { socket.destroy(); return; }
-    if (!this.allowedTypes.has(checked.payload?.type)) { socket.destroy(); return; }
-    if (this.networkMode === 'official') {
-      const operation = validateProtocolOperation(checked.payload, { genesis: this.genesis, now: this.now() });
-      if (!operation.ok) { socket.destroy(); return; }
-    }
-    try {
-      await this.onMessage(Object.freeze({ nodeId: checked.nodeId, payload: checked.payload, envelope: message }), socket);
-    } catch {
-      // Fail closed on handler errors; do not leak internal error details to peers.
-      socket.destroy();
     }
   }
 

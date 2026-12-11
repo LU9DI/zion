@@ -1257,12 +1257,11 @@ test('concurrent copies of one envelope charge the pre-handshake identity tier o
   await waitFor(() => tierLimiter.buckets.has(victim.nodeId)).catch(() => {
     throw new Error(`Tier was not charged; checks=${checksEntered}; connections=${server.connections.size}; firstDestroyed=${first.destroyed}; secondDestroyed=${second.destroyed}; replayEntries=${server.replayGuard.seen.size}`);
   });
-  await waitFor(() => server.replayGuard.seen.size === 1);
-  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(tierLimiter.buckets.get(victim.nodeId).tokens, 2,
     'two concurrent copies of one signed envelope must consume one identity token');
-  assert.equal(server.replayGuard.seen.size, 1,
-    'only one copy may be admitted into the replay cache');
+  assert.equal(server.replayGuard.seen.size, 0,
+    'a pre-handshake application frame is unauthorized, so neither copy may consume replay-cache capacity');
 });
 
 
@@ -1347,4 +1346,91 @@ test('mutual TLS rejects a captured signed handshake payload replayed on a diffe
     true,
     'the original TLS session must retain the accepted handshake',
   );
+});
+
+test('an admitted peer cannot send application frames under a different identity on its session', async t => {
+  const { createPeerIntroductionVoucher } = await import('../src/peer-introduction-vouchers.js');
+  const { PeerAdmissionController } = await import('../src/peer-admission-controller.js');
+  const genesis = testGenesis('Zion Identity Binding Test');
+  const guard = { status: { quarantined: false }, checkHealthy: async () => {}, assertHealthy: () => {}, addQuarantineListener: () => () => {} };
+  const issuer = createNodeIdentity(), seed = createNodeIdentity();
+  const newcomer = createNodeIdentity(), sybil = createNodeIdentity();
+  let state = null;
+  const admissionController = new PeerAdmissionController({
+    trustedIssuerNodeIds: [issuer.nodeId], threshold: 1,
+    stateStore: { load: () => state, save: next => { state = structuredClone(next); } },
+    capacityProvider: async () => ({ activePeers: 0, maxPeers: 10, storageHeadroomRatio: 0.5 }),
+  });
+  const received = [];
+  const server = new PeerTransport({
+    identity: seed, networkMode: 'official', protocolGenesis: genesis, integrityGuard: guard,
+    trustedPeerIds: [issuer.nodeId], admissionController,
+    onMessage: async message => { received.push(message); },
+  });
+  const address = await server.listen();
+  t.after(() => server.close());
+  const client = new PeerTransport({
+    identity: newcomer, networkMode: 'official', protocolGenesis: genesis, integrityGuard: guard,
+    trustedPeerIds: [seed.nodeId],
+    admissionVouchers: [createPeerIntroductionVoucher({ issuerIdentity: issuer, subjectNodeId: newcomer.nodeId })],
+  });
+  const socket = await client.connect('127.0.0.1', address.port);
+  t.after(() => { socket.destroy(); client.close(); });
+  await waitFor(() => socket.__zionSession?.authenticated === true);
+  assert.equal(admissionController.isAdmitted(newcomer.nodeId), true);
+  assert.equal(admissionController.isAdmitted(sybil.nodeId), false);
+  // A frame signed by a fresh, never-admitted identity over the admitted
+  // session must not be dispatched: the session is bound to the newcomer.
+  socket.write(`${JSON.stringify(signPeerMessage(sybil, { type: 'PING', nonce: 'sybil-frame' }))}\n`);
+  await waitFor(() => socket.destroyed);
+  assert.equal(received.some(message => message.nodeId === sybil.nodeId), false);
+});
+
+test('rejected invite peers do not consume replay-cache capacity', async t => {
+  const { PeerAdmissionController } = await import('../src/peer-admission-controller.js');
+  const genesis = testGenesis('Zion Replay Admission Test');
+  const guard = { status: { quarantined: false }, checkHealthy: async () => {}, assertHealthy: () => {}, addQuarantineListener: () => () => {} };
+  const issuer = createNodeIdentity(), seed = createNodeIdentity();
+  let state = null;
+  const admissionController = new PeerAdmissionController({
+    trustedIssuerNodeIds: [issuer.nodeId], threshold: 1,
+    stateStore: { load: () => state, save: next => { state = structuredClone(next); } },
+    capacityProvider: async () => ({ activePeers: 0, maxPeers: 10, storageHeadroomRatio: 0.5 }),
+  });
+  const server = new PeerTransport({
+    identity: seed, networkMode: 'official', protocolGenesis: genesis, integrityGuard: guard,
+    trustedPeerIds: [issuer.nodeId], admissionController,
+  });
+  const address = await server.listen();
+  t.after(() => server.close());
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const stranger = createNodeIdentity();
+    const client = new PeerTransport({
+      identity: stranger, networkMode: 'official', protocolGenesis: genesis, integrityGuard: guard,
+      trustedPeerIds: [seed.nodeId],
+    });
+    const socket = await client.connect('127.0.0.1', address.port);
+    await waitFor(() => socket.destroyed);
+    socket.destroy();
+    await client.close();
+  }
+  assert.equal(server.replayGuard.seen.size, 0,
+    'unauthorized handshakes must be decided before replay-cache admission');
+});
+
+test('a trickled incomplete frame is closed by the absolute assembly deadline', async t => {
+  const server = new PeerTransport({ identity: createNodeIdentity(), frameAssemblyTimeoutMs: 250 });
+  const address = await server.listen();
+  t.after(() => server.close());
+  const socket = connect(address.port, '127.0.0.1');
+  t.after(() => socket.destroy());
+  await once(socket, 'connect');
+  const started = Date.now();
+  // One byte every 60 ms keeps resetting the idle timeout; only an absolute
+  // per-frame deadline can close this Slowloris.
+  const trickle = setInterval(() => { if (!socket.destroyed) socket.write('x'); }, 60);
+  t.after(() => clearInterval(trickle));
+  await once(socket, 'close');
+  clearInterval(trickle);
+  assert.ok(Date.now() - started < 2000, 'incomplete frame must not outlive its assembly deadline');
 });

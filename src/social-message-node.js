@@ -43,7 +43,7 @@ async function readJson(req) {
  * TLS, identity trust management, or a production P2P transport.
  */
 export class SocialMessageNode {
-  constructor({ inbox, filePath, bearerToken, host = '127.0.0.1', port = 0,
+  constructor({ inbox, filePath, bearerToken, host = '127.0.0.1', port = 0, allowRemoteBinding = false,
     authorizeSender = async () => false, authorizeRecipient = async () => false,
     verifyEnvelope = verifySocialEnvelopeSignature, verifyAcknowledgement, identityDirectory = null, authorizeInboxAccess = async () => false, sessionAuthority = null, maxRequestsPerMinute = 120 } = {}) {
     if (!inbox && !filePath) throw new TypeError('inbox or filePath is required');
@@ -51,6 +51,12 @@ export class SocialMessageNode {
     if (typeof authorizeSender !== 'function' || typeof authorizeRecipient !== 'function' || typeof verifyEnvelope !== 'function' || typeof authorizeInboxAccess !== 'function' || (verifyAcknowledgement !== undefined && typeof verifyAcknowledgement !== 'function')) throw new TypeError('authorization and verification callbacks are required');
     if (identityDirectory !== null && (typeof identityDirectory.getById !== 'function' || typeof identityDirectory.getByUsername !== 'function')) throw new TypeError('identityDirectory must expose getById and getByUsername');
     if (sessionAuthority !== null && (!(sessionAuthority instanceof SocialSessionAuthority) || !identityDirectory)) throw new TypeError('sessionAuthority requires a SocialSessionAuthority and identityDirectory');
+    // Plain HTTP: bearer/session tokens are only safe on loopback or behind a
+    // trusted TLS ingress the operator explicitly opts into, mirroring the
+    // inactivity HTTP APIs. Silently accepting 0.0.0.0 exposed tokens in clear.
+    if (typeof host !== 'string' || !host.trim() || (!allowRemoteBinding && !['127.0.0.1', '::1', 'localhost'].includes(host))) {
+      throw new TypeError('Remote binding requires allowRemoteBinding=true and a trusted TLS ingress');
+    }
     if (!Number.isSafeInteger(port) || port < 0 || port > 65535) throw new RangeError('invalid port');
     if (!Number.isSafeInteger(maxRequestsPerMinute) || maxRequestsPerMinute < 1) throw new RangeError('invalid rate limit');
     this.inbox = inbox ?? new SocialMessageInbox({ filePath });
@@ -72,6 +78,21 @@ export class SocialMessageNode {
     this.maxRequestsPerMinute = maxRequestsPerMinute;
     this.requests = new Map();
     this.server = createServer((req, res) => { void this.#handle(req, res); });
+    // Bound slow-header/slow-body clients like the other HTTP APIs; Node's
+    // defaults (60s/300s) let a trickling client hold sockets far longer.
+    this.server.headersTimeout = 10_000;
+    this.server.requestTimeout = 15_000;
+    this.server.maxHeadersCount = 50;
+  }
+
+  #rateLimited(req) {
+    const ip = req.socket.remoteAddress ?? 'unknown';
+    const now = Date.now();
+    const recent = (this.requests.get(ip) ?? []).filter(t => now - t < 60_000);
+    if (recent.length >= this.maxRequestsPerMinute) return true;
+    recent.push(now); this.requests.set(ip, recent);
+    if (this.requests.size > 2048) this.requests.delete(this.requests.keys().next().value);
+    return false;
   }
 
   async listen() {
@@ -97,6 +118,9 @@ export class SocialMessageNode {
       if (req.method === 'GET' && req.url === '/api/v1/health') return send(res, 200, { ok: true, service: 'zion-social-messages', protocol: 1 });
       if (req.method === 'GET' && this.identityDirectory) {
         const profileUrl = new URL(req.url, 'http://zion.local');
+        if ((profileUrl.pathname === '/api/v1/profiles' || /^\/api\/v1\/profiles\//.test(profileUrl.pathname)) && this.#rateLimited(req)) {
+          return send(res, 429, { error: 'rate_limit_exceeded' });
+        }
         if (profileUrl.pathname === '/api/v1/profiles') {
           const username = profileUrl.searchParams.get('username');
           if (username) {
@@ -115,13 +139,8 @@ export class SocialMessageNode {
       }
       const url = new URL(req.url, 'http://zion.local');
       const isAuthRoute = req.method === 'POST' && (url.pathname === '/api/v1/auth/challenge' || url.pathname === '/api/v1/auth/session');
-      if (this.sessionAuthority && isAuthRoute) {
-        const ip = req.socket.remoteAddress ?? 'unknown';
-        const now = Date.now();
-        const recent = (this.requests.get(ip) ?? []).filter(t => now - t < 60_000);
-        if (recent.length >= this.maxRequestsPerMinute) return send(res, 429, { error: 'rate_limit_exceeded' });
-        recent.push(now); this.requests.set(ip, recent);
-        if (this.requests.size > 2048) this.requests.delete(this.requests.keys().next().value);
+      if (this.sessionAuthority && isAuthRoute && this.#rateLimited(req)) {
+        return send(res, 429, { error: 'rate_limit_exceeded' });
       }
       if (this.sessionAuthority && req.method === 'POST' && url.pathname === '/api/v1/auth/challenge') {
         const body = await readJson(req);
@@ -145,12 +164,7 @@ export class SocialMessageNode {
       const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
       const session = this.sessionAuthority ? this.sessionAuthority.authenticateToken(token) : null;
       if (this.sessionAuthority ? !session : !sameSecret(token, this.bearerToken)) return send(res, 401, { error: 'unauthorized' });
-      const ip = req.socket.remoteAddress ?? 'unknown';
-      const now = Date.now();
-      const recent = (this.requests.get(ip) ?? []).filter(t => now - t < 60_000);
-      if (recent.length >= this.maxRequestsPerMinute) return send(res, 429, { error: 'rate_limit_exceeded' });
-      recent.push(now); this.requests.set(ip, recent);
-      if (this.requests.size > 2048) this.requests.delete(this.requests.keys().next().value);
+      if (this.#rateLimited(req)) return send(res, 429, { error: 'rate_limit_exceeded' });
 
       if (req.method === 'POST' && url.pathname === '/api/v1/messages') {
         const envelope = await readJson(req);
