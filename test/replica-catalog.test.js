@@ -71,3 +71,34 @@ test('persisted catalog with unknown fields fails closed on load', async t => {
   await writeFile(path.join(root, 'catalog.json'), JSON.stringify(state));
   await assert.rejects(new ReplicaCatalog(root).init(), /entry validation failed/);
 });
+
+test('write validation mirrors the load schema so a bad receipt cannot brick the catalog', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'rea-catalog-')); t.after(() => rm(root, { recursive: true, force: true }));
+  const chunkId = id('chunk'), nodeId = id('node');
+  const catalog = new ReplicaCatalog(root); await catalog.init();
+  await catalog.recordReplication({ chunkId, bytes: 100, desiredReplicas: 1, receipts: [receipt(chunkId, nodeId)] });
+  // Each of these was previously persisted and then rejected by #read on
+  // the next load, failing the whole catalog closed.
+  await assert.rejects(catalog.recordReplication({ chunkId, bytes: 100, receipts: [{ ...receipt(chunkId, nodeId), storedAt: -1 }] }), /Invalid replication receipt metadata/);
+  await assert.rejects(catalog.recordReplication({ chunkId, bytes: 100, receipts: [{ ...receipt(chunkId, nodeId), requestId: 'not-a-request-id' }] }), /Invalid replication receipt metadata/);
+  await assert.rejects(catalog.recordReplication({ chunkId, bytes: 100, receipts: [{ ...receipt(chunkId, nodeId), requestId: null }] }), /Invalid replication receipt metadata/);
+  await assert.rejects(catalog.recordAvailability({ chunkId, observations: [{ nodeId, available: true, checkedAt: -5, reason: 'verified' }] }), /Invalid availability observation/);
+  // The previously persisted entry is untouched and still reloadable.
+  const restarted = new ReplicaCatalog(root); await restarted.init();
+  assert.equal((await restarted.get(chunkId)).receipts[0].nodeId, nodeId);
+  assert.equal((await restarted.get(chunkId)).availability.status, 'unverified');
+});
+
+test('a broken injected clock fails the write instead of persisting an unloadable timestamp', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'rea-catalog-')); t.after(() => rm(root, { recursive: true, force: true }));
+  const chunkId = id('chunk'), nodeId = id('node');
+  const catalog = new ReplicaCatalog(root); await catalog.init();
+  await catalog.recordReplication({ chunkId, bytes: 100, desiredReplicas: 1, receipts: [receipt(chunkId, nodeId)] });
+  const broken = new ReplicaCatalog(root, { now: () => -1 });
+  await assert.rejects(broken.recordReplication({ chunkId: id('other'), bytes: 100 }), /Invalid catalog timestamp/);
+  await assert.rejects(broken.recordAvailability({ chunkId, observations: [{ nodeId, available: true, checkedAt: 1, reason: 'verified' }] }), /Invalid catalog timestamp/);
+  await assert.rejects(broken.markNodeUnavailable(nodeId), /Invalid catalog timestamp/);
+  const restarted = new ReplicaCatalog(root); await restarted.init();
+  assert.equal((await restarted.get(chunkId)).receipts.length, 1);
+  assert.equal(await restarted.get(id('other')), null);
+});

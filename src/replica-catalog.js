@@ -6,6 +6,7 @@ import path from 'node:path';
 
 const HASH = /^[a-f0-9]{64}$/;
 const NODE = /^[a-f0-9]{64}$/;
+const REQUEST_ID = /^[a-f0-9]{32}$/;
 const VERSION = 1;
 // Closed persisted shape (AUDIT_CURRENT_ZION P2-17): unknown fields in a
 // planted/corrupted catalog fail closed instead of being carried forward
@@ -49,17 +50,18 @@ export class ReplicaCatalog {
     if (!Number.isSafeInteger(bytes) || bytes < 33 || bytes > 64 * 1024 * 1024 || !Number.isSafeInteger(desiredReplicas) || desiredReplicas < 1 || desiredReplicas > 100 || !Array.isArray(receipts) || receipts.length > 100) throw new TypeError('Invalid replication metadata');
     const unique = new Map();
     for (const receipt of receipts) {
-      if (!receipt || !NODE.test(receipt.nodeId ?? '') || receipt.chunkId !== chunkId || receipt.storedBytes !== bytes || !Number.isSafeInteger(receipt.storedAt)) throw new TypeError('Invalid replication receipt metadata');
+      if (!receipt || !NODE.test(receipt.nodeId ?? '') || receipt.chunkId !== chunkId || receipt.storedBytes !== bytes || !Number.isSafeInteger(receipt.storedAt) || receipt.storedAt < 0 || !(receipt.requestId === undefined || REQUEST_ID.test(receipt.requestId ?? ''))) throw new TypeError('Invalid replication receipt metadata');
       if (unique.has(receipt.nodeId)) throw new Error('Duplicate node receipt');
       unique.set(receipt.nodeId, { nodeId: receipt.nodeId, storedBytes: receipt.storedBytes, storedAt: receipt.storedAt, requestId: receipt.requestId });
     }
+    const timestamp = this.#timestamp();
     return this.#mutate(state => {
       if (!state.entries[chunkId] && Object.keys(state.entries).length >= this.maxEntries) throw new Error('Replica catalog capacity reached');
       const previous = state.entries[chunkId];
       state.entries[chunkId] = {
         chunkId, bytes, desiredReplicas,
         receipts: [...unique.values()],
-        createdAt: previous?.createdAt ?? this.now(), updatedAt: this.now(),
+        createdAt: previous?.createdAt ?? timestamp, updatedAt: timestamp,
         status: unique.size >= desiredReplicas ? 'replication-confirmed' : 'under-replicated',
         availability: previous?.availability ?? { status: 'unverified', checkedAt: null, observations: {} }
       };
@@ -74,10 +76,11 @@ export class ReplicaCatalog {
     const unique = new Map();
     for (const item of observations) {
       if (!item || !NODE.test(item.nodeId ?? '') || typeof item.available !== 'boolean' || !Number.isSafeInteger(item.checkedAt) ||
-        !['verified', 'unavailable-or-invalid', 'timeout', 'not-connected'].includes(item.reason)) throw new TypeError('Invalid availability observation');
+        item.checkedAt < 0 || !['verified', 'unavailable-or-invalid', 'timeout', 'not-connected'].includes(item.reason)) throw new TypeError('Invalid availability observation');
       if (unique.has(item.nodeId)) throw new Error('Duplicate availability observation');
       unique.set(item.nodeId, { nodeId: item.nodeId, available: item.available, checkedAt: item.checkedAt, reason: item.reason });
     }
+    const timestamp = this.#timestamp();
     return this.#mutate(state => {
       const entry = state.entries[chunkId];
       if (!entry) throw new Error('Chunk is not in replica catalog');
@@ -95,7 +98,7 @@ export class ReplicaCatalog {
         checkedAt: checked.length ? Math.max(...checked.map(item => item.checkedAt)) : null,
         observations: merged
       };
-      entry.updatedAt = this.now();
+      entry.updatedAt = timestamp;
       return structuredClone(entry.availability);
     });
   }
@@ -103,9 +106,9 @@ export class ReplicaCatalog {
   /** Record current unavailability without rewriting the historical receipt ledger. */
   async markNodeUnavailable(nodeId, { reason = 'not-connected' } = {}) {
     if (!NODE.test(nodeId ?? '') || !['not-connected', 'unavailable-or-invalid', 'timeout'].includes(reason)) throw new TypeError('Invalid node unavailability');
+    const checkedAt = this.#timestamp();
     return this.#mutate(state => {
       let changed = 0;
-      const checkedAt = this.now();
       for (const item of Object.values(state.entries)) {
         if (!item.receipts.some(receipt => receipt.nodeId === nodeId)) continue;
         const previous = item.availability?.observations ?? {};
@@ -209,6 +212,15 @@ export class ReplicaCatalog {
   }
 
   #assertHash(id) { if (!HASH.test(id ?? '')) throw new TypeError('Invalid chunk id'); }
+
+  // Persisted timestamps must satisfy the same schema #read enforces
+  // (safe integer >= 0); a broken injected clock must fail the write
+  // instead of bricking the catalog for the next load.
+  #timestamp() {
+    const timestamp = this.now();
+    if (!Number.isSafeInteger(timestamp) || timestamp < 0) throw new TypeError('Invalid catalog timestamp');
+    return timestamp;
+  }
 }
 
 export function catalogDigest(value) { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
