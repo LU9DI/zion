@@ -64,6 +64,7 @@ export function verifySocialIdentityRegistration(registration, { now = Date.now(
 export class SocialIdentityDirectory {
   #records = new Map();
   #usernames = new Map();
+  #sortedIds = []; // identityIds in list() order, maintained on insert (M3)
   #loaded = false;
   #writeChain = Promise.resolve();
 
@@ -91,10 +92,12 @@ export class SocialIdentityDirectory {
         if (this.#records.has(profile.identityId) || this.#usernames.has(profile.username)) throw new Error('duplicate stored identity profile');
         this.#records.set(profile.identityId, Object.freeze(structuredClone(profile)));
         this.#usernames.set(profile.username, profile.identityId);
+        this.#sortedIds.push(profile.identityId);
       }
     } catch (error) {
       if (error.code !== 'ENOENT') throw new Error(`Unable to load identity directory: ${error.message}`);
     }
+    this.#sortedIds.sort();
     this.#loaded = true;
     return this;
   }
@@ -113,6 +116,9 @@ export class SocialIdentityDirectory {
       const record = Object.freeze(structuredClone(registration));
       this.#records.set(record.identityId, record);
       this.#usernames.set(record.username, record.identityId);
+      let lo = 0; let hi = this.#sortedIds.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (this.#sortedIds[mid] < record.identityId) lo = mid + 1; else hi = mid; }
+      this.#sortedIds.splice(lo, 0, record.identityId);
       return { created: true, profile: publicProfile(record) };
     });
   }
@@ -122,8 +128,11 @@ export class SocialIdentityDirectory {
   async list({ limit = 50, after = '' } = {}) {
     await this.init();
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new RangeError('limit must be between 1 and 100');
-    const profiles = [...this.#records.values()].filter(p => p.identityId > after).sort((a, b) => a.identityId.localeCompare(b.identityId)).slice(0, limit);
-    return profiles.map(publicProfile);
+    // Binary-search the maintained index instead of sorting every profile
+    // on each public list request (M3).
+    let lo = 0; let hi = this.#sortedIds.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (this.#sortedIds[mid] <= after) lo = mid + 1; else hi = mid; }
+    return this.#sortedIds.slice(lo, lo + limit).map(id => publicProfile(this.#records.get(id)));
   }
   async stats() { await this.init(); return Object.freeze({ profiles: this.#records.size, usernames: this.#usernames.size }); }
 

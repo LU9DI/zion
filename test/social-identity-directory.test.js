@@ -81,3 +81,17 @@ test('directory refuses tampered persistent records', async t => {
   const reopened = new SocialIdentityDirectory({ filePath: path });
   await assert.rejects(reopened.init(), /invalid stored identity profile/);
 });
+
+test('M3: list pages through the maintained sorted index in identity order', async t => {
+  const { directory } = await fixture(t);
+  const profiles = [];
+  for (const name of ['carol_1', 'alice_1', 'bob_22', 'dave_1', 'erin_1']) {
+    profiles.push((await directory.register(registration(name, generateSocialIdentityKeys()))).profile);
+  }
+  const expected = [...profiles].sort((a, b) => a.identityId.localeCompare(b.identityId));
+  const page1 = await directory.list({ limit: 2 });
+  const page2 = await directory.list({ limit: 2, after: page1[1].identityId });
+  const page3 = await directory.list({ limit: 2, after: page2[1].identityId });
+  assert.deepEqual([...page1, ...page2, ...page3].map(p => p.identityId), expected.map(p => p.identityId));
+  assert.deepEqual(await directory.list({ limit: 5, after: expected[4].identityId }), []);
+});

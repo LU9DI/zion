@@ -35,10 +35,18 @@ function validateEnvelope(envelope, now, maxTtlMs) {
  * not a network listener or an authenticated delivery service. Callers must authenticate
  * peers and verify envelope signatures before acknowledging delivery to an application.
  */
+const EMPTY_STORE_BYTES = Buffer.byteLength(JSON.stringify({ schema: 1, records: [] }), 'utf8');
+
 export class SocialMessageInbox {
   #records = [];
   #loaded = false;
   #writeChain = Promise.resolve();
+  // Incremental indexes (M3): enqueue/list/stats must not re-serialize or
+  // rescan the whole store to account bytes, duplicates or recipient quotas.
+  #recordBytes = new Map();
+  #recordsBytesTotal = 0;
+  #recipientCounts = new Map();
+  #envelopeKeys = new Set();
 
   constructor({ filePath, now = () => Date.now(), ttlMs = DEFAULT_TTL_MS, maxMessages = 10_000, maxPerRecipient = 500, maxBytes = 64 * 1024 * 1024 } = {}) {
     if (typeof filePath !== 'string' || filePath.length === 0) throw new TypeError('filePath is required');
@@ -64,10 +72,17 @@ export class SocialMessageInbox {
       if (parsed.records.length > this.maxMessages) throw new Error('inbox record limit exceeded');
       const now = this.now();
       for (const record of parsed.records) {
-        if (!record || typeof record !== 'object' || !Number.isSafeInteger(record.queuedAt) || !record.envelope) throw new Error('invalid inbox record');
+        if (!record || typeof record !== 'object' || !/^[a-f0-9]{32}$/.test(record.queueId ?? '') ||
+          !Number.isSafeInteger(record.queuedAt) || !record.envelope) throw new Error('invalid inbox record');
       }
       this.#records = parsed.records.filter(record => record.queuedAt >= now - this.ttlMs && Number.isSafeInteger(record.envelope?.createdAt) && record.envelope.createdAt >= now - this.ttlMs);
-      for (const record of this.#records) validateEnvelope(record.envelope, now, this.ttlMs);
+      for (const record of this.#records) {
+        validateEnvelope(record.envelope, now, this.ttlMs);
+        if (this.#recordBytes.has(record.queueId) || this.#envelopeKeys.has(`${record.envelope.senderId}\0${record.envelope.id}`)) {
+          throw new Error('duplicate inbox record');
+        }
+        this.#indexRecord(record);
+      }
     } catch (error) {
       if (error.code !== 'ENOENT') throw new Error(`Unable to load social inbox: ${error.message}`);
     }
@@ -80,17 +95,19 @@ export class SocialMessageInbox {
     await this.init();
     validateEnvelope(envelope, this.now(), this.ttlMs);
     return this.#mutate(() => {
-      const duplicate = this.#records.find(r => r.envelope.senderId === envelope.senderId && r.envelope.id === envelope.id);
-      if (duplicate) return { accepted: true, duplicate: true, queuedAt: duplicate.queuedAt };
-      const recipientCount = this.#records.filter(r => r.envelope.recipientId === envelope.recipientId).length;
+      if (this.#envelopeKeys.has(`${envelope.senderId}\0${envelope.id}`)) {
+        const duplicate = this.#records.find(r => r.envelope.senderId === envelope.senderId && r.envelope.id === envelope.id);
+        return { accepted: true, duplicate: true, queuedAt: duplicate.queuedAt };
+      }
       if (this.#records.length >= this.maxMessages) throw new Error('inbox capacity reached');
-      if (recipientCount >= this.maxPerRecipient) throw new Error('recipient inbox capacity reached');
+      if ((this.#recipientCounts.get(envelope.recipientId) ?? 0) >= this.maxPerRecipient) throw new Error('recipient inbox capacity reached');
       const record = { queueId: randomBytes(16).toString('hex'), queuedAt: this.now(), envelope: structuredClone(envelope) };
-      this.#records.push(record);
-      if (this.#serializedBytes() > this.maxBytes) {
-        this.#records.pop();
+      const recordBytes = Buffer.byteLength(JSON.stringify(record), 'utf8');
+      if (this.#serializedBytes() + recordBytes + (this.#records.length ? 1 : 0) > this.maxBytes) {
         throw new Error('inbox storage quota reached');
       }
+      this.#records.push(record);
+      this.#indexRecord(record, recordBytes);
       return { accepted: true, duplicate: false, queuedAt: record.queuedAt };
     });
   }
@@ -99,10 +116,17 @@ export class SocialMessageInbox {
     await this.init();
     nonEmpty(recipientId, 'recipientId');
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500 || !Number.isSafeInteger(after) || after < 0) throw new RangeError('invalid inbox query limits');
-    await this.#mutate(() => ({ accepted: true }));
-    return this.#records.filter(r => r.envelope.recipientId === recipientId && r.queuedAt > after)
-      .sort((a, b) => a.queuedAt - b.queuedAt || a.queueId.localeCompare(b.queueId))
-      .slice(0, limit).map(r => Object.freeze({ queueId: r.queueId, queuedAt: r.queuedAt, envelope: structuredClone(r.envelope) }));
+    // Reads must not rewrite the whole store file (M3 write amplification):
+    // prune expiry in memory under the same chain that serializes mutations,
+    // and let the next real mutation persist the pruned state.
+    const task = this.#writeChain.then(async () => {
+      await this.#prune();
+      return this.#records.filter(r => r.envelope.recipientId === recipientId && r.queuedAt > after)
+        .sort((a, b) => a.queuedAt - b.queuedAt || a.queueId.localeCompare(b.queueId))
+        .slice(0, limit).map(r => Object.freeze({ queueId: r.queueId, queuedAt: r.queuedAt, envelope: structuredClone(r.envelope) }));
+    });
+    this.#writeChain = task.catch(() => {});
+    return task;
   }
 
   async acknowledge(recipientId, queueIds) {
@@ -112,14 +136,18 @@ export class SocialMessageInbox {
     return this.#mutate(() => {
       const ids = new Set(queueIds);
       const before = this.#records.length;
-      this.#records = this.#records.filter(r => !(r.envelope.recipientId === recipientId && ids.has(r.queueId)));
+      this.#records = this.#records.filter(r => {
+        const remove = r.envelope.recipientId === recipientId && ids.has(r.queueId);
+        if (remove) this.#unindexRecord(r);
+        return !remove;
+      });
       return { acknowledged: before - this.#records.length };
     });
   }
 
   async stats() {
     await this.init();
-    return Object.freeze({ messages: this.#records.length, recipients: new Set(this.#records.map(r => r.envelope.recipientId)).size, bytes: this.#serializedBytes() });
+    return Object.freeze({ messages: this.#records.length, recipients: this.#recipientCounts.size, bytes: this.#serializedBytes() });
   }
 
   #mutate(operation) {
@@ -135,10 +163,30 @@ export class SocialMessageInbox {
 
   async #prune() {
     const cutoff = this.now() - this.ttlMs;
-    this.#records = this.#records.filter(r => r.queuedAt >= cutoff && r.envelope.createdAt >= cutoff);
+    this.#records = this.#records.filter(r => {
+      const keep = r.queuedAt >= cutoff && r.envelope.createdAt >= cutoff;
+      if (!keep) this.#unindexRecord(r);
+      return keep;
+    });
   }
   async #pruneAndPersist() { await this.#prune(); await this.#persist(); }
-  #serializedBytes() { return Buffer.byteLength(JSON.stringify({ schema: 1, records: this.#records }), 'utf8'); }
+  #indexRecord(record, recordBytes = Buffer.byteLength(JSON.stringify(record), 'utf8')) {
+    this.#recordBytes.set(record.queueId, recordBytes);
+    this.#recordsBytesTotal += recordBytes;
+    this.#recipientCounts.set(record.envelope.recipientId, (this.#recipientCounts.get(record.envelope.recipientId) ?? 0) + 1);
+    this.#envelopeKeys.add(`${record.envelope.senderId}\0${record.envelope.id}`);
+  }
+  #unindexRecord(record) {
+    this.#recordsBytesTotal -= this.#recordBytes.get(record.queueId) ?? 0;
+    this.#recordBytes.delete(record.queueId);
+    const remaining = (this.#recipientCounts.get(record.envelope.recipientId) ?? 1) - 1;
+    if (remaining <= 0) this.#recipientCounts.delete(record.envelope.recipientId);
+    else this.#recipientCounts.set(record.envelope.recipientId, remaining);
+    this.#envelopeKeys.delete(`${record.envelope.senderId}\0${record.envelope.id}`);
+  }
+  #serializedBytes() {
+    return EMPTY_STORE_BYTES + this.#recordsBytesTotal + Math.max(0, this.#records.length - 1);
+  }
   async #persist() {
     const temp = `${this.filePath}.${randomBytes(8).toString('hex')}.tmp`;
     await writeFile(temp, JSON.stringify({ schema: 1, records: this.#records }), { mode: 0o600, flag: 'wx' });

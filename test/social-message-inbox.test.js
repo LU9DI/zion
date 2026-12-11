@@ -76,3 +76,27 @@ test('expired records are pruned on restart rather than poisoning the whole inbo
   const restarted = new SocialMessageInbox({ filePath: f.filePath, now: () => now, ttlMs: 100 });
   assert.equal((await restarted.list('bob')).length, 0);
 });
+
+test('M3: list does not rewrite the store file and byte accounting matches the persisted size', async t => {
+  const { stat } = await import('node:fs/promises');
+  let now = 1_000;
+  const f = await fixture({ now: () => now, ttlMs: 10_000 });
+  t.after(() => rm(f.dir, { recursive: true, force: true }));
+  await f.inbox.enqueue(envelope('one'));
+  await f.inbox.enqueue(envelope('two', 'carol'));
+  const stats = await f.inbox.stats();
+  assert.equal(stats.bytes, (await stat(f.filePath)).size, 'incremental accounting must equal serialized size');
+  assert.equal(stats.recipients, 2);
+  const before = await stat(f.filePath);
+  now = 2_000;
+  assert.equal((await f.inbox.list('bob')).length, 1);
+  assert.equal((await f.inbox.list('carol')).length, 1);
+  const after = await stat(f.filePath);
+  assert.equal(after.mtimeMs, before.mtimeMs, 'list must not persist');
+  assert.equal(after.size, before.size);
+  // Duplicate and quota accounting stay correct after acknowledgement frees space.
+  const [entry] = await f.inbox.list('bob');
+  await f.inbox.acknowledge('bob', [entry.queueId]);
+  assert.equal((await f.inbox.stats()).bytes, (await stat(f.filePath)).size);
+  assert.equal((await f.inbox.enqueue(envelope('one'))).duplicate, false, 'acknowledged envelope can be queued again');
+});
