@@ -9,6 +9,13 @@ const fail = (code, message) => Object.assign(new Error(message), { code });
 const canonical = state => JSON.stringify({ schemaVersion: state.schemaVersion, revision: state.revision, keys: state.keys, events: state.events });
 // Bounded, closed persisted shape (AUDIT_CURRENT_ZION P2-17).
 const MAX_STATE_BYTES = 16 * 1024 * 1024;
+// Largest millisecond value Date can represent; beyond it toISOString()
+// throws RangeError instead of stamping the event.
+const MAX_DATE_MS = 8_640_000_000_000_000;
+const eventTimestamp = now => {
+  if (!Number.isSafeInteger(now) || now < 0 || now > MAX_DATE_MS) throw new TypeError('Invalid event timestamp');
+  return new Date(now).toISOString();
+};
 const MAX_LOCK_BYTES = 4096;
 const LOCK_TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
@@ -125,6 +132,14 @@ export class NotificationRecoveryTrustRegistry {
     if (stat.size > MAX_STATE_BYTES) throw fail('NOTIFICATION_TRUST_REGISTRY_CORRUPT', 'Trust registry exceeds size limit');
     let state;
     try { state = JSON.parse(readBoundedFileSync(this.statePath, MAX_STATE_BYTES).toString('utf8')); } catch { throw fail('NOTIFICATION_TRUST_REGISTRY_CORRUPT', 'Trust registry JSON is invalid'); }
+    return this.#validateState(state);
+  }
+
+  // One closed schema for both directions: #save reuses this exact validator
+  // so a mutation (revision overflow, key/event ceiling, oversized snapshot)
+  // fails at the write instead of persisting a registry the next restart
+  // would refuse as corrupt, bricking trust/revocation.
+  #validateState(state) {
     if (!exactFields(state, ['schemaVersion', 'revision', 'keys', 'events', 'stateSha256']) || state.schemaVersion !== 1 || !Number.isSafeInteger(state.revision) || state.revision < 0 || !state.keys || typeof state.keys !== 'object' || Array.isArray(state.keys) || Object.keys(state.keys).length > 100_000 || !Array.isArray(state.events) || state.events.length > 100_000 || !/^[a-f0-9]{64}$/.test(state.stateSha256 ?? '')) throw fail('NOTIFICATION_TRUST_REGISTRY_CORRUPT', 'Trust registry schema is invalid');
     if (sha256(canonical(state)) !== state.stateSha256) throw fail('NOTIFICATION_TRUST_REGISTRY_INTEGRITY_FAILURE', 'Trust registry digest mismatch');
     this.#validateEventChain(state.events);
@@ -145,15 +160,23 @@ export class NotificationRecoveryTrustRegistry {
   }
 
   #save(next) {
+    // Mirror the load schema (and its size bound) on write, before touching
+    // disk: throwing here leaves the previous snapshot byte-identical.
+    next.stateSha256 = sha256(canonical(next));
+    try { this.#validateState(next); }
+    catch { throw fail('NOTIFICATION_TRUST_REGISTRY_WRITE_VALIDATION', 'Refusing to persist trust registry state its restart load would reject'); }
+    const serialized = `${JSON.stringify(next, null, 2)}\n`;
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_STATE_BYTES) {
+      throw fail('NOTIFICATION_TRUST_REGISTRY_WRITE_VALIDATION', 'Refusing to persist oversized trust registry state its restart load would reject');
+    }
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const dirStat = lstatSync(this.directory);
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) throw fail('NOTIFICATION_TRUST_REGISTRY_UNSAFE_DIRECTORY', 'Trust registry directory must be a real directory');
-    next.stateSha256 = sha256(canonical(next));
     const temp = `${this.statePath}.${randomUUID()}.tmp`;
     let fd;
     try {
       fd = openSync(temp, 'wx', 0o600);
-      writeFileSync(fd, `${JSON.stringify(next, null, 2)}\n`, 'utf8'); fsyncSync(fd); closeSync(fd); fd = undefined;
+      writeFileSync(fd, serialized, 'utf8'); fsyncSync(fd); closeSync(fd); fd = undefined;
       renameSync(temp, this.statePath);
       syncDirectory(this.directory);
       this.state = next;
@@ -170,7 +193,7 @@ export class NotificationRecoveryTrustRegistry {
     if (!KEY_ID_RE.test(keyId ?? '')) throw new TypeError('Invalid key ID');
     if (typeof actor !== 'string' || !actor.trim() || actor.length > 200) throw new TypeError('Trust registry actor is required');
     if (typeof reason !== 'string' || reason.trim().length < 8 || reason.length > 1000) throw new TypeError('A trust reason of 8–1000 characters is required');
-    if (!Number.isSafeInteger(now) || now < 0) throw new TypeError('Invalid event timestamp');
+    const at = eventTimestamp(now);
     if (!Array.isArray(permissions) || permissions.length === 0 || permissions.some(p => p !== 'sign_recovery_decision')) throw new TypeError('Unsupported trust permission');
     const normalizedKey = validatePublicKey(publicKey);
     return this.#withLock(() => {
@@ -180,8 +203,8 @@ export class NotificationRecoveryTrustRegistry {
     if (previous) throw fail('NOTIFICATION_TRUST_REGISTRY_KEY_EXISTS', 'Key ID is already trusted');
     const next = structuredClone(this.state);
     next.revision++;
-    next.keys[keyId] = { publicKey: normalizedKey, revoked: false, permissions: [...new Set(permissions)], trustedAt: new Date(now).toISOString(), trustedBy: actor.trim() };
-    this.#appendEvent(next, { revision: next.revision, type: 'key-trusted', keyId, actor: actor.trim(), reason: reason.trim(), at: new Date(now).toISOString() });
+    next.keys[keyId] = { publicKey: normalizedKey, revoked: false, permissions: [...new Set(permissions)], trustedAt: at, trustedBy: actor.trim() };
+    this.#appendEvent(next, { revision: next.revision, type: 'key-trusted', keyId, actor: actor.trim(), reason: reason.trim(), at });
     this.#save(next);
     return this.getKey(keyId);
     });
@@ -191,15 +214,15 @@ export class NotificationRecoveryTrustRegistry {
     if (!KEY_ID_RE.test(keyId ?? '')) throw new TypeError('Invalid key ID');
     if (typeof actor !== 'string' || !actor.trim() || actor.length > 200) throw new TypeError('Trust registry actor is required');
     if (typeof reason !== 'string' || reason.trim().length < 8 || reason.length > 1000) throw new TypeError('A revocation reason of 8–1000 characters is required');
-    if (!Number.isSafeInteger(now) || now < 0) throw new TypeError('Invalid event timestamp');
+    const at = eventTimestamp(now);
     return this.#withLock(() => {
     const entry = this.state.keys[keyId];
     if (!entry) throw fail('NOTIFICATION_TRUST_REGISTRY_KEY_NOT_FOUND', 'Key ID is not registered');
     if (entry.revoked) return this.getKey(keyId);
     const next = structuredClone(this.state);
     next.revision++;
-    next.keys[keyId] = { ...entry, revoked: true, revokedAt: new Date(now).toISOString(), revokedBy: actor.trim() };
-    this.#appendEvent(next, { revision: next.revision, type: 'key-revoked', keyId, actor: actor.trim(), reason: reason.trim(), at: new Date(now).toISOString() });
+    next.keys[keyId] = { ...entry, revoked: true, revokedAt: at, revokedBy: actor.trim() };
+    this.#appendEvent(next, { revision: next.revision, type: 'key-revoked', keyId, actor: actor.trim(), reason: reason.trim(), at });
     this.#save(next);
     return this.getKey(keyId);
     });

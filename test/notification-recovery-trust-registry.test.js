@@ -133,3 +133,52 @@ test('malformed or oversized trust registry lock is not stolen', () => {
     assert.equal(readFileSync(`${registryPath}.lock`, 'utf8'), lock);
   }
 });
+
+test('bad clock fails closed on trust/revoke instead of RangeError or a bricked registry', () => {
+  const { registry, registryPath, publicKey } = setup();
+  const before = readFileSync(registryPath, 'utf8');
+  // Beyond the representable Date range, toISOString() used to throw an
+  // untyped RangeError from inside the lock; fractional/negative/NaN clocks
+  // must keep failing as the typed validation error, writing nothing.
+  for (const badNow of [-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER, 8_640_000_000_000_001]) {
+    assert.throws(() => registry.trustKey({ keyId: 'bad-clock-key', publicKey,
+      actor: 'security-admin:test', reason: 'Bad clock must not persist.', now: badNow }),
+    error => error instanceof TypeError && /Invalid event timestamp/.test(error.message));
+    assert.throws(() => registry.revokeKey({ keyId, actor: 'security-admin:test',
+      reason: 'Bad clock must not revoke.', now: badNow }), /Invalid event timestamp/);
+    assert.equal(readFileSync(registryPath, 'utf8'), before);
+  }
+  const reopened = new NotificationRecoveryTrustRegistry({ statePath: registryPath });
+  assert.equal(reopened.getPublicKey(keyId), publicKey);
+  assert.equal(reopened.isRevoked(keyId), false);
+});
+
+test('write mirrors the load schema: revision overflow and event ceiling cannot brick restart', () => {
+  const root = mkdtempSync(join(tmpdir(), 'zion-trust-write-validation-'));
+  const publicKey = generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' });
+  const writeState = (name, state) => {
+    const statePath = join(root, name);
+    const canonicalState = JSON.stringify({ schemaVersion: state.schemaVersion,
+      revision: state.revision, keys: state.keys, events: state.events });
+    writeFileSync(statePath, JSON.stringify({ ...state,
+      stateSha256: createHash('sha256').update(canonicalState).digest('hex') }));
+    return statePath;
+  };
+  // revision++ past MAX_SAFE_INTEGER and the 100_001st event both used to
+  // persist a snapshot the next load refused as corrupt, forever.
+  for (const [name, state] of [
+    ['overflow.json', { schemaVersion: 1, revision: Number.MAX_SAFE_INTEGER, keys: {}, events: [] }],
+    ['ceiling.json', { schemaVersion: 1, revision: 0, keys: {},
+      events: Array.from({ length: 100_000 }, () => ({})) }],
+  ]) {
+    const statePath = writeState(name, state);
+    const before = readFileSync(statePath, 'utf8');
+    const registry = new NotificationRecoveryTrustRegistry({ statePath });
+    assert.throws(() => registry.trustKey({ keyId: 'ceiling-key', publicKey,
+      actor: 'security-admin:test', reason: 'Ceiling must fail at write.', now }),
+    error => error.code === 'NOTIFICATION_TRUST_REGISTRY_WRITE_VALIDATION');
+    assert.equal(readFileSync(statePath, 'utf8'), before);
+    // Previous snapshot still loads: the registry is not bricked.
+    assert.equal(new NotificationRecoveryTrustRegistry({ statePath }).revision, state.revision);
+  }
+});
