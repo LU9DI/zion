@@ -7,7 +7,7 @@ This release repairs gaps found during continuity auditing of the v0.33.31 packa
 ## Evidence basis
 
 - Base source tree: `zion_work_03331` / release `v0.33.31`.
-- Restored audit files: `AUDIT_V0.33.20.md` and `AUDIT_V0.33.30.md`, copied from the preserved local evidence directory.
+- Restored audit files: `../auditorias/AUDIT_V0.33.20.md` and `../auditorias/AUDIT_V0.33.30.md`, copied from the preserved local evidence directory.
 - Changelog additions for v0.33.25–v0.33.31 are summaries derived from preserved audit reports and package artifacts, not a reconstruction of deleted chat messages.
 - Previous ZIPs and available `.sha256` files are retained in the preservation bundle.
 
