@@ -219,3 +219,29 @@ test('persistent peer abuse guard fails closed on corrupt accounting state', asy
   await assert.rejects(guard.init(), /refusing admission/);
   assert.equal((await guard.reserve(id(), 10)).reason, 'guard-not-initialized');
 });
+
+test('persistent peer abuse guard refuses to persist state its restart would reject', async t => {
+  const { mkdtemp, rm, readdir } = await import('node:fs/promises');
+  const os = await import('node:os'); const path = await import('node:path');
+  const root = await mkdtemp(path.join(os.tmpdir(), 'rea-fair-share-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const peer = id();
+  // Clock before the epoch: day and reservation expiry would be negative,
+  // which the load schema rejects as corrupt. The write must fail instead
+  // of bricking admission on the next restart.
+  const preEpoch = await new PersistentPeerAbuseGuard(root, { now: () => -86_400_000 }).init();
+  await assert.rejects(preEpoch.reserve(peer, 10), /Refusing to persist invalid peer abuse state/);
+  // Clock so far ahead that now + reservationTtlMs leaves the safe-integer
+  // range: same refusal, still nothing persisted.
+  const farFuture = await new PersistentPeerAbuseGuard(root, { now: () => Number.MAX_SAFE_INTEGER }).init();
+  await assert.rejects(farFuture.reserve(peer, 10), /Refusing to persist invalid peer abuse state/);
+  assert.deepEqual(await readdir(root), []);
+  // A sane clock afterwards starts clean: the refused writes left no
+  // corrupt snapshot behind.
+  const sane = await new PersistentPeerAbuseGuard(root, { maxDailyBytesPerPeer: 100 }).init();
+  const reservation = await sane.reserve(peer, 10);
+  assert.equal(reservation.ok, true);
+  assert.equal(await reservation.commit(), true);
+  const restarted = await new PersistentPeerAbuseGuard(root, { maxDailyBytesPerPeer: 100 }).init();
+  assert.equal((await restarted.reserve(peer, 95)).reason, 'peer-daily-byte-limit');
+});

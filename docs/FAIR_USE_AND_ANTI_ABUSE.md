@@ -32,7 +32,7 @@ const service = new PeerStorageService({ identity, store, abuseGuard });
 
 ## Persistent per-peer accounting
 
-For storage nodes that need usage counters to survive restarts, use `PersistentPeerAbuseGuard`. Call `await guard.init()` before accepting traffic, then pass it as `abuseGuard` to `PeerStorageService`. It serializes state updates with a local filesystem lock, atomically replaces a private JSON state file, persists daily request counts and committed bytes, and stores expiring reservations so a crashed process cannot hold concurrency forever. Corrupt state and lock timeouts fail closed.
+For storage nodes that need usage counters to survive restarts, use `PersistentPeerAbuseGuard`. Call `await guard.init()` before accepting traffic, then pass it as `abuseGuard` to `PeerStorageService`. It serializes state updates with a local filesystem lock, atomically replaces a private JSON state file, persists daily request counts and committed bytes, and stores expiring reservations so a crashed process cannot hold concurrency forever. Corrupt state and lock timeouts fail closed. Writes are validated against the same closed schema the restart load enforces (including the 64 MiB bound), so a bad clock or counter can fail the write but cannot persist a snapshot the next restart would refuse as corrupt.
 
 ```js
 import { PersistentPeerAbuseGuard } from './fair-share-policy.js';

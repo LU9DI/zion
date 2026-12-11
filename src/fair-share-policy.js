@@ -109,6 +109,31 @@ export class PeerAbuseGuard {
 }
 
 
+// One closed schema for both directions (AUDIT_CURRENT_ZION P2-17):
+// #writeState must never persist a snapshot #readState would reject as
+// corrupt on restart, or one bad write (e.g. a clock before the epoch or
+// far enough ahead that a reservation expiry leaves the safe-integer
+// range) bricks admission instead of failing at the write.
+const MAX_PEER_ABUSE_STATE_BYTES = 64 * 1024 * 1024;
+function validPeerAbuseState(state) {
+  const exact = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === fields.length && fields.every(f => Object.hasOwn(value, f));
+  if (!exact(state, ['schema', 'peers']) || state.schema !== 1 || !state.peers ||
+      typeof state.peers !== 'object' || Array.isArray(state.peers) ||
+      Object.keys(state.peers).length > 1_000_000) return false;
+  for (const [id, peer] of Object.entries(state.peers)) {
+    if (!NODE_ID.test(id) || !exact(peer, ['day', 'bytes', 'requests', 'reservations']) ||
+      !Number.isSafeInteger(peer.day) || peer.day < 0 || !Number.isSafeInteger(peer.bytes) || peer.bytes < 0 ||
+      !Number.isSafeInteger(peer.requests) || peer.requests < 0 || !Array.isArray(peer.reservations) ||
+      peer.reservations.length > 10_000) return false;
+    for (const r of peer.reservations) {
+      if (!exact(r, ['id', 'bytes', 'expiresAt']) || typeof r.id !== 'string' || !RESERVATION_ID.test(r.id) ||
+        !Number.isSafeInteger(r.bytes) || r.bytes < 1 || !Number.isSafeInteger(r.expiresAt) || r.expiresAt < 0) return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Persistent, cross-process peer admission guard. Daily counters survive restarts;
  * reservations have leases so a crashed process cannot hold capacity forever.
@@ -140,20 +165,10 @@ export class PersistentPeerAbuseGuard {
     try {
       // Bounded, closed persisted shape (AUDIT_CURRENT_ZION P2-17).
       const st = await lstat(this.statePath);
-      if (!st.isFile() || st.isSymbolicLink() || st.size > 64 * 1024 * 1024) throw new Error('Invalid peer abuse state file');
-      const raw = (await readBoundedFile(this.statePath, 64 * 1024 * 1024)).toString('utf8');
+      if (!st.isFile() || st.isSymbolicLink() || st.size > MAX_PEER_ABUSE_STATE_BYTES) throw new Error('Invalid peer abuse state file');
+      const raw = (await readBoundedFile(this.statePath, MAX_PEER_ABUSE_STATE_BYTES)).toString('utf8');
       const state = JSON.parse(raw);
-      const exact = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
-        Object.keys(value).length === fields.length && fields.every(f => Object.hasOwn(value, f));
-      if (!exact(state, ['schema', 'peers']) || state.schema !== 1 || !state.peers || typeof state.peers !== 'object' || Array.isArray(state.peers) ||
-          Object.keys(state.peers).length > 1_000_000) throw new Error('Invalid peer abuse state schema');
-      for (const [id, peer] of Object.entries(state.peers)) {
-        if (!NODE_ID.test(id) || !exact(peer, ['day', 'bytes', 'requests', 'reservations']) ||
-          !Number.isSafeInteger(peer.day) || peer.day < 0 || !Number.isSafeInteger(peer.bytes) || peer.bytes < 0 ||
-          !Number.isSafeInteger(peer.requests) || peer.requests < 0 || !Array.isArray(peer.reservations) ||
-          peer.reservations.length > 10_000) throw new Error('Invalid peer abuse state entry');
-        for (const r of peer.reservations) if (!exact(r, ['id', 'bytes', 'expiresAt']) || !RESERVATION_ID.test(r.id ?? '') || !Number.isSafeInteger(r.bytes) || r.bytes < 1 || !Number.isSafeInteger(r.expiresAt) || r.expiresAt < 0) throw new Error('Invalid peer abuse reservation');
-      }
+      if (!validPeerAbuseState(state)) throw new Error('Invalid peer abuse state schema');
       return state;
     } catch (e) {
       if (e.code === 'ENOENT') return { schema: 1, peers: {} };
@@ -161,9 +176,16 @@ export class PersistentPeerAbuseGuard {
     }
   }
   async #writeState(state) {
+    // Fail at the write, leaving the previous snapshot untouched, rather
+    // than persisting state the next restart would refuse as corrupt.
+    if (!validPeerAbuseState(state)) throw new Error('Refusing to persist invalid peer abuse state');
+    const serialized = JSON.stringify(state);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_PEER_ABUSE_STATE_BYTES) {
+      throw new Error('Refusing to persist oversized peer abuse state');
+    }
     const tmp = path.join(this.root, `.peer-abuse-${randomBytes(12).toString('hex')}.tmp`);
     const handle = await open(tmp, 'wx', 0o600);
-    try { await handle.writeFile(JSON.stringify(state)); await handle.sync(); } finally { await handle.close(); }
+    try { await handle.writeFile(serialized); await handle.sync(); } finally { await handle.close(); }
     try { await rename(tmp, this.statePath); }
     catch (e) { await unlink(tmp).catch(() => {}); throw e; }
   }
