@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSocialIdentityRegistration, SocialIdentityDirectory, verifySocialIdentityRegistration } from '../src/social-identity-directory.js';
@@ -94,4 +94,31 @@ test('M3: list pages through the maintained sorted index in identity order', asy
   const page3 = await directory.list({ limit: 2, after: page2[1].identityId });
   assert.deepEqual([...page1, ...page2, ...page3].map(p => p.identityId), expected.map(p => p.identityId));
   assert.deepEqual(await directory.list({ limit: 5, after: expected[4].identityId }), []);
+});
+
+test('write ceiling mirrors load: registration past maxFileBytes is rejected without bricking restart', async t => {
+  // One stored profile serializes to roughly 550 bytes, so a 1024-byte
+  // ceiling admits the first registration and must refuse the second
+  // instead of persisting a file init() would reject on restart.
+  const { dir, directory } = await fixture(t, { maxFileBytes: 1024, maxProfiles: 100 });
+  const alice = registration('alice_1', generateSocialIdentityKeys());
+  assert.equal((await directory.register(alice)).created, true);
+  const bob = registration('bob_22', generateSocialIdentityKeys());
+  await assert.rejects(directory.register(bob), error => error.code === 'DIRECTORY_STORAGE_CAPACITY');
+  // The rejected profile is rolled back in memory, not just left off disk.
+  assert.equal((await directory.stats()).profiles, 1);
+  assert.equal(await directory.getByUsername('bob_22'), null);
+  assert.equal(await directory.getById(bob.identityId), null);
+  const path = join(dir, 'profiles.json');
+  assert.ok((await stat(path)).size <= 1024);
+  assert.deepEqual(await readdir(dir), ['profiles.json']);
+  // Idempotent re-registration still fits and succeeds at the ceiling.
+  assert.equal((await directory.register(alice)).created, false);
+  const reopened = new SocialIdentityDirectory({ filePath: path, maxFileBytes: 1024, maxProfiles: 100 });
+  assert.equal((await reopened.stats()).profiles, 1);
+  assert.equal((await reopened.getByUsername('alice_1')).identityId, alice.identityId);
+  // Raising the ceiling together with capacity admits the same profile.
+  const raised = new SocialIdentityDirectory({ filePath: path, maxFileBytes: 64 * 1024, maxProfiles: 100 });
+  assert.equal((await raised.register(bob)).created, true);
+  assert.equal((await raised.stats()).profiles, 2);
 });
