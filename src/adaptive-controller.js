@@ -19,7 +19,7 @@ export class AdaptiveResourceController {
     this.minResumeIntervalMs = minResumeIntervalMs;
     if (pauseStatePath !== null && (typeof pauseStatePath !== 'string' || pauseStatePath.trim() === '')) throw new TypeError('pauseStatePath must be a non-empty path or null');
     this.now = now;
-    this.pauseStateStore = pauseStatePath === null ? null : new PauseStateStore({ filePath: pauseStatePath });
+    this.pauseStateStore = pauseStatePath === null ? null : new PauseStateStore({ filePath: pauseStatePath, now });
     this.healthyStreak = 0;
     this.operatorPaused = false;
     this.pauseReason = 'operator-pause';
