@@ -69,3 +69,21 @@ Medição honesta: nenhum benchmark de vazão foi executado nesta rodada; o
 ganho esperado é qualitativo (paralelismo entre peers), sem número
 afirmado. Os testes provam correção (ordem, retentativa, cancelamento,
 integridade por SHA-256), não velocidade.
+
+## Alinhamento com a visão consolidada
+
+Na visão do usuário, Zion é a **rede** (HPSI=dados, AEGIS=privacidade,
+AURIX=inteligência), sem unificação prematura de arquitetura entre os
+projetos. Princípios comuns: verificação em vez de confiança cega,
+integridade/proveniência, independência entre execução e validação e
+resistência a falhas. Distinção obrigatória entre ideia, arquitetura,
+protótipo e capacidade comprovada.
+
+Esta rodada fica no nível de capacidade comprovada por testes para um
+componente de rede/armazenamento: o chunk só é aceito após reverificação
+do SHA-256 contra o `chunkId` (verificação, não confiança no peer), peer
+que falha ou mente é pulado só naquele chunk (resistência a falhas) e o
+trabalho em voo é limitado pelos limites do serviço (controle de
+capacidade). Não prova recuperação segura contra rollback nem integridade
+operacional de ponta a ponta — desafios centrais do Zion que seguem nas
+stacks draft de admission/revogação e nos gates do README.
