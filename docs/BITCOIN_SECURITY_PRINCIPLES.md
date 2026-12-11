@@ -22,7 +22,7 @@ REA Cloud borrows security principles from Bitcoin's peer-to-peer design, not Bi
 
 ## Security caveats
 
-Ed25519 identity keys are generated in memory by the current helper; secure persistence, rotation, revocation, trust-on-first-use, and identity recovery are not implemented. ReplayGuard is bounded in-memory state and must be integrated after signature validation; it is not durable across restarts. Canonical serialization is internal to this protocol version and requires test vectors before interoperability. Do not expose this prototype to untrusted public peers yet.
+Ed25519 identity keys are generated in memory by the current helper; secure persistence, rotation, revocation, trust-on-first-use, and identity recovery are not implemented. ReplayGuard is bounded in-memory state and must be integrated after signature validation; it is not durable across restarts. Canonical serialization is internal to this protocol version; public test vectors for the peer message envelope v1 now live in `docs/PEER_MESSAGE_TEST_VECTORS_V1.md` and `docs/peer-message-v1-test-vectors.json`, but other envelopes (for example social messages) still require their own vectors before interoperability. Do not expose this prototype to untrusted public peers yet.
 
 ## Signed manifests (REA-specific adaptation)
 

@@ -1,0 +1,77 @@
+{
+  "description": "Zion peer message envelope v1 canonical-serialization test vectors. The Ed25519 seed below is a public test-only value; never use it as a real identity.",
+  "version": 1,
+  "identity": {
+    "seedHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=\n-----END PUBLIC KEY-----\n",
+    "nodeId": "a050837d85070582ccf7394b0988847cc312cb88259b894899f6f239cf1791a5"
+  },
+  "vectors": [
+    {
+      "name": "basic",
+      "timestamp": 1765440000000,
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "payload": {
+        "type": "PING",
+        "seq": 1
+      },
+      "canonicalBody": "{\"nodeId\":\"a050837d85070582ccf7394b0988847cc312cb88259b894899f6f239cf1791a5\",\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"payload\":{\"seq\":1,\"type\":\"PING\"},\"timestamp\":1765440000000,\"version\":1}",
+      "canonicalBodySha256": "a58c4570f9f9a37dc4451030c517666eeb1831341195f0291f3e4b80351523f7",
+      "signature": "FRaUxvOz1LWcgAMlNbQ1GIGcbUzOuiovi5WC3X7wXUYpu/O49sDQqndosGd/R7P+mPyYjGA/oA+MlM9bB3H+DQ=="
+    },
+    {
+      "name": "nested-unicode-escapes",
+      "timestamp": 1765440001000,
+      "nonce": "101112131415161718191a1b1c1d1e1f",
+      "payload": {
+        "z": [
+          3,
+          2,
+          1
+        ],
+        "a": {
+          "b": true,
+          "c": null
+        },
+        "text": "olá \"zion\" \\ \n çãõ 🚀",
+        "empty": "",
+        "emptyObj": {},
+        "emptyArr": []
+      },
+      "canonicalBody": "{\"nodeId\":\"a050837d85070582ccf7394b0988847cc312cb88259b894899f6f239cf1791a5\",\"nonce\":\"101112131415161718191a1b1c1d1e1f\",\"payload\":{\"a\":{\"b\":true,\"c\":null},\"empty\":\"\",\"emptyArr\":[],\"emptyObj\":{},\"text\":\"olá \\\"zion\\\" \\\\ \\n çãõ 🚀\",\"z\":[3,2,1]},\"timestamp\":1765440001000,\"version\":1}",
+      "canonicalBodySha256": "07b41784ac8d2ae3d72b4372664290c233e82444b8b8de4505ede324e4414646",
+      "signature": "h2/+UeALUnPfn52t0p/ywU9mj9s2I60fE7B3rQgeNupZlL/S89BfesNsBzX919nFBA8om5PJz6hL91vDB/xBAA=="
+    },
+    {
+      "name": "numbers",
+      "timestamp": 1765440002000,
+      "nonce": "202122232425262728292a2b2c2d2e2f",
+      "payload": {
+        "int": 9007199254740991,
+        "neg": -42,
+        "frac": 0.1,
+        "exp": 1e+21,
+        "small": 1e-7,
+        "zero": 0
+      },
+      "canonicalBody": "{\"nodeId\":\"a050837d85070582ccf7394b0988847cc312cb88259b894899f6f239cf1791a5\",\"nonce\":\"202122232425262728292a2b2c2d2e2f\",\"payload\":{\"exp\":1e+21,\"frac\":0.1,\"int\":9007199254740991,\"neg\":-42,\"small\":1e-7,\"zero\":0},\"timestamp\":1765440002000,\"version\":1}",
+      "canonicalBodySha256": "e22c3fa33702c15cb10c321f95f9120b32c3979bd4b7f84413d825025347a4a3",
+      "signature": "wamTPr0DcDLyivNBmraN4AADXfOD50gg7BFV9KPvaSLunsjQaexGMg/dVXb9GDZhhfrJdDjhbw3Jxcfn208LBw=="
+    },
+    {
+      "name": "key-ordering",
+      "timestamp": 1765440003000,
+      "nonce": "303132333435363738393a3b3c3d3e3f",
+      "payload": {
+        "2": 5,
+        "10": 4,
+        "á": 1,
+        "a": 2,
+        "Z": 3
+      },
+      "canonicalBody": "{\"nodeId\":\"a050837d85070582ccf7394b0988847cc312cb88259b894899f6f239cf1791a5\",\"nonce\":\"303132333435363738393a3b3c3d3e3f\",\"payload\":{\"10\":4,\"2\":5,\"Z\":3,\"a\":2,\"á\":1},\"timestamp\":1765440003000,\"version\":1}",
+      "canonicalBodySha256": "d0b8db864753b50415a5ea3fa623d34e822d7079dfe3f81a18fcffa96de48b91",
+      "signature": "e+Vdh/t+vsmjfNGpFMl1DgwtmJWXX8LI5vZwWX7YczamzalTO4/3xK7HOMnFbW3kbX3zbIkGWvbswlxXKOw8Cg=="
+    }
+  ]
+}
