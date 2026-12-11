@@ -494,3 +494,35 @@ test('persisted notification state is a bounded closed v1 shape', async () => {
     assert.equal(readFileSync(statePath, 'utf8'), good);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('bad clock cannot brick the outbox: write mirrors the load timestamp schema', async () => {
+  const { readFileSync, existsSync } = await import('node:fs');
+  let clock = 'not-a-date';
+  const f = fixture({ now: () => clock });
+  const statePath = join(f.dir, 'notifications.json');
+  try {
+    await assert.rejects(
+      f.store.enqueue({ ownerIdentityId: 'alice', event: event() }),
+      /Invalid timestamp/);
+    assert.equal(existsSync(statePath), false, 'rejected write must not create canonical state');
+
+    clock = '2026-12-11T15:00:00.000Z';
+    const created = await f.store.enqueue({ ownerIdentityId: 'alice', event: event() });
+    const canonical = readFileSync(statePath, 'utf8');
+
+    for (const badClock of ['not-a-date', 42, '', 'x'.repeat(65)]) {
+      clock = badClock;
+      await assert.rejects(f.store.markViewed('alice', created.notification.id), /Invalid timestamp/);
+      await assert.rejects(
+        f.store.enqueue({ ownerIdentityId: 'alice', event: event(), eventKey: 'later' }),
+        /Invalid timestamp/);
+      assert.equal(readFileSync(statePath, 'utf8'), canonical,
+        'bad-clock mutation must leave canonical bytes untouched');
+    }
+
+    const reopened = new InactivityNotificationStore({ statePath });
+    const listed = await reopened.list('alice');
+    assert.equal(listed.length, 1, 'restart must load the last good snapshot');
+    assert.equal(listed[0].viewedAt, null);
+  } finally { f.close(); }
+});
