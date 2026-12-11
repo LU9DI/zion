@@ -1,24 +1,45 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { readBoundedFile } from './bounded-file-read.js';
 import { dirname, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 const SCHEMA = 1;
 const USERNAME = /^[a-z0-9_]{3,24}$/;
 const MAX_PROOF_AGE_MS = 10 * 60 * 1000;
+// Strict v1 wire conformance (docs/SOCIAL_MESSAGING_PROTOCOL.md steps 1-2,
+// docs/WHITEPAPER.md section 12): closed registration field set, Ed25519
+// signing / X25519 encryption keys only, canonical base64 proof. Bounds
+// match the social envelope verifier: an Ed25519 or X25519 SPKI PEM is
+// ~113 chars and an Ed25519 signature is 64 bytes.
+const MAX_KEY_PEM_CHARS = 512;
+const MAX_PROOF_CHARS = 128;
+const REGISTRATION_FIELDS = ['version', 'username', 'signingPublicKeyPem',
+  'encryptionPublicKeyPem', 'createdAt', 'identityId', 'proof'];
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+function decodeCanonicalProof(value) {
+  if (typeof value !== 'string' || value.length > MAX_PROOF_CHARS) return null;
+  const decoded = Buffer.from(value, 'base64');
+  return decoded.length === 64 && decoded.toString('base64') === value ? decoded : null;
+}
 
 function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (value && typeof value === 'object') return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
   return JSON.stringify(value);
 }
-function publicKeyDer(pem, field) {
-  if (typeof pem !== 'string' || pem.length > 8192) throw new TypeError(`${field} must be a public key PEM`);
-  try { return createPublicKey(pem).export({ type: 'spki', format: 'der' }); }
-  catch { throw new TypeError(`${field} is invalid`); }
+function publicKeyOfType(pem, field, type) {
+  if (typeof pem !== 'string' || pem.length > MAX_KEY_PEM_CHARS) throw new TypeError(`${field} must be a bounded ${type === 'ed25519' ? 'Ed25519' : 'X25519'} public key PEM`);
+  let key;
+  try { key = createPublicKey(pem); } catch { throw new TypeError(`${field} is invalid`); }
+  if (key.asymmetricKeyType !== type) throw new TypeError(`${field} must use ${type === 'ed25519' ? 'Ed25519' : 'X25519'}`);
+  return key;
 }
 function identityId(signingPublicKeyPem) {
-  return `zion:${createHash('sha256').update(publicKeyDer(signingPublicKeyPem, 'signingPublicKeyPem')).digest('hex')}`;
+  const der = publicKeyOfType(signingPublicKeyPem, 'signingPublicKeyPem', 'ed25519').export({ type: 'spki', format: 'der' });
+  return `zion:${createHash('sha256').update(der).digest('hex')}`;
 }
 function registrationPayload({ username, signingPublicKeyPem, encryptionPublicKeyPem, createdAt }) {
   return { version: SCHEMA, username, signingPublicKeyPem, encryptionPublicKeyPem, createdAt };
@@ -31,27 +52,36 @@ function validUsername(username) {
 /** Create a proof-of-possession profile. This proves key control, not a real-world identity. */
 export function createSocialIdentityRegistration({ username, signingPrivateKeyPem, signingPublicKeyPem, encryptionPublicKeyPem, createdAt = Date.now() }) {
   validUsername(username);
-  publicKeyDer(signingPublicKeyPem, 'signingPublicKeyPem');
-  publicKeyDer(encryptionPublicKeyPem, 'encryptionPublicKeyPem');
+  const signingPublicKey = publicKeyOfType(signingPublicKeyPem, 'signingPublicKeyPem', 'ed25519');
+  publicKeyOfType(encryptionPublicKeyPem, 'encryptionPublicKeyPem', 'x25519');
   if (!Number.isSafeInteger(createdAt) || createdAt < 0) throw new TypeError('createdAt must be a non-negative safe integer');
-  const payload = registrationPayload({ username, signingPublicKeyPem, encryptionPublicKeyPem, createdAt });
-  let proof;
-  try { proof = sign(null, Buffer.from(canonical(payload)), createPrivateKey(signingPrivateKeyPem)).toString('base64'); }
+  let signingPrivateKey;
+  try { signingPrivateKey = createPrivateKey(signingPrivateKeyPem); }
   catch { throw new TypeError('signingPrivateKeyPem is invalid'); }
+  // Refuse to mint a registration its own verifier would reject: the
+  // private key must be Ed25519 and match the claimed public key.
+  if (signingPrivateKey.asymmetricKeyType !== 'ed25519' ||
+      !createPublicKey(signingPrivateKey).export({ type: 'spki', format: 'der' })
+        .equals(signingPublicKey.export({ type: 'spki', format: 'der' }))) {
+    throw new TypeError('signingPrivateKeyPem does not match signingPublicKeyPem');
+  }
+  const payload = registrationPayload({ username, signingPublicKeyPem, encryptionPublicKeyPem, createdAt });
+  const proof = sign(null, Buffer.from(canonical(payload)), signingPrivateKey).toString('base64');
   return Object.freeze({ ...payload, identityId: identityId(signingPublicKeyPem), proof });
 }
 
 export function verifySocialIdentityRegistration(registration, { now = Date.now(), maxAgeMs = MAX_PROOF_AGE_MS } = {}) {
   try {
-    if (!registration || typeof registration !== 'object' || Array.isArray(registration) || registration.version !== SCHEMA) return false;
+    if (!exactFields(registration, REGISTRATION_FIELDS) || registration.version !== SCHEMA) return false;
     validUsername(registration.username);
-    publicKeyDer(registration.signingPublicKeyPem, 'signingPublicKeyPem');
-    publicKeyDer(registration.encryptionPublicKeyPem, 'encryptionPublicKeyPem');
+    const signingPublicKey = publicKeyOfType(registration.signingPublicKeyPem, 'signingPublicKeyPem', 'ed25519');
+    publicKeyOfType(registration.encryptionPublicKeyPem, 'encryptionPublicKeyPem', 'x25519');
     if (registration.identityId !== identityId(registration.signingPublicKeyPem)) return false;
-    if (!Number.isSafeInteger(registration.createdAt) || registration.createdAt > now + 30_000 || now - registration.createdAt > maxAgeMs) return false;
-    if (typeof registration.proof !== 'string' || registration.proof.length > 8192) return false;
+    if (!Number.isSafeInteger(registration.createdAt) || registration.createdAt < 0 || registration.createdAt > now + 30_000 || now - registration.createdAt > maxAgeMs) return false;
+    const proof = decodeCanonicalProof(registration.proof);
+    if (!proof) return false;
     const payload = registrationPayload(registration);
-    return verify(null, Buffer.from(canonical(payload)), createPublicKey(registration.signingPublicKeyPem), Buffer.from(registration.proof, 'base64'));
+    return verify(null, Buffer.from(canonical(payload)), signingPublicKey, proof);
   } catch { return false; }
 }
 
@@ -63,33 +93,40 @@ export function verifySocialIdentityRegistration(registration, { now = Date.now(
 export class SocialIdentityDirectory {
   #records = new Map();
   #usernames = new Map();
+  #sortedIds = []; // identityIds in list() order, maintained on insert (M3)
   #loaded = false;
   #writeChain = Promise.resolve();
 
-  constructor({ filePath, now = () => Date.now(), maxProfiles = 100_000 } = {}) {
+  constructor({ filePath, now = () => Date.now(), maxProfiles = 100_000, maxFileBytes = 64 * 1024 * 1024 } = {}) {
     if (typeof filePath !== 'string' || !filePath) throw new TypeError('filePath is required');
-    if (typeof now !== 'function' || !Number.isSafeInteger(maxProfiles) || maxProfiles < 1) throw new TypeError('invalid directory configuration');
+    if (typeof now !== 'function' || !Number.isSafeInteger(maxProfiles) || maxProfiles < 1 || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1024) throw new TypeError('invalid directory configuration');
     this.filePath = resolve(filePath);
     this.now = now;
     this.maxProfiles = maxProfiles;
+    this.maxFileBytes = maxFileBytes;
   }
 
   async init() {
     if (this.#loaded) return this;
     await mkdir(dirname(this.filePath), { recursive: true });
     try {
-      const parsed = JSON.parse(await readFile(this.filePath, 'utf8'));
-      if (parsed?.schema !== SCHEMA || !Array.isArray(parsed.profiles)) throw new Error('invalid directory schema');
+      // Byte ceiling before parse (B5); the profile-count cap below then
+      // bounds entry validation. Owners with more/larger profiles raise
+      // maxFileBytes together with maxProfiles.
+      const parsed = JSON.parse((await readBoundedFile(this.filePath, this.maxFileBytes, { noFollow: false })).toString('utf8'));
+      if (!exactFields(parsed, ['schema', 'profiles']) || parsed.schema !== SCHEMA || !Array.isArray(parsed.profiles)) throw new Error('invalid directory schema');
       if (parsed.profiles.length > this.maxProfiles) throw new Error('directory profile limit exceeded');
       for (const profile of parsed.profiles) {
         if (!profile || profile.identityId !== identityId(profile.signingPublicKeyPem) || !verifyStoredProof(profile)) throw new Error('invalid stored identity profile');
         if (this.#records.has(profile.identityId) || this.#usernames.has(profile.username)) throw new Error('duplicate stored identity profile');
         this.#records.set(profile.identityId, Object.freeze(structuredClone(profile)));
         this.#usernames.set(profile.username, profile.identityId);
+        this.#sortedIds.push(profile.identityId);
       }
     } catch (error) {
       if (error.code !== 'ENOENT') throw new Error(`Unable to load identity directory: ${error.message}`);
     }
+    this.#sortedIds.sort();
     this.#loaded = true;
     return this;
   }
@@ -108,6 +145,9 @@ export class SocialIdentityDirectory {
       const record = Object.freeze(structuredClone(registration));
       this.#records.set(record.identityId, record);
       this.#usernames.set(record.username, record.identityId);
+      let lo = 0; let hi = this.#sortedIds.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (this.#sortedIds[mid] < record.identityId) lo = mid + 1; else hi = mid; }
+      this.#sortedIds.splice(lo, 0, record.identityId);
       return { created: true, profile: publicProfile(record) };
     });
   }
@@ -117,8 +157,11 @@ export class SocialIdentityDirectory {
   async list({ limit = 50, after = '' } = {}) {
     await this.init();
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new RangeError('limit must be between 1 and 100');
-    const profiles = [...this.#records.values()].filter(p => p.identityId > after).sort((a, b) => a.identityId.localeCompare(b.identityId)).slice(0, limit);
-    return profiles.map(publicProfile);
+    // Binary-search the maintained index instead of sorting every profile
+    // on each public list request (M3).
+    let lo = 0; let hi = this.#sortedIds.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (this.#sortedIds[mid] <= after) lo = mid + 1; else hi = mid; }
+    return this.#sortedIds.slice(lo, lo + limit).map(id => publicProfile(this.#records.get(id)));
   }
   async stats() { await this.init(); return Object.freeze({ profiles: this.#records.size, usernames: this.#usernames.size }); }
 
@@ -140,9 +183,17 @@ export class SocialIdentityDirectory {
 
 function verifyStoredProof(profile) {
   try {
-    if (!profile || profile.version !== SCHEMA || !USERNAME.test(profile.username) || typeof profile.proof !== 'string') return false;
+    // Same strict v1 shape as a fresh registration, minus the freshness
+    // window: a stored record with unknown fields, wrong key types or a
+    // non-canonical proof fails closed on load instead of being served.
+    if (!exactFields(profile, REGISTRATION_FIELDS) || profile.version !== SCHEMA || !USERNAME.test(profile.username)) return false;
+    if (!Number.isSafeInteger(profile.createdAt) || profile.createdAt < 0) return false;
+    const signingPublicKey = publicKeyOfType(profile.signingPublicKeyPem, 'signingPublicKeyPem', 'ed25519');
+    publicKeyOfType(profile.encryptionPublicKeyPem, 'encryptionPublicKeyPem', 'x25519');
+    const proof = decodeCanonicalProof(profile.proof);
+    if (!proof) return false;
     const payload = registrationPayload(profile);
-    return verify(null, Buffer.from(canonical(payload)), createPublicKey(profile.signingPublicKeyPem), Buffer.from(profile.proof, 'base64'));
+    return verify(null, Buffer.from(canonical(payload)), signingPublicKey, proof);
   } catch { return false; }
 }
 function publicProfile(record) {

@@ -16,7 +16,7 @@ function fixture(t) {
   const evidencePath = join(dir, 'evidence.json');
   const historyPath = join(dir, 'history.json');
   writeFileSync(publicKeyPath, keys.publicKey.export({ type: 'spki', format: 'pem' }));
-  const history = [{ schemaVersion: 1, registryRevision: 1, registryStateSha256: 'a'.repeat(64), auditHeadSha256: 'b'.repeat(64), signerKeyId: 'anchor-key', issuedAt: 1000, previousCheckpointSha256: null, signature: 'test-shape-only' }];
+  const history = [{ schemaVersion: 1, registryRevision: 1, registryStateSha256: 'a'.repeat(64), auditHeadSha256: 'b'.repeat(64), signerKeyId: 'anchor-key', issuedAt: 1000, previousCheckpointSha256: null, signature: Buffer.alloc(64).toString('base64') }];
   writeFileSync(historyPath, JSON.stringify(history));
   const head = NotificationRecoveryAuditAnchor.checkpointSha256(history[0]);
   const now = 20_000;
@@ -39,7 +39,7 @@ test('offline verifier rejects a tampered signature', t => {
   writeFileSync(f.evidencePath, JSON.stringify({ ...f.evidence, signature: Buffer.from('tampered-signature').toString('base64') }));
   const result = verifyStoredWitnessEvidence({ evidencePath: f.evidencePath, publicKeyPath: f.publicKeyPath, historyPath: f.historyPath, expectedWitnessId: 'witness-A', expectedWitnessKeyId: 'witness-key-A' });
   assert.equal(result.valid, false);
-  assert.equal(result.code, 'challenge-signature-invalid');
+  assert.equal(result.code, 'challenge-response-malformed'); // strict v1: non-canonical/short signature is malformed, not merely invalid
 });
 
 test('offline verifier rejects wrong expected witness identity and rollback sequence', t => {

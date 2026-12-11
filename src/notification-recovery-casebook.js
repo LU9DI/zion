@@ -1,6 +1,7 @@
-import { closeSync, fsyncSync, lstatSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, linkSync, mkdirSync, openSync, opendirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
+import { readBoundedFileSync } from './bounded-file-read.js';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 function syncDirectory(path) { const fd = openSync(path, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } }
@@ -57,8 +58,15 @@ export class NotificationRecoveryCasebook {
     let stat;
     try { stat = lstatSync(path); } catch (error) { if (error?.code === 'ENOENT') return null; throw error; }
     if (stat.isSymbolicLink() || !stat.isFile()) throw Object.assign(new Error('Casebook entries must be regular files'), { code: 'NOTIFICATION_CASEBOOK_UNSAFE_FILE' });
-    const envelope = JSON.parse(readFileSync(path, 'utf8'));
-    if (envelope?.schemaVersion !== 1 || envelope.caseId !== caseId || typeof envelope.reportSha256 !== 'string') {
+    // Size gate before parse (report cap is 2M chars; envelope overhead is
+    // small) and a closed envelope shape (AUDIT_CURRENT_ZION P2-17).
+    if (stat.size > 2_200_000) throw Object.assign(new Error('Casebook entry exceeds size limit'), { code: 'NOTIFICATION_CASEBOOK_REPORT_TOO_LARGE' });
+    const envelope = JSON.parse(readBoundedFileSync(path, 2_200_000).toString('utf8'));
+    if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope) ||
+        Object.keys(envelope).length !== 5 ||
+        !['schemaVersion', 'caseId', 'createdAt', 'reportSha256', 'report'].every(k => Object.hasOwn(envelope, k)) ||
+        envelope.schemaVersion !== 1 || envelope.caseId !== caseId ||
+        typeof envelope.createdAt !== 'string' || !/^[a-f0-9]{64}$/.test(envelope.reportSha256 ?? '')) {
       throw Object.assign(new Error('Invalid casebook envelope'), { code: 'NOTIFICATION_CASEBOOK_INVALID_ENVELOPE' });
     }
     const raw = JSON.stringify(envelope.report);
@@ -71,8 +79,20 @@ export class NotificationRecoveryCasebook {
     let stat;
     try { stat = lstatSync(this.directory); } catch (error) { if (error?.code === 'ENOENT') return []; throw error; }
     if (stat.isSymbolicLink() || !stat.isDirectory()) throw Object.assign(new Error('Casebook path must be a real directory'), { code: 'NOTIFICATION_CASEBOOK_UNSAFE_DIRECTORY' });
-    return readdirSync(this.directory).filter(name => /^case-[a-f0-9-]{36}\.json$/i.test(name))
-      .map(name => this.read(name.slice(5, -5))).filter(Boolean)
+    const names = [];
+    const directory = opendirSync(this.directory);
+    try {
+      let scanned = 0;
+      for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+        scanned += 1;
+        if (scanned > 1_000_000) throw Object.assign(new Error('Casebook directory exceeds scan limit'), { code: 'NOTIFICATION_CASEBOOK_DIRECTORY_TOO_LARGE' });
+        if (/^case-[a-f0-9-]{36}\.json$/i.test(entry.name)) {
+          names.push(entry.name);
+          if (names.length > 100_000) throw Object.assign(new Error('Casebook directory exceeds record limit'), { code: 'NOTIFICATION_CASEBOOK_DIRECTORY_TOO_LARGE' });
+        }
+      }
+    } finally { directory.closeSync(); }
+    return names.map(name => this.read(name.slice(5, -5))).filter(Boolean)
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 }

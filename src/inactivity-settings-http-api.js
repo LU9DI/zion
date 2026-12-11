@@ -1,3 +1,4 @@
+import { isLoopbackHostLiteral } from './loopback-host.js';
 import { createServer } from 'node:http';
 
 const MAX_BODY_BYTES = 8 * 1024;
@@ -53,7 +54,7 @@ export class InactivitySettingsHttpApi {
     if (!service || typeof service.getSettings !== 'function' || typeof service.updateSettings !== 'function' || typeof service.resetSettings !== 'function') {
       throw new TypeError('service must implement getSettings, updateSettings, and resetSettings');
     }
-    if (typeof host !== 'string' || !host.trim() || (!allowRemoteBinding && !['127.0.0.1', '::1', 'localhost'].includes(host))) {
+    if (typeof host !== 'string' || !host.trim() || (!allowRemoteBinding && !isLoopbackHostLiteral(host))) {
       throw new TypeError('Remote binding requires allowRemoteBinding=true and a trusted TLS ingress');
     }
     if (!Number.isSafeInteger(port) || port < 0 || port > 65535) throw new RangeError('invalid port');
@@ -91,6 +92,7 @@ export class InactivitySettingsHttpApi {
     try {
       const url = new URL(req.url ?? '/', 'http://zion.local');
       if (url.pathname !== ROUTE) return send(res, 404, { error: 'not_found' });
+      if (url.search) return send(res, 400, { error: 'invalid_query' });
       if (!['GET', 'PUT', 'DELETE'].includes(req.method)) {
         res.setHeader('allow', 'GET, PUT, DELETE');
         return send(res, 405, { error: 'method_not_allowed' });
@@ -104,11 +106,17 @@ export class InactivitySettingsHttpApi {
       if (this.requests.size > 2048) this.requests.delete(this.requests.keys().next().value);
 
       const authorization = req.headers.authorization;
-      if (typeof authorization !== 'string' || !authorization.startsWith('Bearer ') || !authorization.slice(7).trim()) {
+      if (typeof authorization !== 'string' || !authorization.startsWith('Bearer ') || !authorization.slice(7).trim() ||
+          Buffer.byteLength(authorization.slice(7).trim()) > 4096) {
         return send(res, 401, { error: 'unauthorized' });
       }
       const token = authorization.slice(7).trim();
-      if (req.method === 'GET') return send(res, 200, await this.service.getSettings(token));
+      if (req.method === 'GET') {
+        if (req.headers['transfer-encoding'] || (req.headers['content-length'] && Number(req.headers['content-length']) > 0)) {
+          return send(res, 400, { error: 'request_body_not_allowed' });
+        }
+        return send(res, 200, await this.service.getSettings(token));
+      }
       if (req.method === 'PUT') {
         const body = await readJson(req);
         // The service performs strict schema validation and binds to the token identity.
@@ -116,7 +124,7 @@ export class InactivitySettingsHttpApi {
       }
       if (req.method === 'DELETE') {
         // DELETE does not accept a body: avoids ambiguous reset semantics.
-        if (req.headers['content-length'] && Number(req.headers['content-length']) > 0) return send(res, 400, { error: 'delete_body_not_allowed' });
+        if (req.headers['transfer-encoding'] || (req.headers['content-length'] && Number(req.headers['content-length']) > 0)) return send(res, 400, { error: 'delete_body_not_allowed' });
         return send(res, 200, await this.service.resetSettings(token));
       }
     } catch (error) {

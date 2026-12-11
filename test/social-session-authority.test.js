@@ -43,11 +43,64 @@ test('authentication challenges are one-time and wrong-key proof fails', async t
   await assert.rejects(f.authority.createSession(right), /invalid_or_expired_challenge/);
 });
 
-test('a new challenge invalidates an earlier challenge for the same identity', async t => {
+test('a new challenge does not invalidate an earlier pending challenge (anti-griefing)', async t => {
   const f = await fixture(t);
-  const oldChallenge = await f.authority.issueChallenge(f.alice.identityId);
+  const victimChallenge = await f.authority.issueChallenge(f.alice.identityId);
+  // Anyone who knows the public identityId can request challenges; that must
+  // not kill the victim's in-flight login.
   await f.authority.issueChallenge(f.alice.identityId);
-  await assert.rejects(f.authority.createSession(createSocialAuthenticationProof(oldChallenge, f.aliceKeys.signingPrivateKeyPem)), /invalid_or_expired_challenge/);
+  await f.authority.issueChallenge(f.alice.identityId);
+  const session = await f.authority.createSession(createSocialAuthenticationProof(victimChallenge, f.aliceKeys.signingPrivateKeyPem));
+  assert.equal(session.identityId, f.alice.identityId);
+});
+
+test('pending challenges are capped per identity; at the cap only the oldest is evicted (no lockout)', async t => {
+  const f = await fixture(t, { maxPendingChallengesPerIdentity: 2 });
+  const first = await f.authority.issueChallenge(f.alice.identityId);
+  const second = await f.authority.issueChallenge(f.alice.identityId);
+  // Public requests filling the cap must not lock the owner out: a fresh
+  // challenge is always issued, evicting only the oldest pending one.
+  const third = await f.authority.issueChallenge(f.alice.identityId);
+  await assert.rejects(
+    f.authority.createSession(createSocialAuthenticationProof(first, f.aliceKeys.signingPrivateKeyPem)),
+    /invalid_or_expired_challenge/);
+  // The non-oldest pending challenge and the fresh one both still work.
+  const session = await f.authority.createSession(createSocialAuthenticationProof(second, f.aliceKeys.signingPrivateKeyPem));
+  assert.ok(f.authority.authenticateToken(session.token));
+  const session2 = await f.authority.createSession(createSocialAuthenticationProof(third, f.aliceKeys.signingPrivateKeyPem));
+  assert.ok(f.authority.authenticateToken(session2.token));
+  // Other identities are unaffected.
+  await f.authority.issueChallenge(f.bob.identityId);
+});
+
+test('revokeIdentity fences an in-flight createSession awaiting the directory', async t => {
+  const f = await fixture(t);
+  // Directory lookup that only resolves when the test releases it.
+  let release;
+  const slowDirectory = { getById: id => new Promise(resolve => { release = () => f.directory.getById(id).then(resolve); }) };
+  const authority = new SocialSessionAuthority({ identityDirectory: slowDirectory });
+  const challengePromise = authority.issueChallenge(f.alice.identityId);
+  release();
+  const challenge = await challengePromise;
+  const proof = createSocialAuthenticationProof(challenge, f.aliceKeys.signingPrivateKeyPem);
+  const pending = authority.createSession(proof);
+  // Revocation runs while createSession awaits the directory: it sees no
+  // session yet, but must still win over the in-flight login.
+  assert.equal(authority.revokeIdentity(f.alice.identityId), 0);
+  release();
+  await assert.rejects(pending, /invalid_or_expired_challenge/);
+  assert.equal(authority.stats().activeSessions, 0);
+});
+
+test('revokeIdentity ends all sessions and pending challenges for that identity only', async t => {
+  const f = await fixture(t);
+  const aliceSession = await login(f.authority, f.alice, f.aliceKeys);
+  const bobSession = await login(f.authority, f.bob, f.bobKeys);
+  const pending = await f.authority.issueChallenge(f.alice.identityId);
+  assert.equal(f.authority.revokeIdentity(f.alice.identityId), 1);
+  assert.equal(f.authority.authenticateToken(aliceSession.token), null);
+  assert.ok(f.authority.authenticateToken(bobSession.token));
+  await assert.rejects(f.authority.createSession(createSocialAuthenticationProof(pending, f.aliceKeys.signingPrivateKeyPem)), /invalid_or_expired_challenge/);
 });
 
 test('expired sessions cannot authenticate and tokens can be revoked', async t => {
@@ -117,4 +170,27 @@ test('HTTP session endpoint rejects replayed proof and missing session tokens', 
   assert.equal(replay.status, 401);
   const noSession = await fetch(base + '/api/v1/inbox?recipient=' + encodeURIComponent(f.alice.identityId));
   assert.equal(noSession.status, 401);
+});
+
+// Strict v1 conformance (docs/SOCIAL_SESSION_AUTH.md; WHITEPAPER §12).
+// Reproduced before fixing: a signer-authorized unknown proof field and a
+// non-canonical signature both created sessions.
+test('strict conformance rejects unknown proof fields and non-canonical signatures', async t => {
+  const { sign } = await import('node:crypto');
+  const canonical = v => Array.isArray(v) ? `[${v.map(canonical).join(',')}]`
+    : (v && typeof v === 'object' ? `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}` : JSON.stringify(v));
+  const f = await fixture(t);
+  for (const mutate of [
+    proof => {
+      const { signature, ...rest } = proof;
+      const body = { ...rest, admin: true };
+      return { ...body, signature: sign(null, Buffer.from(canonical(body)), f.aliceKeys.signingPrivateKeyPem).toString('base64') };
+    },
+    proof => ({ ...proof, signature: `${proof.signature.replace(/=+$/, '')} \n` }),
+  ]) {
+    const challenge = await f.authority.issueChallenge(f.alice.identityId);
+    const proof = mutate(createSocialAuthenticationProof(challenge, f.aliceKeys.signingPrivateKeyPem));
+    await assert.rejects(f.authority.createSession(proof), /invalid_or_expired_challenge/);
+  }
+  assert.equal((await login(f.authority, f.alice, f.aliceKeys)).identityId, f.alice.identityId);
 });

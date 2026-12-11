@@ -1,19 +1,24 @@
 import { createHash, createPublicKey } from 'node:crypto';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
+// Strict v1 shape (docs/WHITEPAPER.md section 12): closed policy field
+// set and bounded PEM text.
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 
 /**
  * Validates an explicitly provisioned trust policy. The policy is a trust input, not
  * self-authenticating evidence: provision or pin it through a separate trusted channel.
  */
 export function validateNotificationRecoveryAnchorTrustPolicy(policy) {
-  if (!policy || typeof policy !== 'object' || Array.isArray(policy) || policy.schemaVersion !== 1) {
+  if (!exactFields(policy, ['schemaVersion', 'signerKeyId', 'publicKeyPem', 'publicKeySha256']) || policy.schemaVersion !== 1) {
     return { valid: false, code: 'trust-policy-schema-invalid' };
   }
   if (typeof policy.signerKeyId !== 'string' || !/^[a-zA-Z0-9._:-]{1,128}$/.test(policy.signerKeyId)) {
     return { valid: false, code: 'trust-policy-signer-invalid' };
   }
-  if (typeof policy.publicKeyPem !== 'string' || !policy.publicKeyPem.trim()) {
+  if (typeof policy.publicKeyPem !== 'string' || !policy.publicKeyPem.trim() || policy.publicKeyPem.length > 512) {
     return { valid: false, code: 'trust-policy-public-key-missing' };
   }
   if (typeof policy.publicKeySha256 !== 'string' || !/^[a-f0-9]{64}$/.test(policy.publicKeySha256)) {

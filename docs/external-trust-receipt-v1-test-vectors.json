@@ -1,0 +1,18 @@
+{
+  "description": "Zion external trust anchor receipt v1 deterministic test vector. The seed below is a public test-only value; never use it as a real authority key. The signature covers the UTF-8 bytes of canonicalPayload, a fixed-order JSON object {schemaVersion, authorityId, sequence, revision, checkpointSha256, issuedAt, expiresAt}. Strict v1 conformance: exact receipt field set and canonical base64 signature of 64 bytes. Sequence rollback protection still requires a separately protected minimumSequence pin.",
+  "version": 1,
+  "authoritySeedHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+  "authorityPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAT9CZzNR9eJPf6ewkQU7LDZtUICMqrTDZHEZb4zy+ZcQ=\n-----END PUBLIC KEY-----\n",
+  "receipt": {
+    "schemaVersion": 1,
+    "authorityId": "transparency-test",
+    "sequence": 17,
+    "revision": 42,
+    "checkpointSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "issuedAt": 1735689600000,
+    "expiresAt": 1735689660000,
+    "signature": "1+qMLUcDyOBalAAk3g9b7UKVSrrTKPffBJUbi48m2FqGvN/Q4CPE49nlb5g+uWcFB1/2QHHZhpr5ge0evqtBAg=="
+  },
+  "canonicalPayload": "{\"schemaVersion\":1,\"authorityId\":\"transparency-test\",\"sequence\":17,\"revision\":42,\"checkpointSha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"issuedAt\":1735689600000,\"expiresAt\":1735689660000}",
+  "canonicalPayloadSha256": "618ba8086e8b15e2f16db6c26981f1df470579ca3b4877380ab9bdc00cc2031b"
+}

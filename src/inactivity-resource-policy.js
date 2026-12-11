@@ -1,6 +1,7 @@
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { readBoundedFileSync } from './bounded-file-read.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 const defaults = Object.freeze({
@@ -142,8 +143,12 @@ export class InactivityResourcePolicy {
       throw error;
     }
     if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Inactivity state must be a regular non-symlink file');
-    const value = JSON.parse(readFileSync(this.statePath, 'utf8'));
-    if (value?.version !== 1 || !Number.isSafeInteger(value.lastActivityAt) || value.lastActivityAt < 0 ||
+    if (stat.size > 4096) throw new Error('Invalid persisted inactivity state');
+    const value = JSON.parse(readBoundedFileSync(this.statePath, 4096).toString('utf8'));
+    if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).length !== 8 ||
+      !['version', 'lastActivityAt', 'pauseWarningSent', 'pauseApplied', 'reductionNoticeSent', 'capacityReduced', 'reductionPending', 'originalCapacityBytes'].every(k => Object.hasOwn(value, k)) ||
+      value.version !== 1 || !Number.isSafeInteger(value.lastActivityAt) || value.lastActivityAt < 0 ||
       ['pauseWarningSent', 'pauseApplied', 'reductionNoticeSent', 'capacityReduced', 'reductionPending'].some(k => typeof value[k] !== 'boolean') ||
       !(value.originalCapacityBytes === null || (Number.isSafeInteger(value.originalCapacityBytes) && value.originalCapacityBytes >= 0))) {
       throw new Error('Invalid persisted inactivity state');

@@ -24,3 +24,38 @@ This module is an integration step for local testing, not a public-network relea
 ## Capacity exhaustion (v0.15.0)
 
 When the local replica quota has no room for a new unique envelope, the receiver responds with a signed `STORE_REJECTED` payload containing the matching `requestId`, `chunkId`, `code: CAPACITY_EXHAUSTED`, and a non-negative `availableBytes` estimate. The coordinator accepts this only from the node and for the chunk/request it is waiting on, marks the attempt as failed, and tries another ranked eligible node if available. This is not an eviction command; existing data is not discarded to make room.
+
+## Fair-share transfer and read limits
+
+`PeerStorageService` bounds each authenticated peer to a share of the global
+transfer pool: by default at most half of `maxTransfers` concurrent partial
+transfers and half of `maxBufferedBytes` buffered bytes per peer
+(`maxTransfersPerPeer` / `maxBufferedBytesPerPeer`), so one peer holding
+partial transfers until the TTL cannot starve the others. Serving `GET_CHUNK`
+is likewise bounded: at most `maxConcurrentGets` reads in flight (half per
+peer by default, `maxConcurrentGetsPerPeer`) and a per-peer token bucket of
+served bytes (`getByteBudgetPerPeerPerMinute`, default 128 MiB/minute with a
+one-minute burst; `0` disables it). The budget is charged from the stored
+chunk size before the chunk is read when the store supports `chunkSize()`.
+These are in-process, per-identity limits: they do not stop Sybil identities
+or replace OS bandwidth quotas, and owners running higher per-peer
+parallelism than the defaults must raise the per-peer caps together with the
+global ones.
+
+## MANIFEST operations
+
+The protocol validator accepts `MANIFEST` only with the closed signed-manifest
+v1 schema (exact fields, at most 4096 chunk descriptors, no duplicate chunk
+ids, `totalBytes` equal to the chunk sum). That check is shape-only: it does
+not verify the manifest signature or authorize its claimed owner, and there
+is currently no `MANIFEST` handler in `src/`. A future handler must verify
+the signature with `verifySignedManifest()` and apply its own authorization
+before trusting any chunk id from a manifest; hashes alone do not prove who
+authorized it. `verifySignedManifest()` enforces the same closed v1 schema
+(exact manifest/chunk fields, unknown fields rejected even when owner-signed),
+pins the owner key to Ed25519, and requires a canonical base64 64-byte
+signature with bounded PEM/signature text, matching the peer envelope
+verifier. A deterministic public vector lives in
+`signed-manifest-v1-test-vectors.json` (exercised by
+`test/signed-manifest-test-vectors.test.js`, including a seeded adversarial
+mutation sweep); the seed there is a public test-only value.

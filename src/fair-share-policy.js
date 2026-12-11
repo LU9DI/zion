@@ -1,5 +1,6 @@
-import { mkdir, open, readFile, rename, unlink, lstat, chmod, rm } from 'node:fs/promises';
+import { mkdir, open, rename, unlink, lstat, chmod, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { readBoundedFile, readLockOwnerFile } from './bounded-file-read.js';
 import { randomBytes } from 'node:crypto';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -137,13 +138,21 @@ export class PersistentPeerAbuseGuard {
   }
   async #readState() {
     try {
-      const raw = await readFile(this.statePath, 'utf8');
+      // Bounded, closed persisted shape (AUDIT_CURRENT_ZION P2-17).
+      const st = await lstat(this.statePath);
+      if (!st.isFile() || st.isSymbolicLink() || st.size > 64 * 1024 * 1024) throw new Error('Invalid peer abuse state file');
+      const raw = (await readBoundedFile(this.statePath, 64 * 1024 * 1024)).toString('utf8');
       const state = JSON.parse(raw);
-      if (state?.schema !== 1 || !state.peers || typeof state.peers !== 'object' || Array.isArray(state.peers)) throw new Error('Invalid peer abuse state schema');
+      const exact = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+        Object.keys(value).length === fields.length && fields.every(f => Object.hasOwn(value, f));
+      if (!exact(state, ['schema', 'peers']) || state.schema !== 1 || !state.peers || typeof state.peers !== 'object' || Array.isArray(state.peers) ||
+          Object.keys(state.peers).length > 1_000_000) throw new Error('Invalid peer abuse state schema');
       for (const [id, peer] of Object.entries(state.peers)) {
-        if (!NODE_ID.test(id) || !Number.isSafeInteger(peer.day) || !Number.isSafeInteger(peer.bytes) || peer.bytes < 0 ||
-          !Number.isSafeInteger(peer.requests) || peer.requests < 0 || !Array.isArray(peer.reservations)) throw new Error('Invalid peer abuse state entry');
-        for (const r of peer.reservations) if (!RESERVATION_ID.test(r.id ?? '') || !Number.isSafeInteger(r.bytes) || r.bytes < 1 || !Number.isSafeInteger(r.expiresAt)) throw new Error('Invalid peer abuse reservation');
+        if (!NODE_ID.test(id) || !exact(peer, ['day', 'bytes', 'requests', 'reservations']) ||
+          !Number.isSafeInteger(peer.day) || peer.day < 0 || !Number.isSafeInteger(peer.bytes) || peer.bytes < 0 ||
+          !Number.isSafeInteger(peer.requests) || peer.requests < 0 || !Array.isArray(peer.reservations) ||
+          peer.reservations.length > 10_000) throw new Error('Invalid peer abuse state entry');
+        for (const r of peer.reservations) if (!exact(r, ['id', 'bytes', 'expiresAt']) || !RESERVATION_ID.test(r.id ?? '') || !Number.isSafeInteger(r.bytes) || r.bytes < 1 || !Number.isSafeInteger(r.expiresAt) || r.expiresAt < 0) throw new Error('Invalid peer abuse reservation');
       }
       return state;
     } catch (e) {
@@ -175,12 +184,12 @@ export class PersistentPeerAbuseGuard {
     }
     try { return await operation(); }
     finally {
-      try { const owner = JSON.parse(await readFile(path.join(this.lockPath, 'owner.json'), 'utf8')); if (owner.token === token) await rm(this.lockPath, { recursive: true, force: true }); } catch {}
+      try { const owner = await readLockOwnerFile(path.join(this.lockPath, 'owner.json')); if (owner.token === token) await rm(this.lockPath, { recursive: true, force: true }); } catch {}
     }
   }
   async #reapLockIfSafe() {
     try {
-      const owner = JSON.parse(await readFile(path.join(this.lockPath, 'owner.json'), 'utf8'));
+      const owner = await readLockOwnerFile(path.join(this.lockPath, 'owner.json'));
       if (Date.now() - owner.createdAt < 30_000) return;
       let alive = true;
       try { process.kill(owner.pid, 0); } catch (e) { if (e.code === 'ESRCH') alive = false; }

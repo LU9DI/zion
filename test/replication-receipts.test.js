@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createNodeIdentity } from '../src/peer-security.js';
+import { createNodeIdentity, signPeerMessage } from '../src/peer-security.js';
 import { createStoreRequest, createStoreReceipt, validateStoreRequest, ReplicaReceiptTracker } from '../src/replication-receipts.js';
 
 const hash = char => char.repeat(64);
@@ -102,4 +102,24 @@ test('historical receipts remain verifiable after the live freshness window', as
   const receipt = createStoreReceipt(target, request, { storedBytes: 50, now: 1_001 });
   assert.equal(verifyStoreReceipt(receipt, request).ok, true);
   assert.equal(verifyStoreReceipt({ ...receipt, extra: true }, request).reason, 'invalid-receipt-envelope');
+});
+
+// Reproduced before fixing: createStoreRequest minted requests below the
+// validator's 33-byte floor, and the tracker accepted signed receipts with
+// unknown payload fields, a shape verifyStoreReceipt rejects
+// (docs/WHITEPAPER.md section 12).
+test('create refuses sub-floor sizes and tracker enforces the closed receipt schema', () => {
+  const storage = createNodeIdentity();
+  assert.throws(() => createStoreRequest({ chunkId: hash('a'), bytes: 32, targetNodeId: storage.nodeId, now: 1000 }), /byte count/);
+  const request = createStoreRequest({ chunkId: hash('a'), bytes: 100, targetNodeId: storage.nodeId, now: 1000, ttlMs: 60_000 });
+  const tracker = new ReplicaReceiptTracker({ now: () => 2000 });
+  tracker.register(request);
+  const extra = signPeerMessage(storage,
+    { type: 'STORE_RECEIPT', requestId: request.requestId, chunkId: request.chunkId, storedBytes: 100, storedAt: 2000, admin: true },
+    { now: 2000 });
+  assert.equal(tracker.accept(extra).reason, 'invalid-receipt');
+  // The well-formed receipt is still accepted afterwards (no consumption).
+  // Envelope timestamp may differ from storedAt: the transport re-signs
+  // the payload on send, so only the request window bounds storedAt.
+  assert.equal(tracker.accept(createStoreReceipt(storage, request, { storedBytes: 100, now: 2000 })).ok, true);
 });

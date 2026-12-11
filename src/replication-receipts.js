@@ -27,7 +27,9 @@ export function validateStoreRequest(request, { now = Date.now(), maxTtlMs = 10 
 /** Create an unpredictable request identifier to bind a receipt to one store attempt. */
 export function createStoreRequest({ chunkId, bytes, targetNodeId, now = Date.now(), ttlMs = 120_000 } = {}) {
   if (!SHA256_HEX.test(chunkId ?? '')) throw new TypeError('Invalid chunk id');
-  if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > 64 * 1024 * 1024) throw new RangeError('Invalid stored byte count');
+  // Same floor as validateStoreRequest (33 = minimum encrypted-chunk
+  // envelope): never mint a request the storage boundary would reject.
+  if (!Number.isSafeInteger(bytes) || bytes < 33 || bytes > 64 * 1024 * 1024) throw new RangeError('Invalid stored byte count');
   if (typeof targetNodeId !== 'string' || !SHA256_HEX.test(targetNodeId)) throw new TypeError('Invalid target node id');
   if (!Number.isSafeInteger(now) || !Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 10 * 60_000) throw new RangeError('Invalid request time limits');
   return Object.freeze({ type: 'STORE_REQUEST', requestId: randomBytes(16).toString('hex'), chunkId, bytes, targetNodeId, createdAt: now, expiresAt: now + ttlMs });
@@ -105,7 +107,16 @@ export class ReplicaReceiptTracker {
     const checked = verifyPeerMessage(message, { now, maxClockSkewMs: this.maxClockSkewMs });
     if (!checked.ok) return { ok: false, reason: checked.reason };
     const p = checked.payload;
-    if (p.type !== 'STORE_RECEIPT' || !REQUEST_ID.test(p.requestId ?? '') || !SHA256_HEX.test(p.chunkId ?? '') || !Number.isSafeInteger(p.storedBytes) || p.storedBytes < 1 || !Number.isSafeInteger(p.storedAt)) return { ok: false, reason: 'invalid-receipt' };
+    // Same closed receipt schema as verifyStoreReceipt
+    // (docs/WHITEPAPER.md section 12). Note the envelope timestamp is NOT
+    // bound to storedAt here: the transport re-signs the payload on send,
+    // so its timestamp legitimately differs from the stored-at time; the
+    // request window checks below bound storedAt instead.
+    const receiptKeys = ['type', 'requestId', 'chunkId', 'storedBytes', 'storedAt'];
+    if (!p || typeof p !== 'object' || Array.isArray(p) ||
+        Object.keys(p).length !== receiptKeys.length || Object.keys(p).some(key => !receiptKeys.includes(key)) ||
+        p.type !== 'STORE_RECEIPT' || !REQUEST_ID.test(p.requestId ?? '') || !SHA256_HEX.test(p.chunkId ?? '') ||
+        !Number.isSafeInteger(p.storedBytes) || p.storedBytes < 33 || !Number.isSafeInteger(p.storedAt)) return { ok: false, reason: 'invalid-receipt' };
     const request = this.pending.get(p.requestId);
     if (!request) return { ok: false, reason: 'unknown-or-consumed-request' };
     if (request.expiresAt < now) { this.pending.delete(p.requestId); return { ok: false, reason: 'expired-request' }; }

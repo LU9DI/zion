@@ -1,0 +1,18 @@
+{
+  "description": "Zion peer introduction voucher v1 deterministic test vector. Both seeds below are public test-only values; never use them as real identities. The signature covers the UTF-8 bytes of canonicalPayload, a fixed-order JSON object {version, subjectNodeId, issuerNodeId, issuedAt, expiresAt, nonce} (note: fixed field order, not sorted keys). Node IDs are lowercase hex SHA-256 of the DER-encoded SPKI Ed25519 public key. Strict v1 conformance: exact voucher field set, bounded issuer PEM, canonical base64 signature of 64 bytes.",
+  "version": 1,
+  "issuerSeedHex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+  "subjectSeedHex": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+  "voucher": {
+    "version": 1,
+    "subjectNodeId": "c7c4c473d09d1bdb37e2a6c5aae8dc137b666abf926c4ca9c8f0a177c5e31a62",
+    "issuerNodeId": "788de5096f8b530eef97a4015cffb7cfeb260c23795b846bf8112682a93b1101",
+    "issuedAt": 1735689600000,
+    "expiresAt": 1736294400000,
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "issuerPublicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAJUO5L/EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0=\n-----END PUBLIC KEY-----\n",
+    "signature": "zNoBlE6bIjCXqdht4gkrRGjPY0yVxgFDky19UmjK2+tgPbV/t3JsOpkDc3+nGv8mFpLficMdsiYQ1WyTvES0Aw=="
+  },
+  "canonicalPayload": "{\"version\":1,\"subjectNodeId\":\"c7c4c473d09d1bdb37e2a6c5aae8dc137b666abf926c4ca9c8f0a177c5e31a62\",\"issuerNodeId\":\"788de5096f8b530eef97a4015cffb7cfeb260c23795b846bf8112682a93b1101\",\"issuedAt\":1735689600000,\"expiresAt\":1736294400000,\"nonce\":\"0123456789abcdef0123456789abcdef\"}",
+  "canonicalPayloadSha256": "ace99b348cafa98a3c4e1cbb12ab475ecd9878b742a36c094f8af0fb5be88727"
+}

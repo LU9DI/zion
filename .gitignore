@@ -7,3 +7,8 @@ coverage/
 
 # ai-memory: hooks de projeto do Claude Code (machine-specific)
 **/.claude/settings.local.json
+
+# Never commit key material outside test fixtures
+*.pem
+*.key
+!test/fixtures/**/*.pem

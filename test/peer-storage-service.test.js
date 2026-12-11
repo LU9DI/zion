@@ -328,3 +328,81 @@ test('rejects a socket without close-listener support before registering a reque
   );
   assert.equal(service.pendingGets.size, 0);
 });
+
+test('M4: one peer cannot occupy the whole transfer pool; other peers keep headroom', async () => {
+  const targetIdentity = createNodeIdentity();
+  const service = new PeerStorageService({ identity: targetIdentity, store: {}, maxChunkBytes: 4096, partBytes: 1024,
+    maxTransfers: 4, maxBufferedBytes: 8192 });
+  assert.equal(service.maxTransfersPerPeer, 2);
+  assert.equal(service.maxBufferedBytesPerPeer, 4096);
+  const greedy = createNodeIdentity().nodeId; const other = createNodeIdentity().nodeId;
+  const partial = nodeId => {
+    const bytes = envelope(3000 - 33); // totalBytes 3000, three parts; send only the first
+    const chunkId = createHash('sha256').update(bytes).digest('hex');
+    const request = createStoreRequest({ chunkId, bytes: bytes.length, targetNodeId: targetIdentity.nodeId });
+    return service.handle({ nodeId, payload: {
+      type: 'STORE_CHUNK', transferId: randomBytes(16).toString('hex'), chunkId, totalBytes: bytes.length,
+      partIndex: 0, partCount: 3, data: bytes.subarray(0, 1024).toString('base64'), request
+    } }, {}, { send() {} });
+  };
+  await partial(greedy);
+  // Second partial from the same peer would exceed its buffered-byte share (3000+3000 > 4096).
+  await assert.rejects(partial(greedy), error => error.code === 'REA_PEER_TRANSFER_CAPACITY');
+  assert.equal(service.transfers.size, 1);
+  // A different peer is unaffected by the greedy peer's held transfer.
+  await partial(other);
+  assert.equal(service.transfers.size, 2);
+});
+
+test('M4: GET_CHUNK charges a per-peer byte budget before reading and refills over time', async () => {
+  const targetIdentity = createNodeIdentity(); const peer = createNodeIdentity().nodeId;
+  const bytes = envelope(1000 - 33);
+  const chunkId = createHash('sha256').update(bytes).digest('hex');
+  let reads = 0; let clock = 1_000_000;
+  const store = {
+    async chunkSize(id) { assert.equal(id, chunkId); return bytes.length; },
+    async get() { reads++; return Buffer.from(bytes); }
+  };
+  const service = new PeerStorageService({ identity: targetIdentity, store, maxChunkBytes: 1024, partBytes: 1024,
+    getByteBudgetPerPeerPerMinute: 1500, now: () => clock });
+  const sent = []; const transport = { send(_s, payload) { sent.push(payload); } };
+  const get = nodeId => service.handle({ nodeId, payload: { type: 'GET_CHUNK', chunkId, requestId: randomBytes(16).toString('hex') } }, {}, transport);
+  await get(peer);
+  assert.equal(sent.length, 1); assert.equal(reads, 1);
+  // 500 budget tokens remain: the next 1000-byte read is refused before touching the store.
+  await assert.rejects(get(peer), error => error.code === 'REA_GET_BUDGET_EXCEEDED');
+  assert.equal(reads, 1, 'budget refusal must not read the chunk from disk');
+  // Another peer has its own budget.
+  await get(createNodeIdentity().nodeId);
+  assert.equal(reads, 2);
+  // After a minute the first peer's budget has refilled.
+  clock += 60_000;
+  await get(peer);
+  assert.equal(reads, 3);
+});
+
+test('M4: GET_CHUNK concurrency is capped per peer and globally while reads are in flight', async () => {
+  const targetIdentity = createNodeIdentity(); const peer = createNodeIdentity().nodeId;
+  const bytes = envelope(100); const chunkId = createHash('sha256').update(bytes).digest('hex');
+  let release; const gate = new Promise(resolve => { release = resolve; });
+  const store = { async chunkSize() { return bytes.length; }, async get() { await gate; return Buffer.from(bytes); } };
+  const service = new PeerStorageService({ identity: targetIdentity, store, maxChunkBytes: 1024, partBytes: 1024,
+    maxConcurrentGets: 2, maxConcurrentGetsPerPeer: 1, getByteBudgetPerPeerPerMinute: 0 });
+  const transport = { send() {} };
+  const get = nodeId => service.handle({ nodeId, payload: { type: 'GET_CHUNK', chunkId, requestId: randomBytes(16).toString('hex') } }, {}, transport);
+  const first = get(peer);
+  await assert.rejects(get(peer), error => error.code === 'REA_GET_CAPACITY_EXCEEDED');
+  const second = get(createNodeIdentity().nodeId);
+  await assert.rejects(get(createNodeIdentity().nodeId), error => error.code === 'REA_GET_CAPACITY_EXCEEDED');
+  release();
+  await Promise.all([first, second]);
+  assert.equal(service.activeGets, 0);
+  assert.equal(service.activeGetsByPeer.size, 0);
+});
+
+test('M4: fair-share configuration rejects per-peer caps above the global pool', () => {
+  const identity = createNodeIdentity();
+  assert.throws(() => new PeerStorageService({ identity, store: {}, maxTransfers: 4, maxTransfersPerPeer: 5 }), TypeError);
+  assert.throws(() => new PeerStorageService({ identity, store: {}, maxBufferedBytes: 4096, maxBufferedBytesPerPeer: 8192 }), TypeError);
+  assert.throws(() => new PeerStorageService({ identity, store: {}, getByteBudgetPerPeerPerMinute: -1 }), TypeError);
+});

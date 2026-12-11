@@ -60,3 +60,13 @@ test('pause remains enforced in memory if durable write fails', t => {
 test('pause state path must be explicitly configured or null', () => {
   assert.throws(() => new AdaptiveResourceController({ governor: new ResourceGovernor(), pauseStatePath: '' }), /pauseStatePath/);
 });
+
+test('persisted pause state with unknown fields or oversized file fails closed', async t => {
+  const { PauseStateStore } = await import('../src/pause-state-store.js');
+  const { filePath } = fixture(t);
+  mkdirSync(join(filePath, '..'), { recursive: true });
+  writeFileSync(filePath, JSON.stringify({ version: 1, paused: true, reason: 'owner', updatedAt: 1, admin: true }));
+  assert.throws(() => new PauseStateStore({ filePath }).load(), /Invalid persisted pause state/);
+  writeFileSync(filePath, 'x'.repeat(5000));
+  assert.throws(() => new PauseStateStore({ filePath }).load(), /Invalid persisted pause state/);
+});

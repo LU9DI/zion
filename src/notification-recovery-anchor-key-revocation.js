@@ -4,6 +4,18 @@ const sha256 = value => createHash('sha256').update(value).digest('hex');
 const ID = /^[a-zA-Z0-9._:-]{1,128}$/;
 const HASH = /^[a-f0-9]{64}$/;
 const payload = e => JSON.stringify({ schemaVersion: e.schemaVersion, action: e.action, eventId: e.eventId, revokedSignerKeyId: e.revokedSignerKeyId, reasonCode: e.reasonCode, issuedAt: e.issuedAt, previousEventSha256: e.previousEventSha256 ?? null });
+// Strict v1 wire conformance (docs/WHITEPAPER.md section 12;
+// AUDIT_CURRENT_ZION P2-17): closed field set, canonical base64
+// signature of 64 bytes.
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+function decodeCanonicalSignature(value) {
+  if (typeof value !== 'string' || value.length > 128) return null;
+  const decoded = Buffer.from(value, 'base64');
+  return decoded.length === 64 && decoded.toString('base64') === value ? decoded : null;
+}
+
 
 export function notificationRecoveryAnchorRevocationSha256(event) {
   if (!event || typeof event.signature !== 'string') throw new TypeError('Malformed revocation event');
@@ -29,11 +41,11 @@ export function verifyNotificationRecoveryAnchorKeyRevocations({ events = [], au
   const seen = new Set(); const revoked = new Set(); let previousHash = null;
   for (let i = 0; i < events.length; i++) {
     const e = events[i];
-    if (!e || e.schemaVersion !== 1 || e.action !== 'revoke' || !ID.test(e.eventId ?? '') || !ID.test(e.revokedSignerKeyId ?? '') || !/^[A-Z][A-Z0-9_]{1,63}$/.test(e.reasonCode ?? '') || !Number.isSafeInteger(e.issuedAt) || typeof e.signature !== 'string') return { valid: false, code: 'revocation-event-malformed', index: i, verifiedCount: i, revokedSignerKeyIds: [...revoked] };
+    if (!exactFields(e, ['schemaVersion','action','eventId','revokedSignerKeyId','reasonCode','issuedAt','previousEventSha256','signature']) || e.schemaVersion !== 1 || e.action !== 'revoke' || !ID.test(e.eventId ?? '') || !ID.test(e.revokedSignerKeyId ?? '') || !/^[A-Z][A-Z0-9_]{1,63}$/.test(e.reasonCode ?? '') || !Number.isSafeInteger(e.issuedAt) || e.issuedAt < 0 || !(e.previousEventSha256 === null || HASH.test(e.previousEventSha256 ?? '')) || !decodeCanonicalSignature(e.signature)) return { valid: false, code: 'revocation-event-malformed', index: i, verifiedCount: i, revokedSignerKeyIds: [...revoked] };
     if (seen.has(e.eventId)) return { valid: false, code: 'revocation-event-id-reused', index: i, verifiedCount: i, revokedSignerKeyIds: [...revoked] };
     if ((e.previousEventSha256 ?? null) !== previousHash) return { valid: false, code: 'revocation-chain-break', index: i, verifiedCount: i, revokedSignerKeyIds: [...revoked] };
     if (e.issuedAt > now || now - e.issuedAt > maxAgeMs) return { valid: false, code: e.issuedAt > now ? 'revocation-issued-in-future' : 'revocation-too-old', index: i, verifiedCount: i, revokedSignerKeyIds: [...revoked] };
-    let ok = false; try { ok = verify(null, Buffer.from(payload(e)), key, Buffer.from(e.signature, 'base64')); } catch {}
+    let ok = false; try { ok = verify(null, Buffer.from(payload(e)), key, decodeCanonicalSignature(e.signature)); } catch {}
     if (!ok) return { valid: false, code: 'revocation-signature-invalid', index: i, verifiedCount: i, revokedSignerKeyIds: [...revoked] };
     seen.add(e.eventId); revoked.add(e.revokedSignerKeyId); previousHash = notificationRecoveryAnchorRevocationSha256(e);
   }

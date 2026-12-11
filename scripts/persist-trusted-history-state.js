@@ -3,6 +3,9 @@ import { closeSync, constants as fsConstants, existsSync, fsyncSync, fstatSync, 
 import { basename, dirname, join, resolve } from 'node:path';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 const schemaVersion = 1;
 
 function readState(path) {
@@ -15,7 +18,7 @@ function readState(path) {
     const after = fstatSync(fd);
     if (stat.dev !== after.dev || stat.ino !== after.ino || stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || stat.ctimeMs !== after.ctimeMs) throw new Error('Persisted trust state changed during inspection');
     const state = JSON.parse(data);
-    if (!state || state.schemaVersion !== schemaVersion || !Number.isSafeInteger(state.lastRevision) || state.lastRevision < 0 || !/^[a-f0-9]{64}$/.test(state.lastCheckpointSha256) || !Number.isSafeInteger(state.headIssuedAt) || state.headIssuedAt < 0 || typeof state.stateSha256 !== 'string') throw new Error('Persisted trust state is malformed');
+    if (!exactFields(state, ['schemaVersion', 'lastRevision', 'lastCheckpointSha256', 'headIssuedAt', 'stateSha256']) || state.schemaVersion !== schemaVersion || !Number.isSafeInteger(state.lastRevision) || state.lastRevision < 0 || !/^[a-f0-9]{64}$/.test(state.lastCheckpointSha256) || !Number.isSafeInteger(state.headIssuedAt) || state.headIssuedAt < 0 || !/^[a-f0-9]{64}$/.test(state.stateSha256)) throw new Error('Persisted trust state is malformed');
     const { stateSha256, ...body } = state;
     if (sha256(JSON.stringify(body)) !== stateSha256) throw new Error('Persisted trust state checksum mismatch');
     return state;
@@ -25,7 +28,7 @@ function readState(path) {
 /** Persist a monotonic local pin after successful verification. Protect this file and its directory independently. */
 export function persistTrustedHistoryState({ statePath, verification }) {
   if (typeof statePath !== 'string' || !statePath.trim()) throw new TypeError('statePath is required');
-  if (!verification?.valid || !Number.isSafeInteger(verification.lastRevision) || !/^[a-f0-9]{64}$/.test(verification.lastCheckpointSha256) || !Number.isSafeInteger(verification.headIssuedAt)) throw new TypeError('Only a successful, complete history verification can update trust state');
+  if (!verification?.valid || !Number.isSafeInteger(verification.lastRevision) || verification.lastRevision < 0 || !/^[a-f0-9]{64}$/.test(verification.lastCheckpointSha256) || !Number.isSafeInteger(verification.headIssuedAt) || verification.headIssuedAt < 0) throw new TypeError('Only a successful, complete history verification can update trust state');
   const path = resolve(statePath); const dir = dirname(path); mkdirSync(dir, { recursive: true });
   const lockPath = `${path}.lock`; let lockFd; let lockAcquired = false;
   try {

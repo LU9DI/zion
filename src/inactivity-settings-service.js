@@ -1,6 +1,7 @@
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { readBoundedFileSync } from './bounded-file-read.js';
 
 const DAY = 86_400_000;
 export const DEFAULT_INACTIVITY_SETTINGS = Object.freeze({
@@ -100,8 +101,12 @@ export class InactivitySettingsService {
       throw error;
     }
     if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Inactivity settings state must be a regular non-symlink file');
-    const state = JSON.parse(readFileSync(this.statePath, 'utf8'));
-    if (state?.version !== 1 || !state.settings || typeof state.settings !== 'object' || Array.isArray(state.settings) ||
+    if (stat.size > 16 * 1024 * 1024) throw new Error('Invalid persisted inactivity settings');
+    const state = JSON.parse(readBoundedFileSync(this.statePath, 16 * 1024 * 1024).toString('utf8'));
+    if (!state || typeof state !== 'object' || Array.isArray(state) ||
+      Object.keys(state).length !== 3 || !['version', 'settings', 'updatedAt'].every(k => Object.hasOwn(state, k)) ||
+      state.version !== 1 || !state.settings || typeof state.settings !== 'object' || Array.isArray(state.settings) ||
+      Object.keys(state.settings).length > 100_000 ||
       !state.updatedAt || typeof state.updatedAt !== 'object' || Array.isArray(state.updatedAt)) throw new Error('Invalid persisted inactivity settings');
     const cleanSettings = Object.create(null), cleanUpdatedAt = Object.create(null);
     for (const [identityId, settings] of Object.entries(state.settings)) {

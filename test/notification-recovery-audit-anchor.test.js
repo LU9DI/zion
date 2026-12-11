@@ -58,3 +58,13 @@ test('rejects symbolic-link registry input', async () => {
   symlinkSync(ctx.registryPath, link);
   assert.throws(() => NotificationRecoveryAuditAnchor.createCheckpoint({ registryPath: link, signerKeyId: 'anchor-key', privateKey: ctx.privateKey, issuedAt: now }), error => error.code === 'NOTIFICATION_AUDIT_ANCHOR_UNSAFE_REGISTRY');
 });
+
+test('rejects registry state with unknown top-level fields', () => {
+  const ctx = setup();
+  const state = { schemaVersion: 1, revision: 0, keys: {}, events: [], unexpected: true };
+  state.stateSha256 = createHash('sha256').update(JSON.stringify({
+    schemaVersion: 1, revision: 0, keys: {}, events: [],
+  })).digest('hex');
+  writeFileSync(ctx.registryPath, JSON.stringify(state));
+  assert.throws(() => create(ctx), error => error.code === 'NOTIFICATION_AUDIT_ANCHOR_INVALID_REGISTRY');
+});

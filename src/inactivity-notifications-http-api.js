@@ -1,3 +1,4 @@
+import { isLoopbackHostLiteral } from './loopback-host.js';
 import { createServer } from 'node:http';
 
 const ROUTE = '/api/v1/notifications/inactivity';
@@ -35,7 +36,7 @@ export class InactivityNotificationsHttpApi {
         !sessionAuthority || typeof sessionAuthority.authenticateToken !== 'function') {
       throw new TypeError('store and sessionAuthority with authenticateToken are required');
     }
-    if (typeof host !== 'string' || !host.trim() || (!allowRemoteBinding && !['127.0.0.1', '::1', 'localhost'].includes(host))) {
+    if (typeof host !== 'string' || !host.trim() || (!allowRemoteBinding && !isLoopbackHostLiteral(host))) {
       throw new TypeError('Remote binding requires allowRemoteBinding=true and a trusted TLS ingress');
     }
     if (!Number.isSafeInteger(port) || port < 0 || port > 65535 || !Number.isSafeInteger(maxRequestsPerMinute) ||
@@ -89,7 +90,8 @@ export class InactivityNotificationsHttpApi {
       if (this.requests.size > 2048) this.requests.delete(this.requests.keys().next().value);
 
       const authorization = req.headers.authorization;
-      if (typeof authorization !== 'string' || !authorization.startsWith('Bearer ') || !authorization.slice(7).trim()) {
+      if (typeof authorization !== 'string' || !authorization.startsWith('Bearer ') || !authorization.slice(7).trim() ||
+          Buffer.byteLength(authorization.slice(7).trim()) > 4096) {
         return send(res, 401, { error: 'unauthorized' });
       }
       let session;
@@ -100,15 +102,17 @@ export class InactivityNotificationsHttpApi {
       if (req.method === 'GET') {
         const status = url.searchParams.get('status') ?? 'all';
         const rawLimit = url.searchParams.get('limit') ?? '100';
+        const queryKeys = [...url.searchParams.keys()];
         if (!['all', 'pending', 'delivered', 'ambiguous'].includes(status) || !/^[1-9]\d{0,2}$/u.test(rawLimit) || Number(rawLimit) > 500 ||
-            [...url.searchParams.keys()].some(key => !['status', 'limit'].includes(key))) {
+            queryKeys.some(key => !['status', 'limit'].includes(key)) || new Set(queryKeys).size !== queryKeys.length) {
           return send(res, 400, { error: 'invalid_query' });
         }
         const notifications = await this.store.list(session.identityId, { status, limit: Number(rawLimit) });
         return send(res, 200, { ok: true, notifications: notifications.map(publicRecord) });
       }
 
-      if (req.headers['content-length'] && Number(req.headers['content-length']) > 0) return send(res, 400, { error: 'request_body_not_allowed' });
+      if (url.search) return send(res, 400, { error: 'invalid_query' });
+      if (req.headers['transfer-encoding'] || (req.headers['content-length'] && Number(req.headers['content-length']) > 0)) return send(res, 400, { error: 'request_body_not_allowed' });
       const notification = await this.store.markViewed(session.identityId, viewedMatch[1]);
       return send(res, 200, { ok: true, notification: publicRecord(notification) });
     } catch (error) {

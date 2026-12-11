@@ -26,9 +26,15 @@
     try { raw = storage?.getItem(KEY); }
     catch { return { ...defaults, persistence: 'storage-unavailable' }; }
     if (!raw) return { ...defaults, persistence: 'default' };
+    if (typeof raw !== 'string' || raw.length > 4096) return { ...defaults, persistence: 'invalid-reset' };
     let parsed;
     try { parsed = JSON.parse(raw); }
     catch { return { ...defaults, persistence: 'invalid-reset' }; }
+    const keys = Object.keys(defaults);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+        Object.keys(parsed).length !== keys.length || !keys.every(key => Object.hasOwn(parsed, key) && Number.isInteger(parsed[key]))) {
+      return { ...defaults, persistence: 'invalid-reset' };
+    }
     const result = validate(parsed);
     return result.ok ? { ...result.value, persistence: 'saved-local' } : { ...defaults, persistence: 'invalid-reset' };
   }

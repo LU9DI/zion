@@ -59,3 +59,15 @@ test('fails closed when a catalog lock is already held', async t => {
   await mkdir(path.join(root, '.catalog.lock'));
   await assert.rejects(catalog.recordReplication({ chunkId: id('chunk'), bytes: 100 }), /lock is busy/);
 });
+
+test('persisted catalog with unknown fields fails closed on load', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'rea-catalog-')); t.after(() => rm(root, { recursive: true, force: true }));
+  const chunkId = id('chunk'), nodeId = id('node');
+  const catalog = new ReplicaCatalog(root); await catalog.init();
+  await catalog.recordReplication({ chunkId, bytes: 100, desiredReplicas: 1, receipts: [receipt(chunkId, nodeId)] });
+  const { readFile } = await import('node:fs/promises');
+  const state = JSON.parse(await readFile(path.join(root, 'catalog.json'), 'utf8'));
+  state.entries[chunkId].admin = true;
+  await writeFile(path.join(root, 'catalog.json'), JSON.stringify(state));
+  await assert.rejects(new ReplicaCatalog(root).init(), /entry validation failed/);
+});

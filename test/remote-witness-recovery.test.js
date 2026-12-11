@@ -76,3 +76,17 @@ test('abandoned witness state lock fails closed and remains available for operat
   assert.equal(readFileSync(join(lockPath, 'owner'), 'utf8'), ownerEvidence);
   assert.equal(existsSync(statePath), false, 'no state should be committed when lock acquisition fails');
 });
+
+test('witness state with unknown fields fails closed and is preserved', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'zion-witness-closed-state-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const statePath = join(dir, 'state.json');
+  const state = JSON.stringify({ schemaVersion: 2, sequence: 7, consumedNonces: [], unexpected: true });
+  writeFileSync(statePath, state, { mode: 0o600 });
+  const port = 22000 + Math.floor(Math.random() * 20000);
+  const { endpoint, token } = await startWitness(t, { dir, statePath, port });
+  const { response, body } = await challengeRequest(endpoint, token);
+  assert.equal(response.status, 503);
+  assert.equal(body.error, 'witness_state_unavailable');
+  assert.equal(readFileSync(statePath, 'utf8'), state);
+});

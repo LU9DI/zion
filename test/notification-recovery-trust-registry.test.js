@@ -117,3 +117,19 @@ test('rejects a modified audit event even when the outer state digest is recompu
   writeFileSync(registryPath, JSON.stringify(state));
   assert.throws(() => new NotificationRecoveryTrustRegistry({ statePath: registryPath }), error => error.code === 'NOTIFICATION_TRUST_REGISTRY_AUDIT_CHAIN_FAILURE');
 });
+
+test('malformed or oversized trust registry lock is not stolen', () => {
+  const { registry, registryPath, publicKey } = setup();
+  registry.lockTimeoutMs = 100;
+  for (const lock of [
+    JSON.stringify({ pid: 999999, createdAt: Date.now(), token: 'not-a-uuid', unexpected: true }),
+    `${' '.repeat(5000)}${JSON.stringify({ pid: 999999, createdAt: Date.now(), token: 'a1000000-0000-4000-8000-000000000001' })}`,
+  ]) {
+    writeFileSync(`${registryPath}.lock`, lock, { mode: 0o600 });
+    assert.throws(() => registry.trustKey({
+      keyId: 'blocked-key', publicKey, actor: 'security-admin:test',
+      reason: 'Must not steal a malformed lock.', now: now + 2000,
+    }), error => error.code === 'NOTIFICATION_TRUST_REGISTRY_LOCK_TIMEOUT');
+    assert.equal(readFileSync(`${registryPath}.lock`, 'utf8'), lock);
+  }
+});

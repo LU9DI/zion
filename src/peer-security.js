@@ -74,14 +74,21 @@ export function verifyPeerMessage(message, { now = Date.now(), maxClockSkewMs = 
     if (typeof message.timestamp !== 'number' || !Number.isSafeInteger(message.timestamp) || Math.abs(now - message.timestamp) > maxClockSkewMs) return { ok: false, reason: 'stale-timestamp' };
     if (typeof message.nonce !== 'string' || !/^[a-f0-9]{32,128}$/.test(message.nonce)) return { ok: false, reason: 'invalid-nonce' };
     if (typeof message.publicKeyPem !== 'string' || typeof message.signature !== 'string' || !message.payload || typeof message.payload !== 'object') return { ok: false, reason: 'invalid-envelope' };
+    // Pin the identity key type and bound key/signature text before paying
+    // for payload canonicalisation: node identities are Ed25519 (SPKI PEM is
+    // ~113 chars, signature 88 base64 chars), so anything larger is not a
+    // peer identity this protocol issues.
+    if (message.publicKeyPem.length > 512 || message.signature.length > 128 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(message.signature)) return { ok: false, reason: 'invalid-envelope' };
+    const publicKey = createPublicKey(message.publicKeyPem);
+    if (publicKey.asymmetricKeyType !== 'ed25519') return { ok: false, reason: 'invalid-key-type' };
+    const derivedId = createHash('sha256').update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
+    if (derivedId !== message.nodeId) return { ok: false, reason: 'identity-mismatch' };
     // Canonical key order is nodeId, nonce, payload, timestamp, version; assembling the body text reuses the
     // payload canonicalisation to also report its exact size, so callers need no second serialisation pass.
     const payloadText = canonical(message.payload);
     const bytes = Buffer.from(`{"nodeId":${JSON.stringify(message.nodeId)},"nonce":${JSON.stringify(message.nonce)},"payload":${payloadText},"timestamp":${canonical(message.timestamp)},"version":${canonical(message.version)}}`);
     if (bytes.length > maxBytes) return { ok: false, reason: 'message-too-large' };
-    const publicKey = createPublicKey(message.publicKeyPem);
-    const derivedId = createHash('sha256').update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
-    if (derivedId !== message.nodeId) return { ok: false, reason: 'identity-mismatch' };
     if (!verify(null, bytes, publicKey, Buffer.from(message.signature, 'base64'))) return { ok: false, reason: 'bad-signature' };
     return { ok: true, nodeId: derivedId, payload: message.payload, payloadBytes: Buffer.byteLength(payloadText) };
   } catch { return { ok: false, reason: 'malformed-message' }; }
@@ -149,6 +156,41 @@ export class ReplayGuard {
     if (this.seen.has(key) || this.seen.size >= this.maxEntries) return false;
     const expires = now + this.ttlMs;
     this.seen.set(key, expires); this.#pushExpiry({ key, expires }); return true;
+  }
+  /**
+   * Serializable snapshot of unexpired entries (B9), so a caller that owns
+   * process lifecycle can persist replay state across a restart inside the
+   * timestamp window instead of silently reopening it. The guard itself
+   * does no I/O: where/when to persist (shutdown hook, periodic checkpoint,
+   * fsync policy) is a deployment decision. Entries carry only
+   * nodeId:nonce keys and expiry times, never payloads.
+   */
+  snapshot(now = Date.now()) {
+    if (!Number.isSafeInteger(now)) throw new RangeError('Invalid replay snapshot clock');
+    this.#prune(now);
+    return Object.freeze({ version: 1, entries: Object.freeze([...this.seen.entries()].map(([key, expires]) => Object.freeze([key, expires]))) });
+  }
+  /**
+   * Restores a snapshot into an empty guard at startup. Fails closed on any
+   * malformed, duplicate, over-capacity or implausibly long-lived entry:
+   * a tampered state file must not pin the cache or extend replay windows.
+   * Already-expired entries are dropped. Returns the restored count.
+   */
+  restore(state, now = Date.now()) {
+    if (this.seen.size > 0) throw new Error('Replay guard restore requires an empty guard');
+    if (!Number.isSafeInteger(now) || !state || state.version !== 1 || !Array.isArray(state.entries) ||
+      state.entries.length > this.maxEntries) throw new TypeError('Invalid replay guard snapshot');
+    const restored = new Map();
+    for (const entry of state.entries) {
+      if (!Array.isArray(entry) || entry.length !== 2 ||
+        typeof entry[0] !== 'string' || !/^[a-f0-9]{64}:[a-f0-9]{32,128}$/.test(entry[0]) ||
+        !Number.isSafeInteger(entry[1]) || entry[1] > now + this.ttlMs || restored.has(entry[0])) {
+        throw new TypeError('Invalid replay guard snapshot entry');
+      }
+      if (entry[1] > now) restored.set(entry[0], entry[1]);
+    }
+    for (const [key, expires] of restored) { this.seen.set(key, expires); this.#pushExpiry({ key, expires }); }
+    return restored.size;
   }
 }
 

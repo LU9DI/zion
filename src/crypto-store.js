@@ -1,7 +1,8 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import { mkdir, open, link, unlink, lstat, chmod, readdir, readFile, rename, rm } from 'node:fs/promises';
+import { mkdir, open, link, unlink, lstat, chmod, readdir, rename, rm } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
+import { readBoundedFile, readLockOwnerFile } from './bounded-file-read.js';
 
 const digest = data => createHash('sha256').update(data).digest('hex');
 const MAGIC = Buffer.from('REAC1');
@@ -50,13 +51,9 @@ export class EncryptedChunkStore {
   }
 
   async #readRegularFile(filePath) {
-    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-    const handle = await open(filePath, fsConstants.O_RDONLY | noFollow);
-    try {
-      const info = await handle.stat();
-      if (!info.isFile()) throw new Error('Stored chunk path is not a regular file');
-      return await handle.readFile();
-    } finally { await handle.close(); }
+    // Ceiling is enforced from fstat before reading (B5), matching the
+    // opaque replica store; get() re-checks the length after the read.
+    return readBoundedFile(filePath, this.maxChunkBytes + ENVELOPE_OVERHEAD);
   }
 
   chunkPath(id) {
@@ -106,7 +103,7 @@ export class EncryptedChunkStore {
     finally {
       // Only the process holding this exact token may release the lock.
       try {
-        const owner = JSON.parse(await readFile(path.join(this.lockPath, 'owner.json'), 'utf8'));
+        const owner = await readLockOwnerFile(path.join(this.lockPath, 'owner.json'));
         if (owner.pid === process.pid && owner.token === token) {
           await rm(this.lockPath, { recursive: true, force: true });
         }
@@ -120,7 +117,7 @@ export class EncryptedChunkStore {
     try {
       info = await lstat(this.lockPath);
       if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Storage writer lock is not a real directory');
-      owner = JSON.parse(await readFile(path.join(this.lockPath, 'owner.json'), 'utf8'));
+      owner = await readLockOwnerFile(path.join(this.lockPath, 'owner.json'));
     } catch (error) {
       if (error.code === 'ENOENT') return;
       // A crash between creating the lock directory and writing owner.json is

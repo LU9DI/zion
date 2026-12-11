@@ -1,0 +1,44 @@
+{
+  "description": "Zion genesis canonical-encoding test vector (docs/PROTOCOL_IMMUTABILITY.md section 6). This is a disposable test fixture only: it is NOT a production genesis, its parameters are not frozen, and its NetworkID must not be copied into a production release or used to identify a real network. canonicalGenesis is the UTF-8 canonical JSON (sorted keys, safe integers only); networkId is \"zion:\" plus lowercase hex SHA-256 of the ASCII domain separator \"ZION-GENESIS-V1\" followed by one NUL byte followed by the canonical bytes.",
+  "genesis": {
+    "schemaVersion": 1,
+    "networkName": "zion-test-vector-not-production",
+    "protocolMajor": 1,
+    "genesisTime": 1800000000,
+    "serialization": "canonical-json-v1",
+    "crypto": {
+      "identity": "Ed25519",
+      "signature": "Ed25519",
+      "hash": "SHA-256",
+      "aead": "AES-256-GCM"
+    },
+    "contentAddress": {
+      "algorithm": "SHA-256",
+      "encoding": "lowercase-hex"
+    },
+    "erasureCoding": {
+      "algorithm": "Reed-Solomon",
+      "dataShards": 10,
+      "parityShards": 20
+    },
+    "limits": {
+      "maxFrameBytes": 262144,
+      "maxMessageBytes": 262144,
+      "maxTtlMs": 600000,
+      "maxHops": 16
+    },
+    "replay": {
+      "maxClockSkewMs": 120000,
+      "nonceBytes": 16,
+      "retentionMs": 120000
+    },
+    "rules": {
+      "gossipIsDiscoveryOnly": true,
+      "localResourceLimitsAreAuthoritative": true,
+      "breakingChangesRequireNewNetwork": true
+    }
+  },
+  "canonicalGenesis": "{\"contentAddress\":{\"algorithm\":\"SHA-256\",\"encoding\":\"lowercase-hex\"},\"crypto\":{\"aead\":\"AES-256-GCM\",\"hash\":\"SHA-256\",\"identity\":\"Ed25519\",\"signature\":\"Ed25519\"},\"erasureCoding\":{\"algorithm\":\"Reed-Solomon\",\"dataShards\":10,\"parityShards\":20},\"genesisTime\":1800000000,\"limits\":{\"maxFrameBytes\":262144,\"maxHops\":16,\"maxMessageBytes\":262144,\"maxTtlMs\":600000},\"networkName\":\"zion-test-vector-not-production\",\"protocolMajor\":1,\"replay\":{\"maxClockSkewMs\":120000,\"nonceBytes\":16,\"retentionMs\":120000},\"rules\":{\"breakingChangesRequireNewNetwork\":true,\"gossipIsDiscoveryOnly\":true,\"localResourceLimitsAreAuthoritative\":true},\"schemaVersion\":1,\"serialization\":\"canonical-json-v1\"}",
+  "canonicalGenesisSha256": "323a8588b3a7e482d36d20200d16e67e95dbb268b34ae258b8391b5262d6af43",
+  "networkId": "zion:45a0266b7c5ee32808e31601bcf2dcecfad566f26558a4d14d2573ed8a0d9490"
+}

@@ -20,12 +20,32 @@ function responsePayload({ version, peerNodeId, response }) {
   return JSON.stringify({ version, peerNodeId, response });
 }
 function validId(value) { return typeof value === 'string' && ID.test(value); }
+// Strict v1 wire conformance (docs/WHITEPAPER.md section 12;
+// AUDIT_CURRENT_ZION P2-17): closed envelope field sets, bounded PEM,
+// canonical base64 signature of 64 bytes.
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+function decodeCanonicalSignature(value) {
+  if (typeof value !== 'string' || value.length > 128) return null;
+  const decoded = Buffer.from(value, 'base64');
+  return decoded.length === 64 && decoded.toString('base64') === value ? decoded : null;
+}
+function privateMatchesIdentity(identity) {
+  try {
+    return identity.privateKey.asymmetricKeyType === 'ed25519' &&
+      sha256(createPublicKey(identity.privateKey).export({ type:'spki', format:'der' })) === identity.nodeId;
+  } catch { return false; }
+}
 function validChallengeId(value) { return typeof value === 'string' && /^[a-f0-9]{32}$/.test(value); }
 
 /** Sign an audit challenge so peers can authenticate who requested the proof. */
 export function signStorageAuditChallenge({ challenge, auditorIdentity, expiresAt } = {}) {
-  if (!challenge || !Number.isSafeInteger(expiresAt) || expiresAt <= 0 || !auditorIdentity?.privateKey || !validId(auditorIdentity.nodeId) ||
-      nodeIdFromPublicKey(auditorIdentity.publicKeyPem) !== auditorIdentity.nodeId) {
+  if (!exactFields(challenge, ['version','challengeId','root','byteLength','leafSize','leafCount','indices']) ||
+      !Number.isSafeInteger(expiresAt) || expiresAt <= 0 || !auditorIdentity?.privateKey || !validId(auditorIdentity.nodeId) ||
+      typeof auditorIdentity.publicKeyPem !== 'string' || auditorIdentity.publicKeyPem.length > 512 ||
+      nodeIdFromPublicKey(auditorIdentity.publicKeyPem) !== auditorIdentity.nodeId ||
+      !privateMatchesIdentity(auditorIdentity)) {
     throw new TypeError('Invalid auditor identity or challenge');
   }
   const envelope = { version:1, auditorNodeId:auditorIdentity.nodeId,
@@ -35,14 +55,16 @@ export function signStorageAuditChallenge({ challenge, auditorIdentity, expiresA
 
 /** Verify challenge signature and bind the claimed auditor ID to its Ed25519 public key. */
 export function verifyStorageAuditChallenge(envelope, { isTrustedAuditor = () => false, now = Date.now() } = {}) {
-  if (!envelope || envelope.version !== 1 || !envelope.challenge ||
+  if (!exactFields(envelope, ['version','auditorNodeId','auditorPublicKeyPem','expiresAt','challenge','signature']) ||
+      envelope.version !== 1 ||
+      !exactFields(envelope.challenge, ['version','challengeId','root','byteLength','leafSize','leafCount','indices']) ||
       !validId(envelope.auditorNodeId) || !Number.isSafeInteger(envelope.expiresAt) || envelope.expiresAt <= now || typeof envelope.auditorPublicKeyPem !== 'string' ||
-      envelope.auditorPublicKeyPem.length > 8192 || typeof envelope.signature !== 'string' ||
-      envelope.signature.length > 1024 || typeof isTrustedAuditor !== 'function') return { ok:false, reason:'invalid-envelope' };
+      envelope.auditorPublicKeyPem.length > 512 || !decodeCanonicalSignature(envelope.signature) ||
+      typeof isTrustedAuditor !== 'function') return { ok:false, reason:'invalid-envelope' };
   try {
     if (nodeIdFromPublicKey(envelope.auditorPublicKeyPem) !== envelope.auditorNodeId ||
         isTrustedAuditor(envelope.auditorNodeId, envelope.auditorPublicKeyPem) !== true ||
-        !verify(null, Buffer.from(challengePayload(envelope)), createPublicKey(envelope.auditorPublicKeyPem), Buffer.from(envelope.signature,'base64'))) {
+        !verify(null, Buffer.from(challengePayload(envelope)), createPublicKey(envelope.auditorPublicKeyPem), decodeCanonicalSignature(envelope.signature))) {
       return { ok:false, reason:'untrusted-or-invalid-auditor' };
     }
   } catch { return { ok:false, reason:'untrusted-or-invalid-auditor' }; }
@@ -51,8 +73,10 @@ export function verifyStorageAuditChallenge(envelope, { isTrustedAuditor = () =>
 
 /** Sign the sampled Merkle proof response with the storage provider's peer identity. */
 export function signStorageAuditResponse({ response, peerIdentity } = {}) {
-  if (!response || !peerIdentity?.privateKey || !validId(peerIdentity.nodeId) ||
-      nodeIdFromPublicKey(peerIdentity.publicKeyPem) !== peerIdentity.nodeId) throw new TypeError('Invalid peer identity or response');
+  if (!exactFields(response, ['version','challengeId','root','samples']) || !peerIdentity?.privateKey || !validId(peerIdentity.nodeId) ||
+      typeof peerIdentity.publicKeyPem !== 'string' || peerIdentity.publicKeyPem.length > 512 ||
+      nodeIdFromPublicKey(peerIdentity.publicKeyPem) !== peerIdentity.nodeId ||
+      !privateMatchesIdentity(peerIdentity)) throw new TypeError('Invalid peer identity or response');
   const payload = { version:1, peerNodeId:peerIdentity.nodeId, response };
   return Object.freeze({ ...payload, peerPublicKeyPem:peerIdentity.publicKeyPem,
     signature:sign(null, Buffer.from(responsePayload(payload)), peerIdentity.privateKey).toString('base64') });
@@ -127,14 +151,15 @@ export class StorageAuditSessions {
     }
     const session = this.pending.get(id);
     if (session.expiresAt <= now) { this.pending.delete(id); return { ok:false, reason:'expired-challenge' }; }
-    if (!signedResponse || signedResponse.version !== 1 || signedResponse.peerNodeId !== session.peerNodeId ||
-        typeof signedResponse.peerPublicKeyPem !== 'string' || signedResponse.peerPublicKeyPem.length > 8192 ||
-        typeof signedResponse.signature !== 'string' || signedResponse.signature.length > 1024) return { ok:false, reason:'invalid-peer-envelope' };
+    if (!exactFields(signedResponse, ['version','peerNodeId','response','peerPublicKeyPem','signature']) ||
+        signedResponse.version !== 1 || signedResponse.peerNodeId !== session.peerNodeId ||
+        typeof signedResponse.peerPublicKeyPem !== 'string' || signedResponse.peerPublicKeyPem.length > 512 ||
+        !decodeCanonicalSignature(signedResponse.signature)) return { ok:false, reason:'invalid-peer-envelope' };
     try {
       if (nodeIdFromPublicKey(signedResponse.peerPublicKeyPem) !== session.peerNodeId ||
           this.isTrustedPeer(session.peerNodeId, signedResponse.peerPublicKeyPem) !== true ||
           !verify(null, Buffer.from(responsePayload({version:1,peerNodeId:signedResponse.peerNodeId,response:signedResponse.response})),
-            createPublicKey(signedResponse.peerPublicKeyPem), Buffer.from(signedResponse.signature,'base64'))) {
+            createPublicKey(signedResponse.peerPublicKeyPem), decodeCanonicalSignature(signedResponse.signature))) {
         return { ok:false, reason:'invalid-peer-signature' };
       }
     } catch { return { ok:false, reason:'invalid-peer-signature' }; }

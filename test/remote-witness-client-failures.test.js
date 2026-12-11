@@ -181,3 +181,16 @@ test('remote witness client: successful requests prohibit redirects and use a de
   assert.equal(captured.signal.aborted, false);
   assert.equal(captured.url, base.endpoint);
 });
+
+test('remote witness client: credential document with unknown fields never commits evidence', async t => {
+  const { base, outputPath } = fixture(t);
+  writeFileSync(base.tokenFile, JSON.stringify({
+    schemaVersion: 1,
+    clients: [{ id: 'client-a', token: 't'.repeat(48), enabled: true, admin: true }],
+  }));
+  await assert.rejects(requestRemoteWitness({
+    ...base, clientId: 'client-a',
+    fetchImpl: async () => { throw new Error('fetch must not be called'); },
+  }), /credential file/);
+  assert.equal(existsSync(outputPath), false);
+});

@@ -1,4 +1,4 @@
-import { constants as fsConstants, closeSync, fstatSync, lstatSync, openSync, readSync, readdirSync } from 'node:fs';
+import { constants as fsConstants, closeSync, fstatSync, lstatSync, openSync, opendirSync, readSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -39,7 +39,7 @@ function readRegularNoFollow(path) {
 
 /** Read-only inventory of temporary files created by request-remote-witness.js. */
 export function diagnoseWitnessEvidence(outputPath) {
-  if (typeof outputPath !== 'string' || outputPath.trim() === '') throw new TypeError('outputPath is required');
+  if (typeof outputPath !== 'string' || outputPath.trim() === '' || outputPath.length > 4096) throw new TypeError('outputPath is required');
   const target = resolve(outputPath);
   const dir = dirname(target);
   const base = basename(target);
@@ -48,9 +48,23 @@ export function diagnoseWitnessEvidence(outputPath) {
     catch (error) { if (error?.code === 'ENOENT') return null; throw error; }
   })();
   const artifacts = [];
-
-  for (const name of readdirSync(dir).sort()) {
-    if (!name.startsWith(`${base}.`) || !name.endsWith('.tmp')) continue;
+  let truncated = false;
+  const directory = opendirSync(dir);
+  const names = [];
+  try {
+    let scanned = 0;
+    for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+      scanned += 1;
+      if (scanned > 1_000_000) { truncated = true; break; }
+      if (!entry.name.startsWith(`${base}.`) || !entry.name.endsWith('.tmp')) continue;
+      const token = entry.name.slice(base.length + 1, -4);
+      if (!UUID.test(token)) continue;
+      if (names.length >= 1000) { truncated = true; break; }
+      names.push(entry.name);
+    }
+  } finally { directory.closeSync(); }
+  names.sort();
+  for (const name of names) {
     const token = name.slice(base.length + 1, -4);
     if (!UUID.test(token)) continue; // Ignore unrelated/manual files; never infer ownership from a vague suffix.
     const path = resolve(dir, name);
@@ -92,6 +106,7 @@ export function diagnoseWitnessEvidence(outputPath) {
     mode: 'read-only-diagnostic',
     destination: { path: target, exists: Boolean(destination), isRegularFile: Boolean(destination?.isFile()), mode: destination ? (destination.mode & 0o777).toString(8).padStart(3, '0') : null },
     artifactCount: artifacts.length,
+    truncated,
     artifacts,
     recoveryPerformed: false,
     maxInspectBytes: MAX_INSPECT_BYTES,
@@ -101,11 +116,11 @@ export function diagnoseWitnessEvidence(outputPath) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [outputPath, ...extra] = process.argv.slice(2);
-  if (!outputPath || extra.length) {
+  if (!outputPath || outputPath.length > 4096 || extra.length) {
     console.error('Usage: node scripts/diagnose-witness-evidence.js <evidence-output.json>');
     process.exitCode = 2;
   } else {
     try { console.log(JSON.stringify(diagnoseWitnessEvidence(outputPath), null, 2)); }
-    catch (error) { console.error(`Witness evidence diagnostic failed: ${error.message}`); process.exitCode = 1; }
+    catch (error) { console.error(`Witness evidence diagnostic failed: ${String(error?.message ?? 'failed').slice(0, 512)}`); process.exitCode = 1; }
   }
 }

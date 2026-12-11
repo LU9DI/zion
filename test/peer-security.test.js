@@ -217,3 +217,46 @@ test('canonical string fast path is byte-identical to an independent JSON.string
     assert.equal(payloadBytes, Buffer.byteLength(referenceCanonical(payload)));
   }
 });
+
+test('peer verification pins Ed25519 identity keys and bounds key/signature text', async () => {
+  const { generateKeyPairSync, createHash } = await import('node:crypto');
+  const identity = createNodeIdentity();
+  const message = signPeerMessage(identity, { type: 'PING' }, { now: 1000, nonce: 'e'.repeat(32) });
+  assert.equal(verifyPeerMessage(message, { now: 1000 }).ok, true);
+  // Oversized key/signature text is refused before parsing/canonicalising.
+  assert.equal(verifyPeerMessage({ ...message, publicKeyPem: 'x'.repeat(513) }, { now: 1000 }).reason, 'invalid-envelope');
+  assert.equal(verifyPeerMessage({ ...message, signature: 'A'.repeat(129) }, { now: 1000 }).reason, 'invalid-envelope');
+  assert.equal(verifyPeerMessage({ ...message, signature: 'not base64!' }, { now: 1000 }).reason, 'invalid-envelope');
+  // A non-Ed25519 key is refused even when the nodeId honestly derives from it.
+  const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const pem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const nodeId = createHash('sha256').update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
+  assert.equal(verifyPeerMessage({ ...message, publicKeyPem: pem, nodeId }, { now: 1000 }).reason, 'invalid-key-type');
+});
+
+test('B9: replay guard snapshot/restore survives a restart inside the window and fails closed on tampering', () => {
+  const guard = new ReplayGuard({ ttlMs: 120_000, maxEntries: 10 });
+  const message = { nodeId: 'a'.repeat(64), nonce: 'b'.repeat(32) };
+  assert.equal(guard.accept(message, 1_000), true);
+  const state = JSON.parse(JSON.stringify(guard.snapshot(2_000)));
+  const restarted = new ReplayGuard({ ttlMs: 120_000, maxEntries: 10 });
+  assert.equal(restarted.restore(state, 3_000), 1);
+  assert.equal(restarted.has(message), true);
+  assert.equal(restarted.accept(message, 3_000), false, 'replayed frame after restart must be rejected');
+  // Expired entries restore as nothing.
+  const later = new ReplayGuard({ ttlMs: 120_000, maxEntries: 10 });
+  assert.equal(later.restore(state, 200_000), 0);
+  // Tampered or implausible state fails closed and leaves the guard empty.
+  for (const bad of [
+    { version: 2, entries: [] },
+    { version: 1, entries: [['not-a-key', 50_000]] },
+    { version: 1, entries: [[`${'a'.repeat(64)}:${'b'.repeat(32)}`, 999_999_999]] },
+    { version: 1, entries: [[`${'a'.repeat(64)}:${'b'.repeat(32)}`, 50_000], [`${'a'.repeat(64)}:${'b'.repeat(32)}`, 50_000]] },
+    { version: 1, entries: Array.from({ length: 11 }, (_, i) => [`${'a'.repeat(64)}:${String(i).padStart(32, '0')}`, 50_000]) }
+  ]) {
+    const fresh = new ReplayGuard({ ttlMs: 120_000, maxEntries: 10 });
+    assert.throws(() => fresh.restore(bad, 3_000), TypeError);
+    assert.equal(fresh.seen.size, 0);
+  }
+  assert.throws(() => restarted.restore(state, 3_000), /empty guard/);
+});

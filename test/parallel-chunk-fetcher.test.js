@@ -260,3 +260,85 @@ test('late frames for a cancelled request are dropped even with a mismatched chu
   assert.equal(service.bufferedBytes, 0);
   assert.equal(service.transfers.size, 0);
 });
+
+test('B4: parallel fetch enforces caller-input ceilings before touching the network', async () => {
+  const storageService = {
+    identity: { nodeId: 'b'.repeat(64) }, maxTransfers: 2, maxBufferedBytes: 2048, maxChunkBytes: 1024,
+    async fetchChunk() { throw new Error('must not fetch'); }
+  };
+  const peer = { nodeId: 'a'.repeat(64), socket: { destroyed: false, writable: true } };
+  const chunkId = 'c'.repeat(64);
+  await assert.rejects(fetchChunksParallel({ transport: { send() {} }, storageService, peers: [peer],
+    chunks: [chunkId, chunkId, chunkId], maxChunks: 2 }), TypeError);
+  await assert.rejects(fetchChunksParallel({ transport: { send() {} }, storageService, peers: [peer, peer],
+    chunks: [chunkId], maxPeers: 1 }), TypeError);
+  await assert.rejects(fetchChunksParallel({ transport: { send() {} }, storageService, peers: [peer],
+    chunks: [{ chunkId, peerIds: [peer.nodeId, peer.nodeId] }], maxPeers: 1 }), TypeError);
+  await assert.rejects(fetchChunksParallel({ transport: { send() {} }, storageService, peers: [peer],
+    chunks: [chunkId], maxWorkers: 0 }), TypeError);
+  await assert.rejects(fetchChunksParallel({ transport: { send() {} }, storageService, peers: [peer],
+    chunks: [chunkId], maxChunks: 100_001 }), TypeError);
+});
+
+test('B4: duplicate chunk requests are fetched once and every position is filled', async () => {
+  const bytes = envelope(500); const chunkId = sha(bytes);
+  let fetches = 0;
+  const storageService = {
+    identity: { nodeId: 'b'.repeat(64) }, maxTransfers: 2, maxBufferedBytes: 2048, maxChunkBytes: 1024,
+    async fetchChunk() { fetches++; return Buffer.from(bytes); }
+  };
+  const peer = { nodeId: 'a'.repeat(64), socket: { destroyed: false, writable: true } };
+  const got = await fetchChunksParallel({ transport: { send() {} }, storageService, peers: [peer],
+    chunks: [chunkId, { chunkId, peerIds: [peer.nodeId] }, chunkId] });
+  // The unrestricted duplicates coalesce; the peer-restricted entry is a
+  // separate request because its failure mode differs.
+  assert.equal(fetches, 2);
+  assert.equal(got.length, 3);
+  got.forEach(entry => assert.deepEqual(entry, bytes));
+  got[0][0] ^= 0xff;
+  assert.notDeepEqual(got[2], got[0], 'duplicate positions must not alias the same Buffer');
+});
+
+test('B4: worker ceiling bounds concurrent fetches across many peers', async () => {
+  let active = 0; let peak = 0;
+  const storageService = {
+    identity: { nodeId: 'f'.repeat(64) }, maxTransfers: 64, maxBufferedBytes: 64 * 1024, maxChunkBytes: 1024,
+    async fetchChunk() { throw new Error('replaced below'); }
+  };
+  const peers = Array.from({ length: 8 }, (_, i) => ({
+    nodeId: String(i).repeat(64).replaceAll('0', 'a'),
+    socket: { destroyed: false, writable: true }
+  }));
+  const payloads = Array.from({ length: 8 }, (_, i) => Buffer.from(`chunk-${i}`));
+  storageService.fetchChunk = async (_t, _s, _p, chunkId) => {
+    active++; peak = Math.max(peak, active);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    active--;
+    return payloads.find(payload => sha(payload) === chunkId);
+  };
+  const got = await fetchChunksParallel({ transport: { send() {} }, storageService, peers,
+    chunks: payloads.map(sha), concurrencyPerPeer: 4, maxWorkers: 3 });
+  assert.equal(got.length, 8);
+  assert.ok(peak <= 3, `peak concurrency ${peak} exceeded maxWorkers`);
+});
+
+test('B4: fetchChunk bounds pending requests globally and per peer', async () => {
+  const service = new PeerStorageService({ identity: createNodeIdentity(), store: {},
+    maxPendingGets: 2, maxPendingGetsPerPeer: 1 });
+  const socket = new EventEmitter(); socket.destroyed = false; socket.writable = true;
+  const transport = { send() {} };
+  const peerA = createNodeIdentity().nodeId; const peerB = createNodeIdentity().nodeId;
+  const controller = new AbortController();
+  const first = service.fetchChunk(transport, socket, peerA, 'a'.repeat(64), { signal: controller.signal });
+  await new Promise(resolve => setImmediate(resolve));
+  await assert.rejects(service.fetchChunk(transport, socket, peerA, 'b'.repeat(64)),
+    error => error.code === 'REA_PENDING_GET_CAPACITY');
+  const second = service.fetchChunk(transport, socket, peerB, 'c'.repeat(64), { signal: controller.signal });
+  await new Promise(resolve => setImmediate(resolve));
+  await assert.rejects(service.fetchChunk(transport, socket, createNodeIdentity().nodeId, 'd'.repeat(64)),
+    error => error.code === 'REA_PENDING_GET_CAPACITY');
+  controller.abort();
+  await assert.rejects(first, error => error.name === 'AbortError');
+  await assert.rejects(second, error => error.name === 'AbortError');
+  assert.equal(service.pendingGets.size, 0);
+});

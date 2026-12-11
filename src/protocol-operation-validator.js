@@ -8,8 +8,12 @@ function canonicalBase64(value) {
   if (typeof value !== 'string' || value.length === 0 || value.length % 4 !== 0 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) return false;
   return Buffer.from(value, 'base64').toString('base64') === value;
 }
+const exactKeys = (value, keys) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 function validRequest(r, now, limits) {
-  return !!r && r.type === 'STORE_REQUEST' && HEX32.test(r.requestId ?? '') && HEX64.test(r.chunkId ?? '') &&
+  return exactKeys(r, ['type', 'requestId', 'chunkId', 'targetNodeId', 'bytes', 'createdAt', 'expiresAt']) &&
+    r.type === 'STORE_REQUEST' && HEX32.test(r.requestId ?? '') && HEX64.test(r.chunkId ?? '') &&
     HEX64.test(r.targetNodeId ?? '') && int(r.bytes, 33, 64 * 1024 * 1024) && int(r.createdAt, 0, now + limits.maxClockSkewMs) &&
     int(r.expiresAt, r.createdAt, r.createdAt + limits.maxTtlMs) && r.expiresAt >= now;
 }
@@ -17,19 +21,33 @@ function validRequest(r, now, limits) {
 /** Protocol-level shape checks. Domain handlers must still verify authorization, state and persistence. */
 export function validateProtocolOperation(payload, { genesis, now = Date.now() } = {}) {
   if (!Number.isFinite(now)) return { ok: false, reason: 'invalid-clock' };
-  if (!genesis || !payload || typeof payload !== 'object' || Array.isArray(payload) || !TYPES.has(payload.type)) return { ok: false, reason: 'unsupported-operation' };
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !TYPES.has(payload.type)) return { ok: false, reason: 'unsupported-operation' };
+  // Fail closed on a malformed genesis instead of throwing into the
+  // transport handler: limits are part of the trust boundary.
+  if (!genesis || typeof genesis !== 'object' || !genesis.limits || typeof genesis.limits !== 'object' ||
+      !genesis.replay || typeof genesis.replay !== 'object' ||
+      !int(genesis.limits.maxMessageBytes, 256, 16 * 1024 * 1024) ||
+      !int(genesis.limits.maxTtlMs, 1, 7 * 24 * 60 * 60 * 1000) ||
+      !int(genesis.replay.maxClockSkewMs, 0, 24 * 60 * 60 * 1000)) return { ok: false, reason: 'invalid-genesis' };
   const limits = { ...genesis.limits, maxClockSkewMs: genesis.replay.maxClockSkewMs };
   const fail = reason => ({ ok: false, reason });
   switch (payload.type) {
     case 'PING': case 'PONG':
-      return text(payload.nonce, 128) ? { ok: true } : fail('invalid-ping-nonce');
+      return exactKeys(payload, ['type', 'nonce']) && text(payload.nonce, 128) ? { ok: true } : fail('invalid-ping-nonce');
     case 'GET_CHUNK':
-      return HEX64.test(payload.chunkId ?? '') && HEX32.test(payload.requestId ?? '') ? { ok: true } : fail('invalid-get-chunk');
+      return exactKeys(payload, ['type', 'requestId', 'chunkId']) &&
+        HEX64.test(payload.chunkId ?? '') && HEX32.test(payload.requestId ?? '') ? { ok: true } : fail('invalid-get-chunk');
     case 'STORE_CHUNK': case 'CHUNK_DATA': {
       if (!HEX32.test(payload.transferId ?? '') || !HEX64.test(payload.chunkId ?? '') ||
         !int(payload.totalBytes, 33, 64 * 1024 * 1024) || !int(payload.partCount, 1, 65536) ||
         !int(payload.partIndex, 0, payload.partCount - 1) || !text(payload.data, Math.ceil(limits.maxMessageBytes * 4 / 3)) || !canonicalBase64(payload.data)) return fail('invalid-chunk-segment');
-      if (payload.type === 'CHUNK_DATA' && !HEX32.test(payload.requestId ?? '')) return fail('invalid-chunk-request-id');
+      if (payload.type === 'CHUNK_DATA' &&
+          (!exactKeys(payload, ['type', 'transferId', 'requestId', 'chunkId', 'totalBytes', 'partIndex', 'partCount', 'data']) ||
+           !HEX32.test(payload.requestId ?? ''))) return fail('invalid-chunk-request-id');
+      if (payload.type === 'STORE_CHUNK' &&
+          !exactKeys(payload, payload.partIndex === 0
+            ? ['type', 'transferId', 'chunkId', 'totalBytes', 'partIndex', 'partCount', 'data', 'request']
+            : ['type', 'transferId', 'chunkId', 'totalBytes', 'partIndex', 'partCount', 'data'])) return fail('invalid-chunk-segment');
       if (payload.type === 'STORE_CHUNK' && payload.partIndex === 0 && !validRequest(payload.request, now, limits)) return fail('invalid-store-request');
       if (payload.type === 'STORE_CHUNK' && payload.request !== undefined && payload.partIndex !== 0) return fail('unexpected-store-request');
       return { ok: true };
@@ -37,12 +55,38 @@ export function validateProtocolOperation(payload, { genesis, now = Date.now() }
     case 'STORE_REQUEST':
       return validRequest(payload, now, limits) ? { ok: true } : fail('invalid-store-request');
     case 'STORE_RECEIPT':
-      return HEX32.test(payload.requestId ?? '') && HEX64.test(payload.chunkId ?? '') && int(payload.storedBytes, 1, 64 * 1024 * 1024) && int(payload.storedAt, 0, now + limits.maxClockSkewMs) ? { ok: true } : fail('invalid-store-receipt');
+      return exactKeys(payload, ['type', 'requestId', 'chunkId', 'storedBytes', 'storedAt']) &&
+        HEX32.test(payload.requestId ?? '') && HEX64.test(payload.chunkId ?? '') &&
+        int(payload.storedBytes, 33, 64 * 1024 * 1024) && int(payload.storedAt, 0, now + limits.maxClockSkewMs) ? { ok: true } : fail('invalid-store-receipt');
     case 'STORE_REJECTED':
-      return (payload.requestId === undefined || HEX32.test(payload.requestId)) && HEX64.test(payload.chunkId ?? '') &&
+      return (exactKeys(payload, ['type', 'chunkId', 'code', 'availableBytes']) ||
+          (exactKeys(payload, ['type', 'requestId', 'chunkId', 'code', 'availableBytes']) && HEX32.test(payload.requestId ?? ''))) &&
+        HEX64.test(payload.chunkId ?? '') &&
         ['CAPACITY_EXHAUSTED', 'FAIR_USE_LIMIT'].includes(payload.code) && int(payload.availableBytes, 0, Number.MAX_SAFE_INTEGER) ? { ok: true } : fail('invalid-store-rejected');
-    case 'MANIFEST':
-      return payload.manifest && typeof payload.manifest === 'object' && !Array.isArray(payload.manifest) ? { ok: true } : fail('invalid-manifest-envelope');
+    case 'MANIFEST': {
+      // Closed schema mirroring the signed-manifest v1 shape (B8): exact field
+      // sets, bounded chunk list, no duplicate chunk ids, totalBytes must be
+      // the chunk sum. This is shape validation only -- it does NOT verify
+      // the signature or authorize the manifest. There is currently no
+      // MANIFEST handler in src/; any future handler must run
+      // verifySignedManifest() and its own authorization before trusting
+      // chunk ids or the claimed owner.
+      const m = payload.manifest;
+      if (!exactKeys(payload, ['type', 'manifest']) ||
+        !exactKeys(m, ['version', 'ownerNodeId', 'publicKeyPem', 'createdAt', 'fileId', 'totalBytes', 'chunks', 'signature']) ||
+        m.version !== 1 || !HEX64.test(m.ownerNodeId ?? '') || !text(m.publicKeyPem, 512) ||
+        !int(m.createdAt, 0, now + limits.maxClockSkewMs) || !HEX64.test(m.fileId ?? '') ||
+        !int(m.totalBytes, 0, Number.MAX_SAFE_INTEGER) || !Array.isArray(m.chunks) || m.chunks.length > 4096 ||
+        !text(m.signature, 128) || !canonicalBase64(m.signature)) return fail('invalid-manifest-envelope');
+      const seen = new Set(); let total = 0;
+      for (const chunk of m.chunks) {
+        if (!exactKeys(chunk, ['id', 'bytes']) || !HEX64.test(chunk.id ?? '') ||
+          !int(chunk.bytes, 0, 64 * 1024 * 1024) || seen.has(chunk.id)) return fail('invalid-manifest-chunk');
+        seen.add(chunk.id); total += chunk.bytes;
+        if (!Number.isSafeInteger(total)) return fail('invalid-manifest-size');
+      }
+      return total === m.totalBytes ? { ok: true } : fail('invalid-manifest-size');
+    }
     default: return fail('unsupported-operation');
   }
 }

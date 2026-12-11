@@ -1,12 +1,83 @@
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { readBoundedFileSync } from './bounded-file-read.js';
 
 const MAX_RECORDS = 5000;
 const MAX_MESSAGE = 1000;
 const MAX_EVENT_KEY = 180;
+const MAX_STATE_BYTES_PER_RECORD = 16 * 1024;
 const TYPES = new Set(['pause-warning', 'contribution-paused', 'capacity-reduction-warning', 'capacity-reduction-pending', 'capacity-reduced']);
+const METADATA_FIELDS = new Set(['deadlineAt', 'idleMs', 'targetBytes', 'usedBytes', 'previousCapacityBytes', 'capacityBytes']);
+const RECORD_FIELDS = new Set([
+  'id', 'ownerIdentityId', 'type', 'message', 'createdAt', 'eventKey', 'metadata',
+  'deliveryStatus', 'attempts', 'lastAttemptAt', 'deliveredAt', 'deliveryReceipt', 'viewedAt',
+  'deliveryClaimToken', 'deliveryLeaseUntil', 'deliveryStartedAt',
+  'deliveryAmbiguousAt', 'deliveryAmbiguityReason',
+]);
+const REQUIRED_RECORD_FIELDS = [
+  'id', 'ownerIdentityId', 'type', 'message', 'createdAt', 'eventKey', 'metadata',
+  'deliveryStatus', 'attempts', 'lastAttemptAt', 'deliveredAt', 'deliveryReceipt', 'viewedAt',
+];
+const stateByteLimit = maxRecords => 4096 + maxRecords * MAX_STATE_BYTES_PER_RECORD;
+const isPlainObject = value => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+const isTimestamp = value => typeof value === 'string' && value.length > 0 && value.length <= 64 &&
+  Number.isFinite(Date.parse(value));
+const isNullableTimestamp = value => value === null || isTimestamp(value);
+
+function openRegularFileNoFollow(path) {
+  const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error('Notification state must be a regular non-symlink file');
+    return { fd, stat };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function readBoundedStateFileSync(path, maxBytes) {
+  const { fd, stat } = openRegularFileNoFollow(path);
+  try {
+    if (stat.size > maxBytes) {
+      throw Object.assign(new Error('Persisted notification state exceeds the configured size limit; original file was preserved'), {
+        code: 'NOTIFICATION_STORE_TOO_LARGE', statePath: path,
+      });
+    }
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const buffer = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1 - total));
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw Object.assign(new Error('Persisted notification state exceeds the configured size limit; original file was preserved'), {
+          code: 'NOTIFICATION_STORE_TOO_LARGE', statePath: path,
+        });
+      }
+      chunks.push(buffer.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } finally { closeSync(fd); }
+}
+
+function sha256FileSync(path) {
+  const { fd } = openRegularFileNoFollow(path);
+  try {
+    const hash = createHash('sha256');
+    const buffer = Buffer.alloc(64 * 1024);
+    for (;;) {
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    return hash.digest('hex');
+  } finally { closeSync(fd); }
+}
 const nowIso = () => new Date().toISOString();
 const sleep = ms => new Promise(resolveSleep => setTimeout(resolveSleep, ms));
 
@@ -49,7 +120,11 @@ export class InactivityNotificationStore {
       if (stat.isSymbolicLink() || !stat.isFile()) {
         return { exists: true, valid: false, errorCode: 'NOTIFICATION_RECOVERY_UNSAFE_FILE_TYPE' };
       }
-      const raw = readFileSync(path, 'utf8');
+      if (stat.size > stateByteLimit(maxRecords)) {
+        return { exists: true, valid: false, sha256: sha256FileSync(path),
+          errorCode: 'NOTIFICATION_STORE_TOO_LARGE' };
+      }
+      const raw = readBoundedStateFileSync(path, stateByteLimit(maxRecords));
       const sha256 = createHash('sha256').update(raw).digest('hex');
       try {
         const parsed = validator.#validatePersistedState(raw);
@@ -110,12 +185,17 @@ export class InactivityNotificationStore {
       const inspectRaw = path => {
         let stat;
         try { stat = lstatSync(path); }
-        catch (error) { if (error?.code === 'ENOENT') return { exists: false, raw: null, sha256: null }; throw error; }
+        catch (error) { if (error?.code === 'ENOENT') return { exists: false, raw: null, sha256: null, oversized: false }; throw error; }
         if (stat.isSymbolicLink() || !stat.isFile()) throw Object.assign(new Error('Recovery only accepts regular, non-symlink files'), {
           code: 'NOTIFICATION_RECOVERY_UNSAFE_FILE_TYPE',
         });
-        const raw = readFileSync(path, 'utf8');
-        return { exists: true, raw, sha256: createHash('sha256').update(raw).digest('hex') };
+        if (stat.size > stateByteLimit(maxRecords)) {
+          // Hash by streaming so an oversized corrupt canonical file can still
+          // be identified and preserved exactly without loading it in memory.
+          return { exists: true, raw: null, sha256: sha256FileSync(path), oversized: true };
+        }
+        const raw = readBoundedStateFileSync(path, stateByteLimit(maxRecords));
+        return { exists: true, raw, sha256: createHash('sha256').update(raw).digest('hex'), oversized: false };
       };
       const canonical = inspectRaw(canonicalPath);
       const backup = inspectRaw(backupPath);
@@ -126,12 +206,20 @@ export class InactivityNotificationStore {
       }
       if (!backup.exists) throw Object.assign(new Error('Last-good recovery snapshot does not exist'), { code: 'NOTIFICATION_RECOVERY_SNAPSHOT_MISSING' });
       let validatedBackup;
-      try { validatedBackup = probe.#validatePersistedState(backup.raw); }
+      try {
+        if (backup.oversized) throw Object.assign(new Error('Last-good snapshot exceeds the configured size limit'), {
+          code: 'NOTIFICATION_STORE_TOO_LARGE', statePath: backupPath,
+        });
+        validatedBackup = probe.#validatePersistedState(backup.raw);
+      }
       catch (cause) { throw Object.assign(new Error('Last-good snapshot failed schema validation; canonical state was not changed', { cause }), {
         code: 'NOTIFICATION_RECOVERY_SNAPSHOT_INVALID',
       }); }
       if (canonical.exists) {
         try {
+          if (canonical.oversized) throw Object.assign(new Error('Canonical state exceeds the configured size limit'), {
+            code: 'NOTIFICATION_STORE_TOO_LARGE', statePath: canonicalPath,
+          });
           probe.#validatePersistedState(canonical.raw);
           throw Object.assign(new Error('Refusing to overwrite a valid canonical notification state'), {
             code: 'NOTIFICATION_RECOVERY_CANONICAL_VALID',
@@ -149,7 +237,26 @@ export class InactivityNotificationStore {
         let preserveFd;
         try {
           preserveFd = openSync(preservedPath, 'wx', 0o600);
-          writeFileSync(preserveFd, canonical.raw, 'utf8');
+          if (canonical.oversized) {
+            const { fd: sourceFd } = openRegularFileNoFollow(canonicalPath);
+            try {
+              const hash = createHash('sha256');
+              const buffer = Buffer.alloc(64 * 1024);
+              for (;;) {
+                const bytesRead = readSync(sourceFd, buffer, 0, buffer.length, null);
+                if (bytesRead === 0) break;
+                hash.update(buffer.subarray(0, bytesRead));
+                writeFileSync(preserveFd, buffer.subarray(0, bytesRead));
+              }
+              if (hash.digest('hex') !== canonical.sha256) {
+                throw Object.assign(new Error('Canonical state changed while preserving it; recovery aborted'), {
+                  code: 'NOTIFICATION_RECOVERY_STALE_INSPECTION',
+                });
+              }
+            } finally { closeSync(sourceFd); }
+          } else {
+            writeFileSync(preserveFd, canonical.raw, 'utf8');
+          }
           fsyncSync(preserveFd);
           closeSync(preserveFd);
           preserveFd = undefined;
@@ -180,7 +287,7 @@ export class InactivityNotificationStore {
         try { unlinkSync(temp); } catch {}
         throw error;
       }
-      const restoredRaw = readFileSync(canonicalPath, 'utf8');
+      const restoredRaw = readBoundedStateFileSync(canonicalPath, stateByteLimit(maxRecords));
       probe.#validatePersistedState(restoredRaw);
       const restoredSha256 = createHash('sha256').update(restoredRaw).digest('hex');
       const audit = Object.freeze({ schemaVersion: 1, operation: 'notification-store-recovery', status: 'restored',
@@ -269,7 +376,11 @@ export class InactivityNotificationStore {
         fd = undefined;
         return () => {
           try {
-            const current = JSON.parse(readFileSync(this.lockPath, 'utf8'));
+            const lockStat = lstatSync(this.lockPath);
+            if (lockStat.isSymbolicLink() || !lockStat.isFile() || lockStat.size > 4096) {
+              throw new Error('Notification lock must be a bounded regular non-symlink file');
+            }
+            const current = JSON.parse(readBoundedFileSync(this.lockPath, 4096).toString('utf8'));
             if (current?.token === token && current?.pid === process.pid) unlinkSync(this.lockPath);
           } catch (error) {
             if (error?.code !== 'ENOENT') throw error;
@@ -289,7 +400,13 @@ export class InactivityNotificationStore {
     const directory = dirname(this.statePath);
     const prefix = `${basename(this.statePath)}.`;
     const suffixPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/i;
-    for (const name of readdirSync(directory)) {
+    const dir = opendirSync(directory);
+    let scanned = 0;
+    try {
+    for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
+      scanned += 1;
+      if (scanned > 1_000_000) throw new Error('Notification directory exceeds scan limit');
+      const name = entry.name;
       if (!name.startsWith(prefix)) continue;
       const tail = name.slice(prefix.length);
       const backupTempPattern = /^last-good\.[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/i;
@@ -303,6 +420,7 @@ export class InactivityNotificationStore {
         try { unlinkSync(candidate); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
       }
     }
+    } finally { dir.closeSync(); }
   }
 
   #removeStaleLockIfSafe() {
@@ -311,14 +429,16 @@ export class InactivityNotificationStore {
     catch (error) { if (error?.code === 'ENOENT') return; throw error; }
     if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Notification lock must be a regular non-symlink file');
     let lock;
-    try { lock = JSON.parse(readFileSync(this.lockPath, 'utf8')); } catch { lock = null; }
+    try { lock = stat.size <= 4096 ? JSON.parse(readBoundedFileSync(this.lockPath, 4096).toString('utf8')) : null; } catch { lock = null; }
     if (lock && Number.isSafeInteger(lock.pid) && lock.pid > 0) {
       try { process.kill(lock.pid, 0); return; }
       catch (error) {
         if (error?.code !== 'ESRCH') return; // EPERM means the process may still be alive.
       }
       try {
-        const current = JSON.parse(readFileSync(this.lockPath, 'utf8'));
+        const currentStat = lstatSync(this.lockPath);
+        const current = currentStat.isFile() && !currentStat.isSymbolicLink() && currentStat.size <= 4096
+          ? JSON.parse(readBoundedFileSync(this.lockPath, 4096).toString('utf8')) : null;
         if (current?.pid === lock.pid && current?.token === lock.token) unlinkSync(this.lockPath);
       } catch (error) { if (error?.code !== 'ENOENT') throw error; }
       return;
@@ -538,11 +658,22 @@ export class InactivityNotificationStore {
     try { stat = lstatSync(this.statePath); }
     catch (error) { if (error?.code === 'ENOENT') return { version: 1, notifications: [] }; throw error; }
     if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Notification state must be a regular non-symlink file');
-    return this.#validatePersistedState(readFileSync(this.statePath, 'utf8'));
+    if (stat.size > stateByteLimit(this.maxRecords)) {
+      throw Object.assign(new Error('Persisted notification state exceeds the configured size limit; original file was preserved'), {
+        code: 'NOTIFICATION_STORE_TOO_LARGE', statePath: this.statePath,
+      });
+    }
+    return this.#validatePersistedState(readBoundedStateFileSync(this.statePath, stateByteLimit(this.maxRecords)));
   }
 
   #validateStateObject(value) {
-    if (value?.version !== 1 || !Array.isArray(value.notifications) || value.notifications.length > this.maxRecords) {
+    // Closed v1 persisted shape (docs/WHITEPAPER.md section 12;
+    // AUDIT_CURRENT_ZION P2-17): unknown fields, unbounded metadata and
+    // oversized receipts/reasons fail closed instead of being carried
+    // forward into every subsequent rewrite.
+    if (!isPlainObject(value) || Object.keys(value).length !== 2 ||
+      !Object.hasOwn(value, 'version') || !Object.hasOwn(value, 'notifications') ||
+      value.version !== 1 || !Array.isArray(value.notifications) || value.notifications.length > this.maxRecords) {
       throw Object.assign(new Error('Invalid persisted notification state; original file was preserved'), {
         code: 'NOTIFICATION_STORE_INVALID_STATE', statePath: this.statePath,
       });
@@ -550,24 +681,34 @@ export class InactivityNotificationStore {
     const seenIds = new Set();
     const seenOwnerEventKeys = new Set();
     for (const item of value.notifications) {
-      if (!item || typeof item.id !== 'string' || !item.id || item.id.length > 64 ||
+      if (!isPlainObject(item) ||
+        !Object.keys(item).every(field => RECORD_FIELDS.has(field)) ||
+        !REQUIRED_RECORD_FIELDS.every(field => Object.hasOwn(item, field)) ||
+        typeof item.id !== 'string' || !item.id.trim() || item.id.length > 64 ||
         typeof item.ownerIdentityId !== 'string' || !item.ownerIdentityId.trim() || item.ownerIdentityId.length > 256 ||
         !TYPES.has(item.type) || typeof item.message !== 'string' || !item.message.trim() || item.message.length > MAX_MESSAGE ||
         !['pending', 'delivered', 'ambiguous'].includes(item.deliveryStatus) || !Number.isSafeInteger(item.attempts) || item.attempts < 0 ||
-        !item.metadata || typeof item.metadata !== 'object' || Array.isArray(item.metadata) ||
-        typeof item.createdAt !== 'string' || !Number.isFinite(Date.parse(item.createdAt)) ||
-        (item.eventKey !== null && item.eventKey !== undefined && (typeof item.eventKey !== 'string' || item.eventKey.length > MAX_EVENT_KEY)) ||
-        (item.deliveryStatus === 'delivered' && (typeof item.deliveryReceipt !== 'string' || !item.deliveryReceipt.trim() ||
-          typeof item.deliveredAt !== 'string' || !Number.isFinite(Date.parse(item.deliveredAt)))) ||
-        (item.deliveryStatus === 'pending' && item.deliveredAt !== null && item.deliveredAt !== undefined) ||
-        (item.deliveryStartedAt !== undefined && (item.deliveryStatus !== 'pending' || typeof item.deliveryStartedAt !== 'string' || !Number.isFinite(Date.parse(item.deliveryStartedAt)))) ||
-        (item.deliveryStatus !== 'pending' && item.deliveryStartedAt !== undefined) ||
+        !isPlainObject(item.metadata) ||
+        !Object.entries(item.metadata).every(([field, fieldValue]) => METADATA_FIELDS.has(field) &&
+          Number.isSafeInteger(fieldValue) && fieldValue >= 0) ||
+        !isTimestamp(item.createdAt) ||
+        !(item.eventKey === null || (typeof item.eventKey === 'string' && item.eventKey.trim() &&
+          item.eventKey.length <= MAX_EVENT_KEY)) ||
+        !isNullableTimestamp(item.lastAttemptAt) || !isNullableTimestamp(item.viewedAt) ||
+        (item.deliveryStatus === 'delivered'
+          ? (typeof item.deliveryReceipt !== 'string' || !item.deliveryReceipt.trim() ||
+            item.deliveryReceipt.length > 256 || !isTimestamp(item.deliveredAt))
+          : (item.deliveryReceipt !== null || item.deliveredAt !== null)) ||
+        (item.deliveryStartedAt !== undefined && (item.deliveryStatus !== 'pending' ||
+          item.deliveryClaimToken === undefined || !isTimestamp(item.deliveryStartedAt))) ||
         ((item.deliveryClaimToken === undefined) !== (item.deliveryLeaseUntil === undefined)) ||
         (item.deliveryClaimToken !== undefined && (typeof item.deliveryClaimToken !== 'string' || !item.deliveryClaimToken.trim() ||
-          item.deliveryClaimToken.length > 128 || typeof item.deliveryLeaseUntil !== 'string' || !Number.isFinite(Date.parse(item.deliveryLeaseUntil)))) ||
+          item.deliveryClaimToken.length > 64 || !isTimestamp(item.deliveryLeaseUntil))) ||
         (item.deliveryStatus === 'delivered' && item.deliveryClaimToken !== undefined) ||
-        (item.deliveryStatus === 'ambiguous' && (typeof item.deliveryAmbiguousAt !== 'string' || !Number.isFinite(Date.parse(item.deliveryAmbiguousAt)) || typeof item.deliveryAmbiguityReason !== 'string' || !item.deliveryAmbiguityReason.trim())) ||
-        (item.deliveryStatus !== 'ambiguous' && (item.deliveryAmbiguousAt !== undefined || item.deliveryAmbiguityReason !== undefined))) {
+        (item.deliveryStatus === 'ambiguous'
+          ? (!isTimestamp(item.deliveryAmbiguousAt) || typeof item.deliveryAmbiguityReason !== 'string' ||
+            item.deliveryAmbiguityReason.length > 120 || !/^[a-zA-Z0-9._:-]+$/.test(item.deliveryAmbiguityReason))
+          : (item.deliveryAmbiguousAt !== undefined || item.deliveryAmbiguityReason !== undefined))) {
         throw Object.assign(new Error('Invalid persisted notification record; original file was preserved'), {
           code: 'NOTIFICATION_STORE_INVALID_RECORD', statePath: this.statePath,
         });
@@ -591,7 +732,11 @@ export class InactivityNotificationStore {
     // Preserve the last canonical state before replacing it. This is a recovery
     // artifact only: startup never restores it automatically because it may be stale.
     let canonical;
-    try { canonical = readFileSync(this.statePath, 'utf8'); }
+    try {
+      const stat = lstatSync(this.statePath);
+      if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Notification state must be a regular non-symlink file');
+      canonical = readBoundedStateFileSync(this.statePath, stateByteLimit(this.maxRecords));
+    }
     catch (error) { if (error?.code === 'ENOENT') return; throw error; }
     const parsed = this.#validatePersistedState(canonical);
     const backupPath = `${this.statePath}.last-good`;

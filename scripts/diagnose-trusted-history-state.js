@@ -4,6 +4,9 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
+const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 
 function readBoundedRegularFile(path, limit) {
   let fd;
@@ -23,7 +26,7 @@ function inspectState(path) {
   try {
     const { data, stat } = readBoundedRegularFile(path, 16 * 1024);
     const state = JSON.parse(data.toString('utf8'));
-    if (!state || state.schemaVersion !== 1 || !Number.isSafeInteger(state.lastRevision) || state.lastRevision < 0 || !/^[a-f0-9]{64}$/.test(state.lastCheckpointSha256) || !Number.isSafeInteger(state.headIssuedAt) || state.headIssuedAt < 0 || typeof state.stateSha256 !== 'string') throw new Error('malformed state schema');
+    if (!exactFields(state, ['schemaVersion', 'lastRevision', 'lastCheckpointSha256', 'headIssuedAt', 'stateSha256']) || state.schemaVersion !== 1 || !Number.isSafeInteger(state.lastRevision) || state.lastRevision < 0 || !/^[a-f0-9]{64}$/.test(state.lastCheckpointSha256) || !Number.isSafeInteger(state.headIssuedAt) || state.headIssuedAt < 0 || !/^[a-f0-9]{64}$/.test(state.stateSha256)) throw new Error('malformed state schema');
     const { stateSha256, ...body } = state;
     if (sha256(JSON.stringify(body)) !== stateSha256) throw new Error('state checksum mismatch');
     return { status: 'valid', schemaVersion: state.schemaVersion, lastRevision: state.lastRevision, lastCheckpointSha256: state.lastCheckpointSha256, headIssuedAt: state.headIssuedAt, bytes: stat.size, mode: (stat.mode & 0o777).toString(8) };

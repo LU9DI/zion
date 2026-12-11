@@ -78,3 +78,10 @@ test('rate limits requests per client address', async () => {
     assert.equal((await request(ctx.base, undefined, { headers: auth('token-a') })).status, 429);
   } finally { await ctx.api.close(); rmSync(ctx.dir, { recursive: true, force: true }); }
 });
+
+test('rejects query parameters on the settings route', async () => {
+  const ctx = await setup();
+  try {
+    assert.equal((await request(ctx.base, '/api/v1/settings/inactivity?identityId=bob', { headers: auth('token-a') })).status, 400);
+  } finally { await ctx.api.close(); rmSync(ctx.dir, { recursive: true, force: true }); }
+});

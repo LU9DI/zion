@@ -5,6 +5,17 @@ const DEFAULT_MAX_EVENTS = 10_000;
 const DEFAULT_MAX_TTL_MS = 10 * 60_000;
 const ALLOWED_TYPES = new Set(['peer-seen', 'peer-expired', 'chunk-available', 'chunk-unavailable']);
 const EVENT_FIELDS = new Set(['originId', 'type', 'createdAt', 'ttlMs', 'chunkId', 'peerId']);
+// Strict v1 wire conformance (docs/PROTOCOL_IMMUTABILITY.md section 4:
+// Ed25519 origin signature, unknown fields rejected; section 6 vectors):
+// bounded origin PEM and canonical base64 signature, matching the peer
+// envelope verifier bounds.
+const MAX_KEY_PEM_CHARS = 512;
+const MAX_SIGNATURE_CHARS = 128;
+function decodeCanonicalSignature(value) {
+  if (typeof value !== 'string' || value.length > MAX_SIGNATURE_CHARS) return null;
+  const decoded = Buffer.from(value, 'base64');
+  return decoded.length === 64 && decoded.toString('base64') === value ? decoded : null;
+}
 
 function canonical(value) {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
@@ -31,11 +42,14 @@ function calculateEventId(body) {
 
 function validateOriginSignature(event) {
   try {
-    if (typeof event.originPublicKeyPem !== 'string' || typeof event.originSignature !== 'string') return false;
+    if (typeof event.originPublicKeyPem !== 'string' || event.originPublicKeyPem.length > MAX_KEY_PEM_CHARS) return false;
+    const signature = decodeCanonicalSignature(event.originSignature);
+    if (!signature) return false;
     const publicKey = createPublicKey(event.originPublicKeyPem);
+    if (publicKey.asymmetricKeyType !== 'ed25519') return false;
     const derivedId = createHash('sha256').update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
     if (derivedId !== event.originId) return false;
-    return verify(null, Buffer.from(canonical(stableBody(event))), publicKey, Buffer.from(event.originSignature, 'base64'));
+    return verify(null, Buffer.from(canonical(stableBody(event))), publicKey, signature);
   } catch { return false; }
 }
 

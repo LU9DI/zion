@@ -15,14 +15,14 @@ function readRegular(path, limit) {
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [contentPath, blacklistPath] = process.argv.slice(2);
-  if (!contentPath || !blacklistPath || process.argv.length > 4) { console.error('Usage: npm run content:screen-local -- <content-file> <blacklist-hashes.json>'); process.exitCode = 2; }
+  if (!contentPath || contentPath.length > 4096 || !blacklistPath || blacklistPath.length > 4096 || process.argv.length > 4) { console.error('Usage: npm run content:screen-local -- <content-file> <blacklist-hashes.json>'); process.exitCode = 2; }
   else try {
     const content = readRegular(contentPath, 64 * 1024 * 1024);
     const blacklist = JSON.parse(readRegular(blacklistPath, 4 * 1024 * 1024).toString('utf8'));
-    if (!Array.isArray(blacklist)) throw new Error('blacklist JSON must be an array of SHA-256 hex digests');
+    if (!Array.isArray(blacklist) || blacklist.length > 100_000) throw new Error('blacklist JSON must be an array of at most 100000 SHA-256 hex digests');
     const result = screenContentHashLocally(content, { blacklistSha256: blacklist });
     // Do not print the digest: only a local decision is surfaced.
     console.log(JSON.stringify({ accepted: result.accepted, reason: result.reason, bytes: result.bytes, privacy: result.privacy ?? 'local-only-no-network-disclosure' }, null, 2));
     if (!result.accepted) process.exitCode = 1;
-  } catch (error) { console.error(`Local content screening failed: ${error.message}`); process.exitCode = 2; }
+  } catch (error) { console.error(`Local content screening failed: ${String(error?.message ?? 'failed').slice(0, 512)}`); process.exitCode = 2; }
 }

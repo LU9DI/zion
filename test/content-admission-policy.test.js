@@ -17,3 +17,40 @@ test('gateway rejects wrong authority and expired decision', () => { const k = p
 test('stake ledger holds funds and requires authorized adjudication', () => { const l = new UploadStakeLedger(); l.hold({ uploadId: 'u1', uploaderKeyFingerprint: 'key-a', amount: 100 }); assert.throws(() => l.adjudicate({ uploadId: 'u1', adjudicationId: 'a1', outcome: 'slash-and-ban', authorized: false }), /authorized governance/); assert.equal(l.get('u1').status, 'held'); });
 test('stake release and slash are idempotent; slashing bans the uploader key', () => { const l = new UploadStakeLedger(); l.hold({ uploadId: 'u1', uploaderKeyFingerprint: 'key-a', amount: 100 }); const out = l.adjudicate({ uploadId: 'u1', adjudicationId: 'gov-case-1', outcome: 'slash-and-ban', authorized: true }); assert.equal(out.status, 'slashed'); assert.equal(l.isBanned('key-a'), true); assert.throws(() => l.adjudicate({ uploadId: 'u1', adjudicationId: 'gov-case-2', outcome: 'release', authorized: true }), /already-adjudicated/); assert.throws(() => l.hold({ uploadId: 'u2', uploaderKeyFingerprint: 'key-a', amount: 10 }), /banned/); });
 test('stake ledger rejects duplicate IDs and invalid amounts', () => { const l = new UploadStakeLedger(); assert.throws(() => l.hold({ uploadId: 'u1', uploaderKeyFingerprint: 'k', amount: 0 }), /positive integer/); l.hold({ uploadId: 'u1', uploaderKeyFingerprint: 'k', amount: 1 }); assert.throws(() => l.hold({ uploadId: 'u1', uploaderKeyFingerprint: 'k', amount: 1 }), /duplicate/); });
+
+// Strict v1 conformance (docs/WHITEPAPER.md section 12; P2-17).
+// Reproduced before fixing: signer-authorized unknown fields, EC keys and
+// non-canonical signatures verified for both attribution and moderation.
+test('strict conformance rejects unknown fields, EC keys, non-canonical signatures', async () => {
+  const { sign, generateKeyPairSync } = await import('node:crypto');
+  const stable = v => Array.isArray(v) ? `[${v.map(stable).join(',')}]`
+    : (v && typeof v === 'object' ? `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${stable(v[k])}`).join(',')}}` : JSON.stringify(v));
+  const k = pair();
+  const m = createUploaderAttributionManifest({ cid: 'cid:abc', contentSha256: digest(Buffer.from('file')), uploaderPublicKeyPem: pem(k.publicKey), createdAt: 1000, nonce: '1234567890abcdef', privateKeyPem: pem(k.privateKey) });
+  const { signature, ...payload } = m;
+  const body = { ...payload, admin: true };
+  assert.equal(verifyUploaderAttributionManifest(
+    { ...body, signature: sign(null, Buffer.from(stable(body)), k.privateKey).toString('base64') }, { now: 1001 }).valid, false);
+  assert.equal(verifyUploaderAttributionManifest(
+    { ...m, signature: `${signature.replace(/=+$/, '')} \n` }, { now: 1001 }).valid, false);
+  const ec = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  assert.throws(() => createUploaderAttributionManifest({
+    cid: 'cid:abc', contentSha256: digest(Buffer.from('file')),
+    uploaderPublicKeyPem: ec.publicKey.export({ type: 'spki', format: 'pem' }),
+    createdAt: 1000, nonce: '1234567890abcdef',
+    privateKeyPem: ec.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+  }), /Ed25519/);
+  const d = createGatewayModerationDecision({ cid: 'cid:xyz', action: 'block', caseId: 'case-7', authorityId: 'gov-1', issuedAt: 100, expiresAt: 200, privateKeyPem: pem(k.privateKey) });
+  const { signature: ds, ...dp } = d;
+  const db = { ...dp, admin: true };
+  assert.equal(verifyGatewayModerationDecision(
+    { ...db, signature: sign(null, Buffer.from(stable(db)), k.privateKey).toString('base64') },
+    { authorityPublicKeyPem: pem(k.publicKey), expectedAuthorityId: 'gov-1', now: 150 }).valid, false);
+});
+
+test('local hash screening bounds the blacklist input', () => {
+  assert.throws(() => screenContentHashLocally('x', { blacklistSha256: 'not-an-array' }), /at most 100000/);
+  assert.throws(() => screenContentHashLocally('x', {
+    blacklistSha256: Array.from({ length: 100_001 }, () => 'a'.repeat(64)),
+  }), /at most 100000/);
+});
