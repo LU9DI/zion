@@ -356,7 +356,7 @@ The product and package are named **Zion**. Existing `REA` protocol identifiers,
 
 ### Experimental peer transport trust boundary
 
-The TCP listener defaults to loopback. Binding to a non-loopback interface requires an explicit `trustedPeerIds` allowlist containing the expected SHA-256 node IDs. Exchange these IDs through a trusted out-of-band channel. This allowlist is not peer discovery, TLS, or network-wide Sybil resistance; do not expose the experimental transport directly to the public internet.
+The TCP listener defaults to loopback. Binding to a non-loopback interface requires an explicit `trustedPeerIds` allowlist containing the expected SHA-256 node IDs. Exchange these IDs through a trusted out-of-band channel. The allowlist can be replaced live with `updateTrustedPeerIds()`; removing an ID revokes that peer immediately (new handshakes rejected, established sessions disconnected, outbound sends refused) unless the admission controller still admits it, in which case it moves under periodic admission re-checks. This allowlist is not peer discovery, TLS, or network-wide Sybil resistance; do not expose the experimental transport directly to the public internet.
 
 
 ## Experimental DHT provider-discovery boundary

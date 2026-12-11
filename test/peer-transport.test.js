@@ -1497,3 +1497,195 @@ test('revoked admitted peer receives no outbound payload and its quiet session i
   assert.equal(clientHandled, 0, 'revoked peer must not receive outbound payloads');
   assert.equal(server.admittedPeerIds.has(clientIdentity.nodeId), false);
 });
+
+test('bootstrap allowlist revocation takes effect live without restart', async t => {
+  const genesis = testGenesis();
+  const serverIdentity = createNodeIdentity(); const clientIdentity = createNodeIdentity();
+  let handled = 0;
+  const server = new PeerTransport({
+    identity: serverIdentity, protocolGenesis: genesis,
+    trustedPeerIds: [clientIdentity.nodeId],
+    onMessage: async () => { handled += 1; },
+  });
+  const addr = await server.listen(); t.after(() => server.close());
+  const client = new PeerTransport({
+    identity: clientIdentity, protocolGenesis: genesis, trustedPeerIds: [serverIdentity.nodeId],
+  });
+  const socket = await client.connect('127.0.0.1', addr.port);
+  t.after(() => { socket.destroy(); client.close(); });
+  await waitFor(() => socket.__zionSession?.authenticated && [...server.connections][0]?.__zionSession?.authenticated);
+  client.send(socket, { type: 'PING', nonce: 'before-revocation' });
+  await waitFor(() => handled === 1);
+  const serverSocket = [...server.connections][0];
+
+  // Revoke while the peer is quiet: the live session must be torn down
+  // immediately, not at its next frame, and outbound sends must refuse.
+  const current = server.updateTrustedPeerIds([serverIdentity.nodeId]);
+  assert.deepEqual([...current], [serverIdentity.nodeId]);
+  await waitFor(() => server.connections.size === 0);
+  assert.equal(serverSocket.destroyed, true);
+  assert.throws(() => server.send(serverSocket, { type: 'PING', nonce: 'after-revocation' }), /not writable|allowlist/);
+
+  // A fresh handshake from the revoked identity is rejected too.
+  const retry = await client.connect('127.0.0.1', addr.port);
+  t.after(() => retry.destroy());
+  await waitFor(() => retry.destroyed || server.connections.size === 0);
+  assert.equal(handled, 1, 'revoked bootstrap peer must not reach the handler');
+  retry.destroy();
+
+  // Re-adding the identity live restores access without a restart.
+  server.updateTrustedPeerIds([clientIdentity.nodeId]);
+  const restored = await client.connect('127.0.0.1', addr.port);
+  t.after(() => restored.destroy());
+  await waitFor(() => restored.__zionSession?.authenticated && [...server.connections].some(s => s.__zionSession?.authenticated));
+  client.send(restored, { type: 'PING', nonce: 'after-restore' });
+  await waitFor(() => handled === 2);
+});
+
+test('updateTrustedPeerIds validates input and keeps the old allowlist on failure', async t => {
+  const identity = createNodeIdentity(); const peer = createNodeIdentity();
+  const transport = new PeerTransport({ identity, trustedPeerIds: [peer.nodeId] });
+  t.after(() => transport.close());
+  assert.throws(() => transport.updateTrustedPeerIds(null), /trustedPeerIds/);
+  assert.throws(() => transport.updateTrustedPeerIds(['bad-id']), /trustedPeerIds/);
+  assert.throws(() => transport.updateTrustedPeerIds('not-an-array'), /trustedPeerIds/);
+  assert.deepEqual([...transport.trustedPeerIds], [peer.nodeId], 'failed update must not mutate the allowlist');
+  // Duplicates collapse; empty is a valid deny-all on loopback without a controller.
+  assert.deepEqual([...transport.updateTrustedPeerIds([peer.nodeId, peer.nodeId])], [peer.nodeId]);
+  assert.deepEqual([...transport.updateTrustedPeerIds([])], []);
+
+  // Non-loopback and admission-controller transports must keep a non-empty
+  // bootstrap allowlist, exactly as at construction time.
+  const remote = new PeerTransport({
+    identity: createNodeIdentity(), host: '0.0.0.0', trustedPeerIds: [peer.nodeId],
+    tlsOptions: { key: 'test-key', cert: 'test-cert', ca: 'test-ca' },
+  });
+  t.after(() => remote.close());
+  assert.throws(() => remote.updateTrustedPeerIds([]), /allowlist/);
+  assert.deepEqual([...remote.trustedPeerIds], [peer.nodeId]);
+});
+
+test('bootstrap peer also admitted by the controller survives allowlist removal under periodic re-check', async t => {
+  const genesis = testGenesis();
+  const serverIdentity = createNodeIdentity(); const clientIdentity = createNodeIdentity();
+  let admitted = true; let handled = 0;
+  const integrityGuard = { async checkHealthy() {}, assertHealthy() {} };
+  const admissionController = {
+    async isAdmitted() { return admitted; },
+    async admit() { return { ok: admitted }; },
+  };
+  const server = new PeerTransport({
+    identity: serverIdentity, networkMode: 'official', protocolGenesis: genesis, integrityGuard,
+    trustedPeerIds: [clientIdentity.nodeId], admissionController, admissionRecheckIntervalMs: 50,
+    onMessage: async () => { handled += 1; },
+  });
+  const addr = await server.listen(); t.after(() => server.close());
+  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis });
+  const socket = await client.connect('127.0.0.1', addr.port);
+  t.after(() => { socket.destroy(); client.close(); });
+  await waitFor(() => socket.__zionSession?.authenticated && [...server.connections][0]?.__zionSession?.authenticated);
+  const serverSocket = [...server.connections][0];
+  assert.equal(serverSocket.__zionSession.admittedViaController, false, 'bootstrap session starts exempt from controller re-checks');
+
+  // Removing it from the bootstrap allowlist must not disconnect a peer the
+  // controller still admits, but it must move under periodic re-checks.
+  server.updateTrustedPeerIds([serverIdentity.nodeId]);
+  await waitFor(() => serverSocket.__zionSession.admittedViaController === true
+    && serverSocket.__zionSession.lastAdmissionCheckAt > 0);
+  assert.equal(serverSocket.destroyed, false);
+  client.send(socket, { type: 'PING', nonce: 'controller-admitted' });
+  await waitFor(() => handled === 1);
+
+  // Now controller revocation bites through the periodic re-check.
+  admitted = false;
+  await waitFor(() => server.connections.size === 0);
+  assert.equal(server.admittedPeerIds.has(clientIdentity.nodeId), false);
+});
+
+test('bootstrap peer not admitted by the controller is disconnected on live allowlist removal', async t => {
+  const genesis = testGenesis();
+  const serverIdentity = createNodeIdentity(); const clientIdentity = createNodeIdentity();
+  const integrityGuard = { async checkHealthy() {}, assertHealthy() {} };
+  const admissionController = {
+    async isAdmitted() { return false; },
+    async admit() { return { ok: false }; },
+  };
+  const server = new PeerTransport({
+    identity: serverIdentity, networkMode: 'official', protocolGenesis: genesis, integrityGuard,
+    trustedPeerIds: [clientIdentity.nodeId], admissionController, admissionRecheckIntervalMs: 50,
+  });
+  const addr = await server.listen(); t.after(() => server.close());
+  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis });
+  const socket = await client.connect('127.0.0.1', addr.port);
+  t.after(() => { socket.destroy(); client.close(); });
+  await waitFor(() => socket.__zionSession?.authenticated && [...server.connections][0]?.__zionSession?.authenticated);
+  // Quiet peer, no controller admission: removal tears the session down.
+  server.updateTrustedPeerIds([serverIdentity.nodeId]);
+  await waitFor(() => server.connections.size === 0);
+});
+
+test('live allowlist revocation also tears down legacy and outbound sessions', async t => {
+  const serverIdentity = createNodeIdentity(); const clientIdentity = createNodeIdentity();
+  let handled = 0;
+  const server = new PeerTransport({
+    identity: serverIdentity, trustedPeerIds: [clientIdentity.nodeId],
+    onMessage: async () => { handled += 1; },
+  });
+  const addr = await server.listen(); t.after(() => server.close());
+  const client = new PeerTransport({ identity: clientIdentity, trustedPeerIds: [serverIdentity.nodeId] });
+  t.after(() => client.close());
+  const socket = await client.connect('127.0.0.1', addr.port);
+  t.after(() => socket.destroy());
+  client.send(socket, { type: 'PING', nonce: 'legacy-before' });
+  await waitFor(() => handled === 1);
+  server.updateTrustedPeerIds([]);
+  await waitFor(() => server.connections.size === 0);
+
+  // Outbound side: the dialer revoking the peer it connected to (genesis
+  // session bound via handshake ACK) disconnects its own socket.
+  const genesis = testGenesis();
+  const genesisServerIdentity = createNodeIdentity(); const genesisClientIdentity = createNodeIdentity();
+  const genesisServer = new PeerTransport({
+    identity: genesisServerIdentity, protocolGenesis: genesis, trustedPeerIds: [genesisClientIdentity.nodeId],
+  });
+  const genesisAddr = await genesisServer.listen(); t.after(() => genesisServer.close());
+  const genesisClient = new PeerTransport({
+    identity: genesisClientIdentity, protocolGenesis: genesis, trustedPeerIds: [genesisServerIdentity.nodeId],
+  });
+  t.after(() => genesisClient.close());
+  const genesisSocket = await genesisClient.connect('127.0.0.1', genesisAddr.port);
+  t.after(() => genesisSocket.destroy());
+  await waitFor(() => genesisSocket.__zionSession?.authenticated);
+  genesisClient.updateTrustedPeerIds([]);
+  await waitFor(() => genesisSocket.destroyed);
+  assert.throws(() => genesisClient.send(genesisSocket, { type: 'PING', nonce: 'x' }), /not writable|allowlist/);
+});
+
+test('allowlist revocation during an in-flight handshake fences authentication', async t => {
+  const genesis = testGenesis();
+  const serverIdentity = createNodeIdentity(); const clientIdentity = createNodeIdentity();
+  let releaseAdmissionRead;
+  const admissionRead = new Promise(resolve => { releaseAdmissionRead = resolve; });
+  let admissionReads = 0;
+  const integrityGuard = { async checkHealthy() {}, assertHealthy() {} };
+  const admissionController = {
+    async isAdmitted() { admissionReads += 1; if (admissionReads === 1) await admissionRead; return false; },
+    async admit() { return { ok: false }; },
+  };
+  const server = new PeerTransport({
+    identity: serverIdentity, networkMode: 'official', protocolGenesis: genesis, integrityGuard,
+    trustedPeerIds: [clientIdentity.nodeId], admissionController,
+  });
+  const addr = await server.listen(); t.after(() => server.close());
+  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis });
+  const socket = await client.connect('127.0.0.1', addr.port);
+  t.after(() => { socket.destroy(); client.close(); });
+  // Wait until the server is parked inside the admission read for the
+  // client's handshake, then revoke the bootstrap entry mid-flight.
+  await waitFor(() => admissionReads === 1);
+  server.updateTrustedPeerIds([serverIdentity.nodeId]);
+  releaseAdmissionRead();
+  await waitFor(() => server.connections.size === 0);
+  assert.equal(socket.__zionSession?.authenticated ?? false, false);
+  assert.equal(server.replayGuard.seen.size, 0, 'fenced handshake must not consume replay-cache capacity');
+});

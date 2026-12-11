@@ -181,6 +181,64 @@ export class PeerTransport {
     }
   }
 
+  /**
+   * Replace the bootstrap allowlist live, without reconfiguring or
+   * restarting the transport. Removing an identity revokes it immediately:
+   * new handshakes/frames from it are rejected, its quiet established
+   * sessions are torn down, and outbound sends to it refuse. A removed
+   * peer that the admission controller still admits is not disconnected;
+   * it moves under the same periodic admission re-check as
+   * controller-admitted peers (fenced until the first re-check resolves),
+   * and is disconnected if the controller does not admit it. Adding an
+   * identity takes effect for new handshakes at once and exempts its
+   * established session from controller re-checks again.
+   * The same invariants as construction apply: an explicit array of
+   * SHA-256 node IDs, non-empty for non-loopback binding or when an
+   * admission controller is configured. A rejected update leaves the
+   * previous allowlist untouched. Returns the new allowlist, frozen.
+   */
+  updateTrustedPeerIds(trustedPeerIds) {
+    if (!Array.isArray(trustedPeerIds) || trustedPeerIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id))) {
+      throw new TypeError('trustedPeerIds must be an array of SHA-256 node IDs');
+    }
+    if (trustedPeerIds.length === 0 && !isLoopbackHost(this.host)) {
+      throw new Error('Non-loopback binding requires an explicit trustedPeerIds allowlist');
+    }
+    if (trustedPeerIds.length === 0 && this.admissionController) {
+      throw new Error('Invite admission requires a non-empty bootstrap trustedPeerIds allowlist');
+    }
+    this.trustedPeerIds = new Set(trustedPeerIds);
+    for (const socket of [...this.connections]) {
+      const session = socket.__zionSession;
+      const peerNodeId = session?.boundNodeId ?? (this.genesis ? null : session?.peerNodeId);
+      if (!peerNodeId || socket.destroyed) continue;
+      if (this.trustedPeerIds.has(peerNodeId)) {
+        // Bootstrap trust is independent of controller admission: an
+        // allowlisted session is exempt from periodic re-checks. An
+        // in-flight re-check re-reads the allowlist before destroying.
+        if (session.admittedViaController) {
+          session.admittedViaController = false;
+          session.lastAdmissionCheckAt = this.now();
+        }
+        continue;
+      }
+      if (session.admittedViaController) continue;
+      if (this.admissionController && this.genesis && session.boundNodeId) {
+        // The peer may still be controller-admitted. Fence the session
+        // (inbound dispatch and outbound send wait for the re-check)
+        // and let the re-check decide: survive under periodic
+        // re-checks, or disconnect fail-closed.
+        session.admittedViaController = true;
+        session.lastAdmissionCheckAt = 0;
+        this.#ensureAdmissionRecheckTimer();
+        void this.#recheckAdmission(socket, session);
+      } else {
+        socket.destroy();
+      }
+    }
+    return Object.freeze([...this.trustedPeerIds]);
+  }
+
   #accept(socket) {
     // A connection event can race with shutdown; never register a new inbound
     // socket once close() has begun, even if the server accepted it just before close.
@@ -451,7 +509,14 @@ export class PeerTransport {
             socket.destroy(); return;
           }
           if (socket.destroyed) { tierLimiter.refund?.(checked.nodeId); return; }
-          if (!trustedByAllowlist && !previouslyAdmitted) {
+          // The allowlist may have been updated live while the admission
+          // read was in flight; decide on current membership, not the
+          // snapshot from before the await, so a mid-handshake bootstrap
+          // revocation fences authentication (and a mid-handshake
+          // addition is honoured).
+          const trustedNow = !this.trustedPeerIds || this.trustedPeerIds.has(checked.nodeId);
+          if (!trustedNow && !previouslyAdmitted && !this.admissionController) { socket.destroy(); return; }
+          if (!trustedNow && !previouslyAdmitted) {
             let admission;
             try { admission = await this.admissionController.admit({ subjectNodeId: checked.nodeId, vouchers: payload.vouchers }); }
             catch { tierLimiter.refund?.(checked.nodeId); socket.destroy(); return; }
@@ -466,9 +531,9 @@ export class PeerTransport {
           if (!acceptReplay()) { socket.destroy(); return; }
           session.boundNodeId = checked.nodeId;
           session.peerNodeId = checked.nodeId;
-          // Peers admitted via the controller (not the static bootstrap
+          // Peers admitted via the controller (not the bootstrap
           // allowlist) are subject to periodic revocation re-checks below.
-          session.admittedViaController = Boolean(this.admissionController) && !trustedByAllowlist;
+          session.admittedViaController = Boolean(this.admissionController) && !trustedNow;
           session.lastAdmissionCheckAt = this.now();
           if (session.admittedViaController) { this.admittedPeerIds.add(checked.nodeId); this.#ensureAdmissionRecheckTimer(); }
           session.remoteNonce = payload.nonce;
@@ -478,6 +543,11 @@ export class PeerTransport {
         if (payload?.type === 'ZION_HANDSHAKE_ACK' && payload.networkId === this.networkId &&
             payload.channelBinding === this.#channelBinding(socket) && payload.protocolMajor === this.genesis.protocolMajor && payload.echo === session.localNonce &&
             typeof payload.nonce === 'string' && payload.nonce === session.remoteNonce) {
+          // A live allowlist revocation during the awaited rate/admission
+          // work must fence authentication here too. With a controller,
+          // the update sweep already moved the bound session under
+          // admission re-checks instead.
+          if (this.trustedPeerIds && !this.trustedPeerIds.has(checked.nodeId) && !this.admissionController) { socket.destroy(); return; }
           if (!acceptReplay()) { socket.destroy(); return; }
           session.boundNodeId = checked.nodeId;
           session.peerNodeId = checked.nodeId;
@@ -493,6 +563,11 @@ export class PeerTransport {
       if (this.#admissionRecheckDue(session)) {
         if (!await this.#recheckAdmission(socket, session)) return;
       }
+      // A live allowlist revocation during the awaited rate work above
+      // must fence dispatch of this frame. Controller-admitted sessions
+      // are governed by the re-check just performed instead.
+      if (this.trustedPeerIds && !this.trustedPeerIds.has(checked.nodeId) &&
+          !session?.admittedViaController && !this.admissionController) { socket.destroy(); return; }
       if (!this.allowedTypes.has(checked.payload?.type)) { socket.destroy(); return; }
       if (this.networkMode === 'official') {
         const operation = validateProtocolOperation(checked.payload, { genesis: this.genesis, now: this.now() });
@@ -553,8 +628,12 @@ export class PeerTransport {
   }
 
   #admissionRecheckDue(session) {
+    // An in-flight re-check (e.g. triggered by a live bootstrap-allowlist
+    // removal) fences the session until it resolves, even when periodic
+    // re-checks are disabled with a zero interval.
     return Boolean(this.genesis && session?.authenticated && session.admittedViaController && this.admissionController &&
-      this.admissionRecheckIntervalMs > 0 && this.now() - (session.lastAdmissionCheckAt ?? 0) >= this.admissionRecheckIntervalMs);
+      (session.admissionRecheckInFlight ||
+        (this.admissionRecheckIntervalMs > 0 && this.now() - (session.lastAdmissionCheckAt ?? 0) >= this.admissionRecheckIntervalMs)));
   }
 
   // One controller read per session at a time; fail closed (destroy the
@@ -563,11 +642,26 @@ export class PeerTransport {
   #recheckAdmission(socket, session) {
     if (session.admissionRecheckInFlight) return session.admissionRecheckInFlight;
     session.admissionRecheckInFlight = (async () => {
+      // Bootstrap trust is independent of controller admission: a peer
+      // (re-)added to the live allowlist survives controller revocation
+      // or backend failure and leaves periodic re-checks. Re-read the
+      // allowlist after the await as well as before it, so an update
+      // that lands mid-re-check is honoured.
+      const trustedNow = () => Boolean(this.trustedPeerIds?.has(session.boundNodeId));
+      const exempt = () => {
+        session.admittedViaController = false;
+        session.lastAdmissionCheckAt = this.now();
+        return !socket.destroyed;
+      };
+      if (trustedNow()) return exempt();
       let stillAdmitted;
       try { stillAdmitted = await this.admissionController.isAdmitted(session.boundNodeId) === true; }
-      catch { socket.destroy(); return false; }
+      catch { if (trustedNow()) return exempt(); socket.destroy(); return false; }
       if (socket.destroyed) return false;
-      if (!stillAdmitted) { this.admittedPeerIds.delete(session.boundNodeId); socket.destroy(); return false; }
+      if (!stillAdmitted) {
+        if (trustedNow()) return exempt();
+        this.admittedPeerIds.delete(session.boundNodeId); socket.destroy(); return false;
+      }
       session.lastAdmissionCheckAt = this.now();
       return true;
     })().finally(() => { session.admissionRecheckInFlight = null; });
@@ -604,6 +698,15 @@ export class PeerTransport {
     if (this.#admissionRecheckDue(socket.__zionSession)) {
       void this.#recheckAdmission(socket, socket.__zionSession);
       throw new Error('Peer admission re-check overdue; send refused until revocation status is refreshed');
+    }
+    // Outbound mirror of the inbound allowlist fence: never write to a
+    // session whose peer was removed from the live bootstrap allowlist
+    // and is not governed by controller admission re-checks.
+    const sessionPeerNodeId = socket.__zionSession?.boundNodeId ?? (this.genesis ? null : socket.__zionSession?.peerNodeId);
+    if (sessionPeerNodeId && this.trustedPeerIds && !this.trustedPeerIds.has(sessionPeerNodeId) &&
+        !socket.__zionSession?.admittedViaController && !this.admissionController) {
+      socket.destroy();
+      throw new Error('Peer removed from trustedPeerIds allowlist; send refused');
     }
     if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.type !== 'string' || !this.allowedTypes.has(payload.type)) throw new TypeError('Unsupported protocol message type');
     // One canonicalisation pass yields both the exact payload size and the signed frame. The size check keeps its
