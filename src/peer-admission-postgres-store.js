@@ -40,11 +40,23 @@ export class PostgresPeerAdmissionStore {
     this.commitOutcomeUnknown = false;
   }
 
+  /**
+   * Clear the fail-closed latch after the operator has reconciled the
+   * authoritative database state. Returns true only when a latch was set;
+   * this is never called automatically.
+   */
+  acknowledgeReconciledCommitOutcome() {
+    const wasLatched = this.commitOutcomeUnknown;
+    this.commitOutcomeUnknown = false;
+    return wasLatched;
+  }
+
   async #transaction(work) {
     for (let attempt = 0; ; attempt++) {
       const client = await this.pool.connect();
       let began = false;
       let commitStarted = false;
+      let destroyClient = false;
       try {
         await client.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
         began = true;
@@ -56,18 +68,33 @@ export class PostgresPeerAdmissionStore {
         if (commitStarted) {
           // COMMIT may have reached PostgreSQL even when the connection failed.
           // Never replay this transaction automatically; reconcile from authoritative state.
+          // The client is destroyed, not pooled: its session state is unknown.
           this.commitOutcomeUnknown = true;
+          destroyClient = true;
           throw Object.assign(new Error('PostgreSQL commit outcome is unknown; reconcile authoritative state before retrying'), {
             code: 'ZION_ADMISSION_COMMIT_OUTCOME_UNKNOWN', cause: error,
           });
         }
+        if (!began) destroyClient = true;
         if (began) {
-          try { await client.query('ROLLBACK'); } catch { /* preserve original error */ }
+          try {
+            await client.query('ROLLBACK');
+          } catch {
+            // Rollback outcome unknown: the transaction may still be open
+            // server-side. Destroy the client and fail closed until the
+            // operator reconciles, instead of pooling a poisoned session.
+            this.commitOutcomeUnknown = true;
+            destroyClient = true;
+            throw Object.assign(new Error('PostgreSQL rollback outcome is unknown; reconcile authoritative state before retrying'), {
+              code: 'ZION_ADMISSION_COMMIT_OUTCOME_UNKNOWN', cause: error,
+            });
+          }
         }
         if (RETRYABLE.has(error?.code) && attempt < this.maxTransactionRetries) continue;
         throw error;
       } finally {
-        client.release();
+        // node-postgres: release(error) destroys the client.
+        client.release(destroyClient ? new Error('zion: destroying client with unknown session state') : undefined);
       }
     }
   }
