@@ -1,12 +1,32 @@
+const MAX_NODES = 10_000;
+const MAX_REPLICA_COUNT = 10_000;
+const MAX_ID_CHARS = 256;
+const MAX_DOMAIN_CHARS = 256;
+
 /** Deterministic advisory placement planner. It never claims a replica exists. */
-export function planReplicas({ chunkId, nodes, replicaCount = 3, excludedNodeIds = [] }) {
-  if (!/^[a-f0-9]{64}$/.test(chunkId)) throw new TypeError('chunkId must be a SHA-256 hex digest');
-  if (!Number.isInteger(replicaCount) || replicaCount < 1) throw new RangeError('replicaCount must be >= 1');
+export function planReplicas({ chunkId, nodes, replicaCount = 3, excludedNodeIds = [] } = {}) {
+  if (typeof chunkId !== 'string' || !/^[a-f0-9]{64}$/.test(chunkId)) throw new TypeError('chunkId must be a SHA-256 hex digest');
+  if (!Number.isSafeInteger(replicaCount) || replicaCount < 1 || replicaCount > MAX_REPLICA_COUNT) {
+    throw new RangeError(`replicaCount must be between 1 and ${MAX_REPLICA_COUNT}`);
+  }
+  if (!Array.isArray(nodes) || nodes.length > MAX_NODES) throw new TypeError(`nodes must be an array of at most ${MAX_NODES} entries`);
+  if (!Array.isArray(excludedNodeIds) || excludedNodeIds.length > MAX_NODES ||
+      excludedNodeIds.some(id => typeof id !== 'string' || id.length > MAX_ID_CHARS)) {
+    throw new TypeError(`excludedNodeIds must be an array of at most ${MAX_NODES} bounded strings`);
+  }
   const excluded = new Set(excludedNodeIds);
-  const candidates = nodes.filter(n => n && typeof n.id === 'string' && !excluded.has(n.id) &&
-    n.online === true && n.acceptingStorage === true && n.quarantined !== true &&
-    (n.integrityStatus === undefined || n.integrityStatus === 'verified') &&
-    n.availableBytes > 0 && n.resourceBudget?.enabled === true && Number.isFinite(n.availableBytes));
+  const seenIds = new Set();
+  const candidates = nodes.filter(n => {
+    if (!n || typeof n.id !== 'string' || n.id.length < 1 || n.id.length > MAX_ID_CHARS || excluded.has(n.id) ||
+      n.online !== true || n.acceptingStorage !== true || n.quarantined === true ||
+      !(n.integrityStatus === undefined || n.integrityStatus === 'verified') ||
+      !(n.availableBytes > 0) || n.resourceBudget?.enabled !== true || !Number.isFinite(n.availableBytes)) return false;
+    // A duplicated identity must never fill two placements (even under
+    // different failure domains) and falsely report full replication.
+    if (seenIds.has(n.id)) return false;
+    seenIds.add(n.id);
+    return true;
+  });
   // Stable rendezvous-style ranking spreads a chunk across node identities.
   candidates.sort((a, b) => {
     const score = id => BigInt(`0x${createScore(chunkId, id)}`);
@@ -16,7 +36,8 @@ export function planReplicas({ chunkId, nodes, replicaCount = 3, excludedNodeIds
   const selected = [];
   const domains = new Set();
   for (const n of candidates) {
-    const domain = n.failureDomain || n.id;
+    const domain = typeof n.failureDomain === 'string' && n.failureDomain.length >= 1 && n.failureDomain.length <= MAX_DOMAIN_CHARS
+      ? n.failureDomain : n.id;
     if (domains.has(domain)) continue;
     selected.push({ nodeId: n.id, failureDomain: domain });
     domains.add(domain);

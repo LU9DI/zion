@@ -43,7 +43,8 @@ export class ReplicationCoordinator {
 
   async replicate({ envelope, peers, replicaCount = 3, excludedNodeIds = [], personalStoredBytes = 0 } = {}) {
     if (!Buffer.isBuffer(envelope) || envelope.length < 33 || envelope.length > this.maxChunkBytes) throw new RangeError('Invalid encrypted chunk envelope');
-    if (!Array.isArray(peers) || !Number.isSafeInteger(replicaCount) || replicaCount < 1 || replicaCount > 100) throw new TypeError('Invalid replication request');
+    if (!Array.isArray(peers) || peers.length > 10_000 || !Array.isArray(excludedNodeIds) || excludedNodeIds.length > 10_000 ||
+      !Number.isSafeInteger(replicaCount) || replicaCount < 1 || replicaCount > 100) throw new TypeError('Invalid replication request');
     let reservation = null;
     if (this.fairSharePolicy) {
       const admission = this.fairSharePolicy.reserve({ ownerId: this.identity.nodeId, bytes: envelope.length, personalStoredBytes });

@@ -33,3 +33,32 @@ test('excludes quarantined or explicitly unverified peers even when otherwise el
   assert.deepEqual(p.placements.map(x => x.nodeId), ['verified']);
   assert.equal(p.underReplicated, true);
 });
+
+test('a duplicated identity cannot fill two placements under different domains', () => {
+  const dup = [
+    { id: 'same', online: true, acceptingStorage: true, availableBytes: 1000, failureDomain: 'home-a', resourceBudget: { enabled: true } },
+    { id: 'same', online: true, acceptingStorage: true, availableBytes: 1000, failureDomain: 'home-b', resourceBudget: { enabled: true } },
+  ];
+  const p = planReplicas({ chunkId: id, nodes: dup, replicaCount: 2 });
+  assert.equal(p.placements.length, 1);
+  assert.equal(p.underReplicated, true);
+});
+
+test('oversized inputs fail closed instead of ranking unbounded pools', () => {
+  assert.throws(() => planReplicas({ chunkId: id, nodes, replicaCount: 10_001 }), RangeError);
+  assert.throws(() => planReplicas({ chunkId: id, nodes, replicaCount: Number.MAX_SAFE_INTEGER }), RangeError);
+  assert.throws(() => planReplicas({ chunkId: id, nodes: new Array(10_001).fill(nodes[0]), replicaCount: 1 }), TypeError);
+  assert.throws(() => planReplicas({ chunkId: id, nodes: 'n1', replicaCount: 1 }), TypeError);
+  assert.throws(() => planReplicas({ chunkId: id, nodes, replicaCount: 1, excludedNodeIds: 'n1' }), TypeError);
+  assert.throws(() => planReplicas({ chunkId: id, nodes, replicaCount: 1, excludedNodeIds: ['x'.repeat(257)] }), TypeError);
+});
+
+test('oversized ids are ineligible and oversized domains fall back to the node id', () => {
+  const pool = [
+    { id: 'x'.repeat(257), online: true, acceptingStorage: true, availableBytes: 1000, resourceBudget: { enabled: true } },
+    { id: 'ok', online: true, acceptingStorage: true, availableBytes: 1000, failureDomain: 'd'.repeat(257), resourceBudget: { enabled: true } },
+  ];
+  const p = planReplicas({ chunkId: id, nodes: pool, replicaCount: 2 });
+  assert.deepEqual(p.placements, [{ nodeId: 'ok', failureDomain: 'ok' }]);
+  assert.equal(p.underReplicated, true);
+});
