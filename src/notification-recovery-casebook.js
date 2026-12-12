@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { readBoundedFileSync } from './bounded-file-read.js';
 
+const MAX_ENTRY_BYTES = 2_200_000;
 const digest = value => createHash('sha256').update(value).digest('hex');
 function syncDirectory(path) { const fd = openSync(path, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } }
 function validateReport(report) {
@@ -28,12 +29,18 @@ export class NotificationRecoveryCasebook {
   save(report, { caseId = randomUUID() } = {}) {
     if (typeof caseId !== 'string' || !/^[a-f0-9-]{36}$/i.test(caseId)) throw new TypeError('Invalid case ID');
     const reportJson = validateReport(report);
-    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-    const stat = lstatSync(this.directory);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) throw Object.assign(new Error('Casebook path must be a real directory'), { code: 'NOTIFICATION_CASEBOOK_UNSAFE_DIRECTORY' });
     const reportSha256 = digest(reportJson);
     const envelope = { schemaVersion: 1, caseId, createdAt: new Date().toISOString(), reportSha256, report: JSON.parse(reportJson) };
     const content = `${JSON.stringify(envelope, null, 2)}\n`;
+    // Mirror the read ceiling on write: pretty-printing can expand a report
+    // that passes the raw 2M-char cap (e.g. many small array entries) past
+    // the 2.2M-byte entry limit, and one such entry would brick read/list.
+    if (Buffer.byteLength(content, 'utf8') > MAX_ENTRY_BYTES) {
+      throw Object.assign(new RangeError('Casebook entry exceeds size limit'), { code: 'NOTIFICATION_CASEBOOK_REPORT_TOO_LARGE' });
+    }
+    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    const stat = lstatSync(this.directory);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw Object.assign(new Error('Casebook path must be a real directory'), { code: 'NOTIFICATION_CASEBOOK_UNSAFE_DIRECTORY' });
     const target = join(this.directory, `case-${caseId}.json`);
     const temp = join(this.directory, `.case-${caseId}.${randomUUID()}.tmp`);
     let fd;
@@ -60,8 +67,8 @@ export class NotificationRecoveryCasebook {
     if (stat.isSymbolicLink() || !stat.isFile()) throw Object.assign(new Error('Casebook entries must be regular files'), { code: 'NOTIFICATION_CASEBOOK_UNSAFE_FILE' });
     // Size gate before parse (report cap is 2M chars; envelope overhead is
     // small) and a closed envelope shape (AUDIT_CURRENT_ZION P2-17).
-    if (stat.size > 2_200_000) throw Object.assign(new Error('Casebook entry exceeds size limit'), { code: 'NOTIFICATION_CASEBOOK_REPORT_TOO_LARGE' });
-    const envelope = JSON.parse(readBoundedFileSync(path, 2_200_000).toString('utf8'));
+    if (stat.size > MAX_ENTRY_BYTES) throw Object.assign(new Error('Casebook entry exceeds size limit'), { code: 'NOTIFICATION_CASEBOOK_REPORT_TOO_LARGE' });
+    const envelope = JSON.parse(readBoundedFileSync(path, MAX_ENTRY_BYTES).toString('utf8'));
     if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope) ||
         Object.keys(envelope).length !== 5 ||
         !['schemaVersion', 'caseId', 'createdAt', 'reportSha256', 'report'].every(k => Object.hasOwn(envelope, k)) ||

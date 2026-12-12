@@ -44,6 +44,25 @@ test('casebook detects report tampering', () => {
   assert.throws(() => book.read(id), error => error.code === 'NOTIFICATION_CASEBOOK_INTEGRITY_FAILURE');
 });
 
+test('casebook refuses on write a report whose pretty-printed entry would exceed the read ceiling', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'zion-casebook-'));
+  const book = new NotificationRecoveryCasebook({ directory });
+  // Raw JSON is ~800k chars (under the 2M report cap), but indenting
+  // 400k small array entries expands the entry past the 2.2M-byte read
+  // limit; saving it would brick read/list for the whole casebook.
+  const bloated = { ...report(), unresolved: Array(400_000).fill(0) };
+  assert.ok(JSON.stringify(bloated).length < 2_000_000);
+  assert.throws(() => book.save(bloated, { caseId: id }),
+    error => error.code === 'NOTIFICATION_CASEBOOK_REPORT_TOO_LARGE');
+  assert.equal(book.read(id), null);
+  assert.deepEqual(book.list(), []);
+  // A large report whose entry still fits must save and read back.
+  const fitting = { ...report(), unresolved: Array(200_000).fill(0) };
+  assert.equal(book.save(fitting, { caseId: id }).status, 'saved');
+  assert.equal(book.read(id).report.unresolved.length, 200_000);
+  assert.equal(book.list().length, 1);
+});
+
 test('casebook refuses symbolic-link entries and reports with retry side effects', () => {
   const directory = mkdtempSync(join(tmpdir(), 'zion-casebook-'));
   const book = new NotificationRecoveryCasebook({ directory });
