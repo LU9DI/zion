@@ -296,3 +296,12 @@ test('oversized stored checkpoint fails closed before parsing', async () => {
   await assert.rejects(ctx.adapter.getLatest(), error => error.code === 'NOTIFICATION_ANCHOR_CORRUPT');
   await assert.rejects(ctx.adapter.publish(ctx.first), error => error.code === 'NOTIFICATION_ANCHOR_CORRUPT');
 });
+
+test('lock timing options are bounded against overflow and busy-loop', () => {
+  const anchorPath = join(tmpdir(), 'zion-anchor-bounds', 'checkpoint.json');
+  assert.throws(() => new PersistentFileNotificationAnchorAdapter({ anchorPath, lockTimeoutMs: 120_001 }), TypeError);
+  assert.throws(() => new PersistentFileNotificationAnchorAdapter({ anchorPath, lockTimeoutMs: 2 ** 31 }), TypeError);
+  assert.throws(() => new PersistentFileNotificationAnchorAdapter({ anchorPath, retryIntervalMs: 5_001 }), TypeError);
+  assert.ok(new PersistentFileNotificationAnchorAdapter({ anchorPath, lockTimeoutMs: 120_000, retryIntervalMs: 5_000 }));
+  assert.ok(new PersistentFileNotificationAnchorAdapter({ anchorPath, lockTimeoutMs: 0, retryIntervalMs: 1 }));
+});
