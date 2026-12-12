@@ -20,6 +20,26 @@ function nonEmpty(value, field, max = MAX_ID_LENGTH) {
   return value;
 }
 
+// The envelope stays opaque (extra protocol fields allowed), but it is
+// JSON-serialised for size accounting: bound depth, node count and total
+// string length first so a planted extra field cannot force unbounded
+// stringify work or a stack overflow before the byte check runs.
+function assertBoundedEnvelopeValue(value, depth = 0, budget = { nodes: 0, chars: 0 }) {
+  if (depth > 64) throw new TypeError('envelope exceeds maximum nesting depth');
+  if (++budget.nodes > 100_000) throw new TypeError('envelope exceeds maximum node count');
+  if (typeof value === 'string') {
+    budget.chars += value.length;
+    if (budget.chars > MAX_ENVELOPE_BYTES) throw new RangeError('encrypted envelope exceeds the maximum size');
+    return;
+  }
+  if (Array.isArray(value)) { for (const item of value) assertBoundedEnvelopeValue(item, depth + 1, budget); return; }
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value);
+    if (keys.length > 1024) throw new TypeError('envelope exceeds maximum field count');
+    for (const key of keys) { budget.chars += key.length; assertBoundedEnvelopeValue(value[key], depth + 1, budget); }
+  }
+}
+
 function validateEnvelope(envelope, now, maxTtlMs) {
   // A non-finite/fractional clock makes every window comparison below false,
   // which would wave any envelope through and persist a queuedAt the load
@@ -35,6 +55,7 @@ function validateEnvelope(envelope, now, maxTtlMs) {
   if (!Number.isSafeInteger(envelope.createdAt) || envelope.createdAt < 0 || envelope.createdAt > now + 120_000 || now - envelope.createdAt > maxTtlMs) {
     throw new TypeError('envelope timestamp is outside the accepted window');
   }
+  assertBoundedEnvelopeValue(envelope);
   const bytes = Buffer.byteLength(JSON.stringify(envelope), 'utf8');
   if (bytes > MAX_ENVELOPE_BYTES) throw new RangeError('encrypted envelope exceeds the maximum size');
   return bytes;
@@ -60,7 +81,7 @@ export class SocialMessageInbox {
 
   constructor({ filePath, now = () => Date.now(), ttlMs = DEFAULT_TTL_MS, maxMessages = 10_000, maxPerRecipient = 500, maxBytes = 64 * 1024 * 1024 } = {}) {
     if (typeof filePath !== 'string' || filePath.length === 0) throw new TypeError('filePath is required');
-    if (typeof now !== 'function' || !Number.isSafeInteger(ttlMs) || ttlMs < 1 || !Number.isSafeInteger(maxMessages) || maxMessages < 1 || !Number.isSafeInteger(maxPerRecipient) || maxPerRecipient < 1 || !Number.isSafeInteger(maxBytes) || maxBytes < MAX_ENVELOPE_BYTES) throw new RangeError('invalid inbox limits');
+    if (typeof now !== 'function' || !Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 90 * 24 * 60 * 60 * 1000 || !Number.isSafeInteger(maxMessages) || maxMessages < 1 || maxMessages > 1_000_000 || !Number.isSafeInteger(maxPerRecipient) || maxPerRecipient < 1 || maxPerRecipient > 1_000_000 || !Number.isSafeInteger(maxBytes) || maxBytes < MAX_ENVELOPE_BYTES || maxBytes > 1024 * 1024 * 1024) throw new RangeError('invalid inbox limits');
     this.filePath = resolve(filePath);
     this.now = now;
     this.ttlMs = ttlMs;
