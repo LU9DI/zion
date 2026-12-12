@@ -52,7 +52,7 @@ export class InactivityNotificationDeliveryWorker {
     clearIntervalFn = clearInterval, onError = () => {} } = {}) {
     if (!store || typeof store.list !== 'function' || typeof store.recordAttempt !== 'function' ||
         typeof store.claimDelivery !== 'function' || typeof store.markDeliveryStarted !== 'function' || typeof store.releaseDeliveryClaim !== 'function' || typeof store.markDeliveryAmbiguous !== 'function' || typeof store.resolveDeliveryAmbiguity !== 'function' || typeof store.confirmDelivered !== 'function' || typeof listOwnerIdentityIds !== 'function' ||
-        typeof deliver !== 'function' || (reconcile !== null && typeof reconcile !== 'function') || !Number.isSafeInteger(intervalMs) || intervalMs < 1 ||
+        typeof deliver !== 'function' || (reconcile !== null && typeof reconcile !== 'function') || !Number.isSafeInteger(intervalMs) || intervalMs < 1_000 || intervalMs > 7 * 86_400_000 ||
         !Number.isSafeInteger(baseBackoffMs) || baseBackoffMs < 1 || !Number.isSafeInteger(maxBackoffMs) ||
         maxBackoffMs < baseBackoffMs || !Number.isSafeInteger(maxAttempts) || maxAttempts < 1 ||
         !Number.isSafeInteger(batchSizePerOwner) || batchSizePerOwner < 1 || batchSizePerOwner > 500 ||

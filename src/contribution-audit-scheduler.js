@@ -3,8 +3,8 @@ export class ContributionAuditScheduler {
   constructor({ storageService, fairSharePolicy, intervalMs = 5 * 60 * 1000, maxEntries = 10_000, batchSize = 128, checkpointPath = null, maxCheckpointBytes = null, onResult = null, adaptiveController = null, getTelemetry = null } = {}) {
     if (!storageService || typeof storageService.refreshVerifiedContribution !== 'function' ||
       !fairSharePolicy || typeof fairSharePolicy.revokeVerifiedContribution !== 'function' ||
-      !Number.isSafeInteger(intervalMs) || intervalMs < 1_000 ||
-      !Number.isSafeInteger(maxEntries) || maxEntries < 1 ||
+      !Number.isSafeInteger(intervalMs) || intervalMs < 1_000 || intervalMs > 7 * 86_400_000 ||
+      !Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 1_000_000 ||
       !Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 4096 ||
       // Same bounds auditInventory enforces; without forwarding, an operator who
       // raises maxEntries past the default checkpoint ceiling could never raise
