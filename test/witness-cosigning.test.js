@@ -50,7 +50,7 @@ test('malformed checkpoints and proofs fail closed', () => {
 import { mkdtempSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WitnessGate, loadWitnessCheckpoint, saveWitnessCheckpoint } from '../src/witness-cosigning.js';
+import { WitnessGate, loadWitnessCheckpoint, saveWitnessCheckpoint, writeAllSync } from '../src/witness-cosigning.js';
 
 test('checkpoint persistence is monotonic and fail-closed', () => {
   const path = join(mkdtempSync(join(tmpdir(), 'zion-witness-')), 'cp.json');
@@ -101,4 +101,16 @@ test('checkpoint load refuses symlink and oversized file', () => {
   writeFileSync(big, 'x'.repeat(8192));
   assert.throws(() => loadWitnessCheckpoint(big), /ceiling/);
   assert.deepEqual(loadWitnessCheckpoint(real), cp(3));
+});
+
+test('checkpoint write loops over partial writes, refuses zero progress', () => {
+  const chunks = [];
+  writeAllSync(0, Buffer.from('abcdef'), (fd, buf, off, len) => {
+    const n = Math.min(2, len);
+    chunks.push(buf.subarray(off, off + n).toString());
+    return n;
+  });
+  assert.equal(chunks.join(''), 'abcdef');
+  assert.throws(
+    () => writeAllSync(0, Buffer.from('x'), () => 0), /no progress/);
 });

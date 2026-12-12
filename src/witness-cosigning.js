@@ -143,6 +143,17 @@ export function loadWitnessCheckpoint(path) {
   return checkCheckpoint({ size: parsed.size, root: Buffer.from(parsed.root, 'hex') });
 }
 
+// Loop until the whole record is written; a writer returning 0 (or a
+// negative count) must fail closed instead of spinning forever while
+// holding the anti-rollback update.
+export function writeAllSync(fd, record, write = writeSync) {
+  for (let off = 0; off < record.length;) {
+    const n = write(fd, record, off, record.length - off);
+    if (!(n > 0)) throw new Error('checkpoint write made no progress');
+    off += n;
+  }
+}
+
 export function saveWitnessCheckpoint(path, cp) {
   checkCheckpoint(cp);
   const existing = loadWitnessCheckpoint(path);
@@ -162,8 +173,7 @@ export function saveWitnessCheckpoint(path, cp) {
     // state, so loop until the whole record is on disk.
     const record = Buffer.from(
       JSON.stringify({ size: cp.size, root: cp.root.toString('hex') }) + '\n');
-    for (let off = 0; off < record.length;)
-      off += writeSync(fd, record, off, record.length - off);
+    writeAllSync(fd, record);
     fsyncSync(fd);
   } catch (e) {
     closeSync(fd);
