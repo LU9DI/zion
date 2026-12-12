@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { readBoundedFile } from '../src/bounded-file-read.js';
+import { MAX_BOUNDED_READ_BYTES, readBoundedFile, readBoundedFileSync } from '../src/bounded-file-read.js';
 import { EncryptedChunkStore } from '../src/crypto-store.js';
 import { SocialMessageInbox } from '../src/social-message-inbox.js';
 import { SocialIdentityDirectory } from '../src/social-identity-directory.js';
@@ -88,4 +88,10 @@ test('lock owner records are bounded and closed-shape', async t => {
     pid: 999999, token: 'b'.repeat(32), createdAt: Date.now() - 60_000, unexpected: true,
   }));
   await assert.rejects(store.put(Buffer.alloc(10, 1)), error => error.code === 'REA_LOCK_TIMEOUT');
+});
+
+test('bounded read ceiling itself is capped', async () => {
+  await assert.rejects(readBoundedFile('/nonexistent', MAX_BOUNDED_READ_BYTES + 1), TypeError);
+  await assert.rejects(readBoundedFile('/nonexistent', Number.MAX_SAFE_INTEGER), TypeError);
+  assert.throws(() => readBoundedFileSync('/nonexistent', MAX_BOUNDED_READ_BYTES + 1), TypeError);
 });

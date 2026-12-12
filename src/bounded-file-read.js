@@ -10,8 +10,11 @@ import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } fr
  * followed where the platform supports O_NOFOLLOW, unless the caller opts
  * out to preserve an existing symlinked-data-file deployment.
  */
+export const MAX_BOUNDED_READ_BYTES = 128 * 1024 * 1024;
+const assertCeiling = maxBytes => { if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > MAX_BOUNDED_READ_BYTES) throw new TypeError('Invalid bounded read ceiling'); };
+
 export async function readBoundedFile(filePath, maxBytes, { noFollow: refuseSymlink = true } = {}) {
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new TypeError('Invalid bounded read ceiling');
+  assertCeiling(maxBytes);
   const noFollow = refuseSymlink ? (fsConstants.O_NOFOLLOW ?? 0) : 0;
   const handle = await open(filePath, fsConstants.O_RDONLY | noFollow);
   try {
@@ -79,7 +82,7 @@ export async function readLockOwnerFile(filePath) {
 
 /** Synchronous counterpart for the small persisted-state stores. */
 export function readBoundedFileSync(filePath, maxBytes, { noFollow: refuseSymlink = true } = {}) {
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new TypeError('Invalid bounded read ceiling');
+  assertCeiling(maxBytes);
   const noFollow = refuseSymlink ? (fsConstants.O_NOFOLLOW ?? 0) : 0;
   const fd = openSync(filePath, fsConstants.O_RDONLY | noFollow);
   try {
