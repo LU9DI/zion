@@ -30,8 +30,8 @@ const sleep = ms => new Promise(resolvePromise => setTimeout(resolvePromise, ms)
 export class PersistentFileNotificationAnchorAdapter {
   constructor({ anchorPath, lockTimeoutMs = 2000, retryIntervalMs = 20, _fsyncSync = fsyncSync, _unlinkSync = unlinkSync } = {}) {
     if (typeof anchorPath !== 'string' || !anchorPath.trim()) throw new TypeError('anchorPath is required');
-    if (!Number.isSafeInteger(lockTimeoutMs) || lockTimeoutMs < 0) throw new TypeError('lockTimeoutMs must be a non-negative safe integer');
-    if (!Number.isSafeInteger(retryIntervalMs) || retryIntervalMs < 1) throw new TypeError('retryIntervalMs must be a positive safe integer');
+    if (!Number.isSafeInteger(lockTimeoutMs) || lockTimeoutMs < 0 || lockTimeoutMs > 120_000) throw new TypeError('lockTimeoutMs must be a safe integer between 0 and 120000');
+    if (!Number.isSafeInteger(retryIntervalMs) || retryIntervalMs < 1 || retryIntervalMs > 5_000) throw new TypeError('retryIntervalMs must be a safe integer between 1 and 5000');
     this.anchorPath = resolve(anchorPath);
     this.lockPath = `${this.anchorPath}.lock`;
     this.lockTimeoutMs = lockTimeoutMs;
