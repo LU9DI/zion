@@ -123,12 +123,16 @@ export function verifyCosigningQuorum(cp, cosignatures, publicKeys, k) {
 // guarantee only survives restarts if `last` is persisted before replying;
 // these helpers make that the easy path: atomic replace, mode 0600, and a
 // monotonic guard so a stale writer cannot roll the file back.
-import { closeSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { readBoundedFileSync } from './bounded-file-read.js';
 
 export function loadWitnessCheckpoint(path) {
   let raw;
-  try { raw = readFileSync(path, 'utf8'); }
+  // Bounded, no-follow read like the other persisted-state stores: a
+  // checkpoint file is ~90 bytes; a symlink or oversized file planted
+  // at the path must fail closed, not be followed/read whole.
+  try { raw = readBoundedFileSync(path, 4096).toString('utf8'); }
   catch (e) { if (e.code === 'ENOENT') return null; throw e; }
   let parsed;
   try { parsed = JSON.parse(raw); } catch { throw new Error('corrupt witness checkpoint'); }
@@ -153,7 +157,13 @@ export function saveWitnessCheckpoint(path, cp) {
   // whatever it points at.
   const fd = openSync(tmp, 'wx', 0o600);
   try {
-    writeSync(fd, JSON.stringify({ size: cp.size, root: cp.root.toString('hex') }) + '\n');
+    // writeSync may write fewer bytes than requested; a truncated
+    // checkpoint would fail load (fail-closed) but lose anti-rollback
+    // state, so loop until the whole record is on disk.
+    const record = Buffer.from(
+      JSON.stringify({ size: cp.size, root: cp.root.toString('hex') }) + '\n');
+    for (let off = 0; off < record.length;)
+      off += writeSync(fd, record, off, record.length - off);
     fsyncSync(fd);
   } catch (e) {
     closeSync(fd);
