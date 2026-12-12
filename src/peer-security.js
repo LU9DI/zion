@@ -7,20 +7,32 @@ const MAX_MESSAGE_BYTES = 256 * 1024;
 // -- and therefore every existing signature -- are identical.
 const JSON_PLAIN_ASCII = /^[\x20\x21\x23-\x5b\x5d-\x7e]*$/;
 const canonicalString = value => value.length >= 1024 && JSON_PLAIN_ASCII.test(value) ? `"${value}"` : JSON.stringify(value);
-const canonical = value => {
+// Fail-closed ceilings: canonicalisation recurses over peer-supplied payloads
+// before the byte-size check runs, so depth/node count are capped first. A
+// deeply nested or cyclic payload must be a clean rejection, not a stack
+// overflow, and an oversized structure must not force unbounded string work.
+const MAX_CANONICAL_DEPTH = 64;
+const MAX_CANONICAL_NODES = 100_000;
+const canonical = (value, depth = 0, budget = { nodes: 0 }) => {
+  if (depth > MAX_CANONICAL_DEPTH) throw new TypeError('Protocol value exceeds maximum nesting depth');
+  if (++budget.nodes > MAX_CANONICAL_NODES) throw new TypeError('Protocol value exceeds maximum node count');
   if (typeof value === 'string') return canonicalString(value);
   if (value === null || typeof value === 'boolean') return JSON.stringify(value);
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new TypeError('Non-finite numbers are forbidden');
     return JSON.stringify(value);
   }
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (Array.isArray(value)) return `[${value.map(item => canonical(item, depth + 1, budget)).join(',')}]`;
   if (typeof value === 'object') {
     if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) throw new TypeError('Only plain objects are allowed');
-    return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${canonical(value[k])}`).join(',')}}`;
+    return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${canonical(value[k], depth + 1, budget)}`).join(',')}}`;
   }
   throw new TypeError('Unsupported protocol value');
 };
+const NODE_ID = /^[a-f0-9]{64}$/;
+const NONCE = /^[a-f0-9]{32,128}$/;
+const validReplayKeyParts = message => !!message && typeof message.nodeId === 'string' &&
+  NODE_ID.test(message.nodeId) && typeof message.nonce === 'string' && NONCE.test(message.nonce);
 
 export function createNodeIdentity() {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -97,7 +109,7 @@ export function verifyPeerMessage(message, { now = Date.now(), maxClockSkewMs = 
 /** Bounded replay cache. Expired entries are pruned on every acceptance. */
 export class ReplayGuard {
   constructor({ ttlMs = 120_000, maxEntries = 100_000 } = {}) {
-    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || !Number.isSafeInteger(maxEntries) || maxEntries < 1) throw new RangeError('Invalid replay guard limits');
+    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 86_400_000 || !Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 1_000_000) throw new RangeError('Invalid replay guard limits');
     this.ttlMs = ttlMs; this.maxEntries = maxEntries; this.seen = new Map(); this.expiryHeap = [];
   }
   #pushExpiry(entry) {
@@ -143,7 +155,7 @@ export class ReplayGuard {
    * a replay, so returning true early stays fail-closed.
    */
   has(message) {
-    if (!message || typeof message.nodeId !== 'string' || typeof message.nonce !== 'string') return false;
+    if (!validReplayKeyParts(message)) return false;
     return this.seen.has(`${message.nodeId}:${message.nonce}`);
   }
   accept(message, now = Date.now()) {
@@ -151,7 +163,10 @@ export class ReplayGuard {
     // clocks can overflow `now + ttlMs` to Infinity, pinning entries forever.
     if (!Number.isSafeInteger(now) || !Number.isSafeInteger(now + this.ttlMs)) return false;
     this.#prune(now);
-    if (!message || typeof message.nodeId !== 'string' || typeof message.nonce !== 'string') return false;
+    // Same nodeId/nonce formats verifyPeerMessage and restore() require:
+    // unbounded parts would store arbitrarily large keys (count cap alone
+    // does not bound memory) and produce snapshots restore() then rejects.
+    if (!validReplayKeyParts(message)) return false;
     const key = `${message.nodeId}:${message.nonce}`;
     if (this.seen.has(key) || this.seen.size >= this.maxEntries) return false;
     const expires = now + this.ttlMs;
@@ -197,12 +212,12 @@ export class ReplayGuard {
 /** Per-peer token bucket for admission control; not a substitute for network-wide DDoS protection. */
 export class PeerRateLimiter {
   constructor({ capacity = 20, refillPerSecond = 5, now = () => Date.now(), maxPeers = 10_000, idleTtlMs = 300_000 } = {}) {
-    if (!Number.isFinite(capacity) || capacity < 1 || !Number.isFinite(refillPerSecond) || refillPerSecond < 0 || !Number.isSafeInteger(maxPeers) || maxPeers < 1 || !Number.isSafeInteger(idleTtlMs) || idleTtlMs < 1) throw new RangeError('Invalid rate limits');
+    if (!Number.isFinite(capacity) || capacity < 1 || capacity > 1_000_000 || !Number.isFinite(refillPerSecond) || refillPerSecond < 0 || refillPerSecond > 1_000_000 || !Number.isSafeInteger(maxPeers) || maxPeers < 1 || maxPeers > 1_000_000 || !Number.isSafeInteger(idleTtlMs) || idleTtlMs < 1 || idleTtlMs > 7 * 86_400_000) throw new RangeError('Invalid rate limits');
     this.capacity = capacity; this.refillPerMs = refillPerSecond / 1000; this.now = now; this.maxPeers = maxPeers; this.idleTtlMs = idleTtlMs; this.buckets = new Map();
   }
   /** Milliseconds until `cost` tokens are available for this peer (0 = now, Infinity = never refills). Does not consume. */
   retryAfterMs(peerId, cost = 1) {
-    if (typeof peerId !== 'string' || !peerId || !Number.isFinite(cost) || cost <= 0 || cost > this.capacity) return Infinity;
+    if (typeof peerId !== 'string' || !peerId || peerId.length > 256 || !Number.isFinite(cost) || cost <= 0 || cost > this.capacity) return Infinity;
     const bucket = this.buckets.get(peerId);
     if (!bucket) return 0;
     if (this.refillPerMs <= 0) return Infinity;
@@ -213,7 +228,7 @@ export class PeerRateLimiter {
   }
   /** Remove per-peer state when its identity is no longer active (e.g. a closed socket). */
   forget(peerId) {
-    if (typeof peerId !== 'string' || !peerId) return false;
+    if (typeof peerId !== 'string' || !peerId || peerId.length > 256) return false;
     return this.buckets.delete(peerId);
   }
   /** Restore a token when an admitted operation is cancelled before it can be committed. */
