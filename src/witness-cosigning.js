@@ -154,3 +154,28 @@ export function saveWitnessCheckpoint(path, cp) {
   } finally { closeSync(fd); }
   renameSync(tmp, path);
 }
+
+// Opt-in gate wiring cosigner + durable persistence in the only safe
+// order: persist the new checkpoint BEFORE returning the cosignature,
+// so a crash cannot leave a cosigned checkpoint the witness forgot.
+export class WitnessGate {
+  constructor({ privateKey, publicKey, checkpointPath }) {
+    if (!checkpointPath) throw new Error('checkpoint path required');
+    this.checkpointPath = checkpointPath;
+    this.cosigner = new WitnessCosigner({
+      privateKey, publicKey, last: loadWitnessCheckpoint(checkpointPath),
+    });
+  }
+  cosign(cp, proof) {
+    const previous = this.cosigner.last;
+    const signature = this.cosigner.cosign(cp, proof);
+    try {
+      saveWitnessCheckpoint(this.checkpointPath, cp);
+    } catch (e) {
+      this.cosigner.last = previous;
+      throw e;
+    }
+    return signature;
+  }
+  get last() { return this.cosigner.last; }
+}

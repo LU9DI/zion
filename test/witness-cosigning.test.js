@@ -50,7 +50,7 @@ test('malformed checkpoints and proofs fail closed', () => {
 import { mkdtempSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadWitnessCheckpoint, saveWitnessCheckpoint } from '../src/witness-cosigning.js';
+import { WitnessGate, loadWitnessCheckpoint, saveWitnessCheckpoint } from '../src/witness-cosigning.js';
 
 test('checkpoint persistence is monotonic and fail-closed', () => {
   const path = join(mkdtempSync(join(tmpdir(), 'zion-witness-')), 'cp.json');
@@ -66,4 +66,16 @@ test('checkpoint persistence is monotonic and fail-closed', () => {
   assert.deepEqual(loadWitnessCheckpoint(path), cp(8));
   writeFileSync(path, 'junk');
   assert.throws(() => loadWitnessCheckpoint(path), /corrupt/);
+});
+
+test('gate persists before replying and survives restart', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'zion-gate-')), 'cp.json');
+  const keys = generateKeyPairSync('ed25519');
+  const gate = new WitnessGate({ ...keys, checkpointPath: path });
+  gate.cosign(cp(3), []);
+  assert.deepEqual(loadWitnessCheckpoint(path), cp(3));
+  const restarted = new WitnessGate({ ...keys, checkpointPath: path });
+  assert.throws(() => restarted.cosign(cp(2), []), /rollback/);
+  restarted.cosign(cp(8), consistencyProof(3, leaves.slice(0, 8)));
+  assert.deepEqual(loadWitnessCheckpoint(path), cp(8));
 });
