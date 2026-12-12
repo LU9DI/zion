@@ -47,7 +47,7 @@ test('malformed checkpoints and proofs fail closed', () => {
   assert.throws(() => w.cosign(cp(1), Array(65).fill(cp(1).root)), /proof/);
 });
 
-import { mkdtempSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WitnessGate, loadWitnessCheckpoint, saveWitnessCheckpoint } from '../src/witness-cosigning.js';
@@ -78,4 +78,14 @@ test('gate persists before replying and survives restart', () => {
   assert.throws(() => restarted.cosign(cp(2), []), /rollback/);
   restarted.cosign(cp(8), consistencyProof(3, leaves.slice(0, 8)));
   assert.deepEqual(loadWitnessCheckpoint(path), cp(8));
+});
+
+test('checkpoint tmp symlink is refused, target untouched', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'zion-witness-link-'));
+  const path = join(dir, 'cp.json');
+  const victim = join(dir, 'victim');
+  writeFileSync(victim, 'keep');
+  symlinkSync(victim, `${path}.tmp-${process.pid}`);
+  assert.throws(() => saveWitnessCheckpoint(path, cp(3)));
+  assert.equal(loadWitnessCheckpoint(path), null);
 });
