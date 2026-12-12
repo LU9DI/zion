@@ -165,6 +165,10 @@ export class StorageAuditSessions {
     } catch { return { ok:false, reason:'invalid-peer-signature' }; }
     const result = verifyStorageChallengeResponse({ challenge:session.challenge, response:signedResponse.response });
     if (!result.ok) return { ...result, reason:`invalid-proof:${result.reason}` };
+    // Mirror the restart-load consumed ceiling (maxPending*10) on write:
+    // crossing it would persist a snapshot the constructor rejects as
+    // corrupt, bricking anti-replay state. Fail closed, challenge pending.
+    if (this.consumed.size >= this.maxPending * 10) return { ok:false, reason:'consumed-capacity-reached' };
     const nextPending = new Map(this.pending); nextPending.delete(id);
     const nextConsumed = new Map(this.consumed); nextConsumed.set(id, now + this.ttlMs);
     this.#saveState(nextPending, nextConsumed);

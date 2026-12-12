@@ -6,6 +6,8 @@ import { readBoundedFileSync } from './bounded-file-read.js';
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const ID_RE = /^[a-f0-9-]{36}$/i;
 const ACTIONS = new Set(['keep_pending', 'investigate', 'authorize_manual_retry']);
+const MAX_ENTRIES = 100_000;
+const ENTRY_RE = /^decision-[a-f0-9-]{36}\.json$/i;
 function fail(code, message) { return Object.assign(new Error(message), { code }); }
 function syncDirectory(path) { const fd = openSync(path, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } }
 function assertDirectory(path) {
@@ -16,11 +18,24 @@ function assertDirectory(path) {
 
 /** Durable, append-only operator decisions bound to the exact case report digest. Never executes delivery. */
 export class NotificationRecoveryApprovalWorkflow {
-  constructor({ casebook, directory } = {}) {
+  constructor({ casebook, directory, maxEntries = MAX_ENTRIES } = {}) {
     if (!casebook || typeof casebook.read !== 'function') throw new TypeError('A NotificationRecoveryCasebook-compatible instance is required');
     if (typeof directory !== 'string' || !directory.trim()) throw new TypeError('Approval directory is required');
+    if (!Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_ENTRIES) throw new TypeError('Approval maxEntries must be an integer from 1 to 100000');
     this.casebook = casebook;
     this.directory = resolve(directory);
+    this.maxEntries = maxEntries;
+  }
+
+  #countEntries() {
+    const directory = opendirSync(this.directory);
+    try {
+      let count = 0;
+      for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+        if (ENTRY_RE.test(entry.name)) count += 1;
+      }
+      return count;
+    } finally { directory.closeSync(); }
   }
 
   approve({ caseId, expectedReportSha256, action, approver, rationale, decisionId = randomUUID() } = {}) {
@@ -35,6 +50,12 @@ export class NotificationRecoveryApprovalWorkflow {
     if (currentCase.reportSha256 !== expectedReportSha256) throw fail('NOTIFICATION_APPROVAL_STALE_REPORT', 'Approval does not match the current report digest');
 
     assertDirectory(this.directory);
+    // Mirror the list() record ceiling on write: list() refuses a directory
+    // over the ceiling and there is no removal API, so the crossing approve
+    // would brick listing permanently. Fail here, before any temp file.
+    if (this.#countEntries() >= this.maxEntries) {
+      throw fail('NOTIFICATION_APPROVAL_DIRECTORY_TOO_LARGE', 'Approval directory exceeds record limit');
+    }
     const record = {
       schemaVersion: 1, decisionId, caseId, reportSha256: expectedReportSha256,
       action, approver: approver.trim(), rationale: rationale.trim(),
@@ -98,9 +119,9 @@ export class NotificationRecoveryApprovalWorkflow {
       for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
         scanned += 1;
         if (scanned > 1_000_000) throw fail('NOTIFICATION_APPROVAL_DIRECTORY_TOO_LARGE', 'Approval directory exceeds scan limit');
-        if (/^decision-[a-f0-9-]{36}\.json$/i.test(entry.name)) {
+        if (ENTRY_RE.test(entry.name)) {
           names.push(entry.name);
-          if (names.length > 100_000) throw fail('NOTIFICATION_APPROVAL_DIRECTORY_TOO_LARGE', 'Approval directory exceeds record limit');
+          if (names.length > this.maxEntries) throw fail('NOTIFICATION_APPROVAL_DIRECTORY_TOO_LARGE', 'Approval directory exceeds record limit');
         }
       }
     } finally { directory.closeSync(); }
