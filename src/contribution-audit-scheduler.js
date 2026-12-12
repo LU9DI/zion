@@ -1,11 +1,16 @@
 /** Bounded periodic refresh of local contribution evidence. No network input can trigger it. */
 export class ContributionAuditScheduler {
-  constructor({ storageService, fairSharePolicy, intervalMs = 5 * 60 * 1000, maxEntries = 10_000, batchSize = 128, checkpointPath = null, onResult = null, adaptiveController = null, getTelemetry = null } = {}) {
+  constructor({ storageService, fairSharePolicy, intervalMs = 5 * 60 * 1000, maxEntries = 10_000, batchSize = 128, checkpointPath = null, maxCheckpointBytes = null, onResult = null, adaptiveController = null, getTelemetry = null } = {}) {
     if (!storageService || typeof storageService.refreshVerifiedContribution !== 'function' ||
       !fairSharePolicy || typeof fairSharePolicy.revokeVerifiedContribution !== 'function' ||
       !Number.isSafeInteger(intervalMs) || intervalMs < 1_000 ||
       !Number.isSafeInteger(maxEntries) || maxEntries < 1 ||
       !Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 4096 ||
+      // Same bounds auditInventory enforces; without forwarding, an operator who
+      // raises maxEntries past the default checkpoint ceiling could never raise
+      // the ceiling through the scheduler and every checkpointed audit would fail.
+      (maxCheckpointBytes !== null &&
+        (!Number.isSafeInteger(maxCheckpointBytes) || maxCheckpointBytes < 1024 || maxCheckpointBytes > 64 * 1024 * 1024)) ||
       typeof onResult !== 'function' && onResult !== null ||
       (adaptiveController === null) !== (getTelemetry === null) ||
       adaptiveController !== null && typeof adaptiveController.evaluate !== 'function' ||
@@ -21,6 +26,7 @@ export class ContributionAuditScheduler {
     this.maxEntries = maxEntries;
     this.batchSize = batchSize;
     this.checkpointPath = checkpointPath;
+    this.maxCheckpointBytes = maxCheckpointBytes;
     this.onResult = onResult;
     // When supplied, the adaptive gate fails closed on missing telemetry or a paused host.
     this.adaptiveController = adaptiveController;
@@ -65,6 +71,7 @@ export class ContributionAuditScheduler {
       try {
         const options = { maxEntries: this.maxEntries, batchSize: this.batchSize };
         if (this.checkpointPath !== null) options.checkpointPath = this.checkpointPath;
+        if (this.maxCheckpointBytes !== null) options.maxCheckpointBytes = this.maxCheckpointBytes;
         if (shouldContinue) options.shouldContinue = shouldContinue;
         const report = await this.storageService.refreshVerifiedContribution(this.fairSharePolicy, options);
         const result = Object.freeze({ ok: true, completedAt: Date.now(), ...report });

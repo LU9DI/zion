@@ -3,6 +3,9 @@ import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'nod
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const ID = /^[a-zA-Z0-9._:-]{1,128}$/;
 const HASH = /^[a-f0-9]{64}$/;
+// Bound verification work before any signature check: the history is
+// file/peer supplied and each transition costs an Ed25519 verify.
+const MAX_TRANSITIONS = 10_000;
 // Strict v1 wire conformance (docs/WHITEPAPER.md section 12;
 // AUDIT_CURRENT_ZION P2-17): closed field set, canonical base64
 // signature of 64 bytes.
@@ -71,6 +74,7 @@ export function verifyNotificationRecoveryAnchorKeyRotation({ trustPolicy, trans
   try { current = publicDetails(trustPolicy.publicKeyPem); } catch { return { valid: false, code: 'initial-trust-key-invalid', verifiedCount: 0 }; }
   if (current.fingerprint !== trustPolicy.publicKeySha256 || !ID.test(trustPolicy.signerKeyId)) return { valid: false, code: 'initial-trust-fingerprint-mismatch', verifiedCount: 0 };
   if (!Array.isArray(transitions) || !Number.isSafeInteger(now) || now < 0 || !(maxAgeMs === Infinity || (Number.isSafeInteger(maxAgeMs) && maxAgeMs >= 0))) throw new TypeError('Invalid transition verification options');
+  if (transitions.length > MAX_TRANSITIONS) return { valid: false, code: 'transition-history-too-large', verifiedCount: 0 };
   let currentId = trustPolicy.signerKeyId;
   let previousHash = null;
   const seen = new Set([currentId]);

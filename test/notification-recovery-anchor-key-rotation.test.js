@@ -36,3 +36,9 @@ test('rejects broken transition linkage and stale transitions', () => {
   assert.equal(verifyNotificationRecoveryAnchorKeyRotation({ trustPolicy: policy, transitions: [t], now: 100, maxAgeMs: 5 }).code, 'transition-too-old');
   assert.equal(verifyNotificationRecoveryAnchorKeyRotation({ trustPolicy: policy, transitions: [{ ...t, previousTransitionSha256: 'f'.repeat(64) }], now: 1 }).code, 'transition-chain-break');
 });
+
+test('rejects an oversized transition history before verifying any signature', () => {
+  const a = pair(); const policy = createNotificationRecoveryAnchorTrustPolicy({ signerKeyId: 'key-a', publicKey: a.publicKey });
+  const result = verifyNotificationRecoveryAnchorKeyRotation({ trustPolicy: policy, transitions: Array(10_001).fill(null), now: 100 });
+  assert.deepEqual(result, { valid: false, code: 'transition-history-too-large', verifiedCount: 0 });
+});

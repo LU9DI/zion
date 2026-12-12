@@ -12,6 +12,7 @@ const ENVELOPE_MAGIC = Buffer.from('REAC1');
 const DEFAULT_MAX_CHUNK_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_STORAGE_BYTES = 1024 * 1024 * 1024;
 const DEFAULT_PART_BYTES = 96 * 1024;
+const DEFAULT_MAX_CHECKPOINT_BYTES = 16 * 1024 * 1024;
 
 /** Stores already-encrypted REAC1 envelopes without possessing users' encryption keys. */
 export class OpaqueReplicaStore {
@@ -170,10 +171,11 @@ export class OpaqueReplicaStore {
    * Every file is re-read and content-address verified; any unexpected entry or corrupt
    * chunk aborts the audit so callers cannot grant credits from stale size metadata.
    */
-  async auditInventory({ maxEntries = 100_000, batchSize = 128, shouldContinue = null, checkpointPath = null } = {}) {
+  async auditInventory({ maxEntries = 100_000, batchSize = 128, shouldContinue = null, checkpointPath = null, maxCheckpointBytes = DEFAULT_MAX_CHECKPOINT_BYTES } = {}) {
     if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) throw new TypeError('Invalid inventory audit limit');
     if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 4096) throw new TypeError('Invalid inventory audit batch size');
     if (shouldContinue !== null && typeof shouldContinue !== 'function') throw new TypeError('Invalid inventory audit continuation gate');
+    if (!Number.isSafeInteger(maxCheckpointBytes) || maxCheckpointBytes < 1024 || maxCheckpointBytes > 64 * 1024 * 1024) throw new TypeError('Invalid inventory audit checkpoint limit');
     const checkpoint = checkpointPath === null ? null : path.resolve(checkpointPath);
     if (checkpoint && (checkpoint === this.root || checkpoint.startsWith(`${this.root}${path.sep}`))) {
       throw new TypeError('Audit checkpoint must be outside the replica storage root');
@@ -220,14 +222,24 @@ export class OpaqueReplicaStore {
         await walk(path.join(this.root, ent.name), ent.name, 1);
       }
       ids.sort();
+      // Mirror the checkpoint load ceiling on write: with a raised maxEntries the
+      // serialized id list alone can exceed it, and a checkpoint written past the
+      // ceiling would be rejected as unbounded on every later resume. Fail closed
+      // before verifying or touching any existing checkpoint; auditing without a
+      // checkpoint, or with a raised maxCheckpointBytes, remains available.
+      if (checkpoint && Buffer.byteLength(JSON.stringify({ version: 1, ids, nextIndex: ids.length }), 'utf8') > maxCheckpointBytes) {
+        const error = new Error('Replica inventory audit checkpoint would exceed the configured size ceiling; raise maxCheckpointBytes or audit without a checkpoint');
+        error.code = 'REA_AUDIT_CHECKPOINT_TOO_LARGE';
+        throw error;
+      }
 
       let nextIndex = 0;
       let resumed = false;
       if (checkpoint) {
         try {
           const st = await lstat(checkpoint);
-          if (!st.isFile() || st.isSymbolicLink() || st.size > 16 * 1024 * 1024) throw new Error('Audit checkpoint is not a bounded regular file');
-          const state = JSON.parse((await readBoundedFile(checkpoint, 16 * 1024 * 1024)).toString('utf8'));
+          if (!st.isFile() || st.isSymbolicLink() || st.size > maxCheckpointBytes) throw new Error('Audit checkpoint is not a bounded regular file');
+          const state = JSON.parse((await readBoundedFile(checkpoint, maxCheckpointBytes)).toString('utf8'));
           if (!state || typeof state !== 'object' || Array.isArray(state) ||
               Object.keys(state).length !== 3 || !['version', 'ids', 'nextIndex'].every(k => Object.hasOwn(state, k)) ||
               state.version !== 1 || !Array.isArray(state.ids) || !Number.isSafeInteger(state.nextIndex) ||
@@ -250,6 +262,12 @@ export class OpaqueReplicaStore {
 
       const saveCheckpoint = async index => {
         if (!checkpoint) return;
+        const serialized = JSON.stringify({ version: 1, ids, nextIndex: index });
+        if (Buffer.byteLength(serialized, 'utf8') > maxCheckpointBytes) {
+          const error = new Error('Replica inventory audit checkpoint would exceed the configured size ceiling; raise maxCheckpointBytes or audit without a checkpoint');
+          error.code = 'REA_AUDIT_CHECKPOINT_TOO_LARGE';
+          throw error;
+        }
         const parent = path.dirname(checkpoint);
         await mkdir(parent, { recursive: true, mode: 0o700 });
         const parentStat = await lstat(parent);
@@ -258,7 +276,7 @@ export class OpaqueReplicaStore {
         let handle;
         try {
           handle = await open(temp, 'wx', 0o600);
-          await handle.writeFile(JSON.stringify({ version: 1, ids, nextIndex: index }));
+          await handle.writeFile(serialized);
           await handle.sync(); await handle.close(); handle = null;
           try { await rename(temp, checkpoint); }
           catch (error) { if (error.code !== 'ENOENT') throw error; throw error; }
@@ -601,14 +619,23 @@ export class PeerStorageService {
     transport.send(socket, receipt.payload);
   }
   /** Refresh contribution credit from a fresh local integrity audit, never from peer claims. */
-  async refreshVerifiedContribution(fairSharePolicy, { maxEntries = 10_000, batchSize = 128, shouldContinue = null, checkpointPath = null } = {}) {
+  async refreshVerifiedContribution(fairSharePolicy, { maxEntries = 10_000, batchSize = 128, shouldContinue = null, checkpointPath = null, maxCheckpointBytes = null } = {}) {
     await this.#assertIntegrity();
     if (!fairSharePolicy || typeof fairSharePolicy.setVerifiedContributionBytes !== 'function' || typeof this.store.auditInventory !== 'function') {
       throw new TypeError('A fair-share policy and an auditable replica store are required');
     }
     if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) throw new TypeError('Invalid contribution audit entry limit');
+    // Validate here, before the audit, with auditInventory's bounds and message:
+    // silently dropping the ceiling would run checkpointed audits under the
+    // default limit the caller explicitly tried to change.
+    if (maxCheckpointBytes !== null &&
+        (!Number.isSafeInteger(maxCheckpointBytes) || maxCheckpointBytes < 1024 || maxCheckpointBytes > 64 * 1024 * 1024)) {
+      throw new TypeError('Invalid inventory audit checkpoint limit');
+    }
     try {
-      const inventory = await this.store.auditInventory({ maxEntries, batchSize, shouldContinue, checkpointPath });
+      const auditOptions = { maxEntries, batchSize, shouldContinue, checkpointPath };
+      if (maxCheckpointBytes !== null) auditOptions.maxCheckpointBytes = maxCheckpointBytes;
+      const inventory = await this.store.auditInventory(auditOptions);
       await this.#assertIntegrity();
       if (!Number.isSafeInteger(inventory?.verifiedBytes) || inventory.verifiedBytes < 0) throw new Error('Invalid verified contribution inventory');
       const personalQuotaBytes = fairSharePolicy.setVerifiedContributionBytes(inventory.verifiedBytes);

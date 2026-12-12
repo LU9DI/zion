@@ -63,3 +63,9 @@ test('reports empty history and rejects duplicate or non-advancing states', () =
   assert.equal(verifyNotificationRecoveryCheckpointChain({ checkpoints: [], publicKey: ctx.keys.publicKey, now }).code, 'history-empty');
   assert.equal(verifyNotificationRecoveryCheckpointChain({ checkpoints: [first, first], publicKey: ctx.keys.publicKey, now }).code, 'duplicate-or-nonadvancing-checkpoint');
 });
+
+test('rejects an oversized checkpoint history before verifying any signature', () => {
+  const ctx = setup();
+  const result = verifyNotificationRecoveryCheckpointChain({ checkpoints: Array(100_001).fill(null), publicKey: ctx.keys.publicKey, expectedSignerKeyId: 'anchor', now });
+  assert.deepEqual(result, { valid: false, code: 'history-too-large', index: null, verifiedCount: 0 });
+});

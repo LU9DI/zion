@@ -4,6 +4,8 @@ import { join, resolve } from 'node:path';
 import { readBoundedFileSync } from './bounded-file-read.js';
 
 const MAX_ENTRY_BYTES = 2_200_000;
+const MAX_ENTRIES = 100_000;
+const ENTRY_RE = /^case-[a-f0-9-]{36}\.json$/i;
 const digest = value => createHash('sha256').update(value).digest('hex');
 function syncDirectory(path) { const fd = openSync(path, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } }
 function validateReport(report) {
@@ -21,9 +23,22 @@ function validateReport(report) {
 
 /** Local, append-only casebook for integrity-checked reconciliation reports. It does not retry delivery. */
 export class NotificationRecoveryCasebook {
-  constructor({ directory } = {}) {
+  constructor({ directory, maxEntries = MAX_ENTRIES } = {}) {
     if (typeof directory !== 'string' || !directory.trim()) throw new TypeError('Casebook directory is required');
+    if (!Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_ENTRIES) throw new TypeError('Casebook maxEntries must be an integer from 1 to 100000');
     this.directory = resolve(directory);
+    this.maxEntries = maxEntries;
+  }
+
+  #countEntries() {
+    const directory = opendirSync(this.directory);
+    try {
+      let count = 0;
+      for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+        if (ENTRY_RE.test(entry.name)) count += 1;
+      }
+      return count;
+    } finally { directory.closeSync(); }
   }
 
   save(report, { caseId = randomUUID() } = {}) {
@@ -41,6 +56,12 @@ export class NotificationRecoveryCasebook {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const stat = lstatSync(this.directory);
     if (stat.isSymbolicLink() || !stat.isDirectory()) throw Object.assign(new Error('Casebook path must be a real directory'), { code: 'NOTIFICATION_CASEBOOK_UNSAFE_DIRECTORY' });
+    // Mirror the list() record ceiling on write: list() refuses a directory
+    // over the ceiling and there is no removal API, so the crossing save
+    // would brick listing permanently. Fail here, before any temp file.
+    if (this.#countEntries() >= this.maxEntries) {
+      throw Object.assign(new Error('Casebook directory exceeds record limit'), { code: 'NOTIFICATION_CASEBOOK_DIRECTORY_TOO_LARGE' });
+    }
     const target = join(this.directory, `case-${caseId}.json`);
     const temp = join(this.directory, `.case-${caseId}.${randomUUID()}.tmp`);
     let fd;
@@ -93,9 +114,9 @@ export class NotificationRecoveryCasebook {
       for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
         scanned += 1;
         if (scanned > 1_000_000) throw Object.assign(new Error('Casebook directory exceeds scan limit'), { code: 'NOTIFICATION_CASEBOOK_DIRECTORY_TOO_LARGE' });
-        if (/^case-[a-f0-9-]{36}\.json$/i.test(entry.name)) {
+        if (ENTRY_RE.test(entry.name)) {
           names.push(entry.name);
-          if (names.length > 100_000) throw Object.assign(new Error('Casebook directory exceeds record limit'), { code: 'NOTIFICATION_CASEBOOK_DIRECTORY_TOO_LARGE' });
+          if (names.length > this.maxEntries) throw Object.assign(new Error('Casebook directory exceeds record limit'), { code: 'NOTIFICATION_CASEBOOK_DIRECTORY_TOO_LARGE' });
         }
       }
     } finally { directory.closeSync(); }

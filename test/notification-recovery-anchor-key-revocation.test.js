@@ -21,3 +21,9 @@ test('fails closed on tampering, broken linkage, stale and duplicate events', ()
 test('rejects invalid authority keys', () => {
   assert.equal(verifyNotificationRecoveryAnchorKeyRevocations({ events: [], authorityPublicKey: 'not a key' }).code, 'revocation-authority-invalid');
 });
+
+test('rejects an oversized revocation history before verifying any signature', () => {
+  const authority = pair();
+  const result = verifyNotificationRecoveryAnchorKeyRevocations({ events: Array(10_001).fill(null), authorityPublicKey: authority.publicKey, now: 100 });
+  assert.deepEqual(result, { valid: false, code: 'revocation-history-too-large', verifiedCount: 0, revokedSignerKeyIds: [] });
+});

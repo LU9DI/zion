@@ -71,3 +71,20 @@ test('casebook refuses symbolic-link entries and reports with retry side effects
   symlinkSync(join(directory, 'missing-target'), target);
   assert.throws(() => book.read(id), error => error.code === 'NOTIFICATION_CASEBOOK_UNSAFE_FILE');
 });
+
+test('casebook refuses on write the entry that would cross the list record ceiling', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'zion-casebook-'));
+  const book = new NotificationRecoveryCasebook({ directory, maxEntries: 2 });
+  const id2 = 'a0000000-0000-4000-8000-000000000002';
+  const id3 = 'a0000000-0000-4000-8000-000000000003';
+  book.save(report(), { caseId: id });
+  book.save(report(), { caseId: id2 });
+  // list() refuses directories over the record ceiling and there is no
+  // removal API, so the crossing save must fail instead of bricking list().
+  assert.throws(() => book.save(report(), { caseId: id3 }),
+    error => error.code === 'NOTIFICATION_CASEBOOK_DIRECTORY_TOO_LARGE');
+  assert.equal(book.read(id3), null);
+  assert.equal(book.list().length, 2);
+  assert.throws(() => new NotificationRecoveryCasebook({ directory, maxEntries: 0 }), TypeError);
+  assert.throws(() => new NotificationRecoveryCasebook({ directory, maxEntries: 100_001 }), TypeError);
+});

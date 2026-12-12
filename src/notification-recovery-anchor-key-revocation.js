@@ -3,6 +3,9 @@ import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'nod
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const ID = /^[a-zA-Z0-9._:-]{1,128}$/;
 const HASH = /^[a-f0-9]{64}$/;
+// Bound verification work before any signature check: the history is
+// file/peer supplied and each event costs an Ed25519 verify.
+const MAX_REVOCATION_EVENTS = 10_000;
 const payload = e => JSON.stringify({ schemaVersion: e.schemaVersion, action: e.action, eventId: e.eventId, revokedSignerKeyId: e.revokedSignerKeyId, reasonCode: e.reasonCode, issuedAt: e.issuedAt, previousEventSha256: e.previousEventSha256 ?? null });
 // Strict v1 wire conformance (docs/WHITEPAPER.md section 12;
 // AUDIT_CURRENT_ZION P2-17): closed field set, canonical base64
@@ -38,6 +41,7 @@ export function verifyNotificationRecoveryAnchorKeyRevocations({ events = [], au
   try { key = authorityPublicKey?.type === 'public' ? authorityPublicKey : createPublicKey(authorityPublicKey); } catch { return { valid: false, code: 'revocation-authority-invalid', verifiedCount: 0, revokedSignerKeyIds: [] }; }
   if (key.asymmetricKeyType !== 'ed25519') return { valid: false, code: 'revocation-authority-invalid', verifiedCount: 0, revokedSignerKeyIds: [] };
   if (!Array.isArray(events) || !Number.isSafeInteger(now) || now < 0 || !(maxAgeMs === Infinity || (Number.isSafeInteger(maxAgeMs) && maxAgeMs >= 0))) throw new TypeError('Invalid revocation verification options');
+  if (events.length > MAX_REVOCATION_EVENTS) return { valid: false, code: 'revocation-history-too-large', verifiedCount: 0, revokedSignerKeyIds: [] };
   const seen = new Set(); const revoked = new Set(); let previousHash = null;
   for (let i = 0; i < events.length; i++) {
     const e = events[i];

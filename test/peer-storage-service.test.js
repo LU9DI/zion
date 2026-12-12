@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtemp, rm, readFile, lstat } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, writeFile, lstat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
@@ -235,6 +235,34 @@ test('durable audit checkpoint rejects an inventory changed since interruption',
   await assert.rejects(store.auditInventory({ checkpointPath }), error => error.code === 'REA_AUDIT_INVENTORY_CHANGED');
 });
 
+test('inventory audit checkpoint ceiling fails closed instead of writing an unloadable checkpoint', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'rea-peer-audit-ceiling-'));
+  const checkpointDir = await mkdtemp(path.join(tmpdir(), 'rea-peer-checkpoint-ceiling-'));
+  const checkpointPath = path.join(checkpointDir, 'inventory.json');
+  t.after(() => Promise.all([rm(root, { recursive: true, force: true }), rm(checkpointDir, { recursive: true, force: true })]));
+  const store = new OpaqueReplicaStore(root, { maxChunkBytes: 1024, maxStorageBytes: 64 * 1024 });
+  await store.init();
+  for (let i = 0; i < 20; i++) {
+    const bytes = envelope(20 + i);
+    await store.put(createHash('sha256').update(bytes).digest('hex'), bytes);
+  }
+  // 20 ids serialize past a 1 KiB ceiling; the previous checkpoint must survive untouched.
+  await writeFile(checkpointPath, '{"planted":true}\n');
+  await assert.rejects(
+    store.auditInventory({ checkpointPath, maxCheckpointBytes: 1024 }),
+    error => error.code === 'REA_AUDIT_CHECKPOINT_TOO_LARGE');
+  assert.equal(await readFile(checkpointPath, 'utf8'), '{"planted":true}\n');
+  await assert.rejects(store.auditInventory({ checkpointPath, maxCheckpointBytes: 512 }), /Invalid inventory audit checkpoint limit/);
+  // Auditing without a checkpoint, and with a ceiling that fits, still works.
+  assert.equal((await store.auditInventory()).chunkCount, 20);
+  await rm(checkpointPath);
+  let checks = 0;
+  await assert.rejects(
+    store.auditInventory({ batchSize: 1, checkpointPath, maxCheckpointBytes: 4096, shouldContinue: async () => ++checks < 2 }),
+    error => error.code === 'REA_AUDIT_PAUSED');
+  assert.equal(JSON.parse(await readFile(checkpointPath, 'utf8')).nextIndex, 1);
+});
+
 test('storage boundary rejects a request with extra fields before reserving transfer memory', async () => {
   const targetIdentity = createNodeIdentity(); const clientIdentity = createNodeIdentity();
   const bytes = envelope(20); const chunkId = createHash('sha256').update(bytes).digest('hex');
@@ -405,4 +433,29 @@ test('M4: fair-share configuration rejects per-peer caps above the global pool',
   assert.throws(() => new PeerStorageService({ identity, store: {}, maxTransfers: 4, maxTransfersPerPeer: 5 }), TypeError);
   assert.throws(() => new PeerStorageService({ identity, store: {}, maxBufferedBytes: 4096, maxBufferedBytesPerPeer: 8192 }), TypeError);
   assert.throws(() => new PeerStorageService({ identity, store: {}, getByteBudgetPerPeerPerMinute: -1 }), TypeError);
+});
+
+test('refresh forwards the checkpoint ceiling instead of silently dropping it', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'rea-peer-audit-ceiling-refresh-'));
+  const checkpointDir = await mkdtemp(path.join(tmpdir(), 'rea-peer-checkpoint-refresh-'));
+  const checkpointPath = path.join(checkpointDir, 'inventory.json');
+  t.after(() => Promise.all([rm(root, { recursive: true, force: true }), rm(checkpointDir, { recursive: true, force: true })]));
+  const store = new OpaqueReplicaStore(root, { maxChunkBytes: 1024, maxStorageBytes: 64 * 1024 });
+  await store.init();
+  for (let i = 0; i < 20; i++) {
+    const bytes = envelope(20 + i);
+    await store.put(createHash('sha256').update(bytes).digest('hex'), bytes);
+  }
+  const { FairSharePolicy } = await import('../src/fair-share-policy.js');
+  const policy = new FairSharePolicy({ maxPersonalBytes: 4096, contributionRatio: 0.5 });
+  const service = new PeerStorageService({ identity: createNodeIdentity(), store });
+  // 20 ids serialize past 1 KiB: a forwarded ceiling must fail closed, not be ignored.
+  await assert.rejects(
+    service.refreshVerifiedContribution(policy, { checkpointPath, maxCheckpointBytes: 1024 }),
+    error => error.code === 'REA_AUDIT_CHECKPOINT_TOO_LARGE');
+  await assert.rejects(
+    service.refreshVerifiedContribution(policy, { checkpointPath, maxCheckpointBytes: 512 }),
+    /Invalid inventory audit checkpoint limit/);
+  const report = await service.refreshVerifiedContribution(policy, { checkpointPath, maxCheckpointBytes: 4096 });
+  assert.equal(report.chunkCount, 20);
 });
