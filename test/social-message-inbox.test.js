@@ -136,3 +136,27 @@ test('bad clock fails closed instead of persisting a queuedAt load rejects or pr
   await assert.rejects(live.enqueue(envelope('second')), /Invalid inbox clock timestamp/);
   assert.equal(await readFile(f.filePath, 'utf8'), before);
 });
+
+test('inbox limits have ceilings and opaque envelope extras are bounded before serialising', async t => {
+  const f = await fixture({ now: () => 20_000 });
+  t.after(() => rm(f.dir, { recursive: true, force: true }));
+  for (const bad of [{ ttlMs: 90 * 24 * 60 * 60 * 1000 + 1 }, { maxMessages: 1_000_001 },
+    { maxPerRecipient: 1_000_001 }, { maxBytes: 1024 * 1024 * 1024 + 1 }]) {
+    assert.throws(() => new SocialMessageInbox({ filePath: f.filePath, ...bad }), /invalid inbox limits/);
+  }
+  // A huge string hiding in an opaque extra field is rejected by total size,
+  // not after an unbounded JSON.stringify of it.
+  await assert.rejects(f.inbox.enqueue({ ...envelope('extra', 'bob', 'alice', 20_000), blob: 'x'.repeat(200_000) }),
+    /maximum size/);
+  let deep = { v: 1 }; for (let i = 0; i < 200; i++) deep = { next: deep };
+  await assert.rejects(f.inbox.enqueue({ ...envelope('deep', 'bob', 'alice', 20_000), extra: deep }),
+    /maximum nesting depth/);
+  const cyclic = { ...envelope('cyclic', 'bob', 'alice', 20_000) }; cyclic.self = cyclic;
+  await assert.rejects(f.inbox.enqueue(cyclic), /maximum nesting depth/);
+  await assert.rejects(f.inbox.enqueue({ ...envelope('wide', 'bob', 'alice', 20_000),
+    extra: Array.from({ length: 100_001 }, (_, i) => i) }), /maximum node count/);
+  assert.equal((await f.inbox.stats()).messages, 0, 'rejected envelopes must not be queued');
+  // Legitimate opaque protocol extras still queue.
+  const ok = await f.inbox.enqueue({ ...envelope('ok', 'bob', 'alice', 20_000), salt: 'c2FsdA==', nonce: 'bm9uY2U=', tag: 'dGFn' });
+  assert.equal(ok.accepted, true);
+});
