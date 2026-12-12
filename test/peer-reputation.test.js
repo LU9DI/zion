@@ -16,3 +16,18 @@ test('counts only valid signed receipts and authenticated unique audit outcomes'
  assert.equal((await reputation.recordAuditOutcome({nodeId:peer.nodeId,outcome:'failure',evidenceId:'audit-1',evidence:{signature:'trusted'}})).reason,'duplicate-audit-evidence');
  assert.equal(reputation.summary(peer.nodeId).auditFailures,1);
 });
+
+test('reputation ceilings, pre-verifier validation and duplicate indexes',async()=>{
+ assert.throws(()=>new PeerReputation({maxEvents:1_000_001}),/Invalid reputation configuration/);
+ assert.ok(new PeerReputation({maxEvents:1_000_000}));
+ let verifierCalls=0;
+ const reputation=new PeerReputation({verifyAuditEvidence:async()=>{verifierCalls++;return true;}});
+ // Malformed/oversized fields are rejected before the evidence verifier runs.
+ assert.equal((await reputation.recordAuditOutcome({nodeId:'x'.repeat(1_000_000),outcome:'success',evidenceId:'e1',evidence:{}})).reason,'invalid-audit-outcome');
+ assert.equal((await reputation.recordAuditOutcome({nodeId:'a'.repeat(64),outcome:'success',evidenceId:'e'.repeat(257),evidence:{}})).reason,'invalid-audit-outcome');
+ assert.equal((await reputation.recordAuditOutcome()).reason,'invalid-audit-outcome');
+ assert.equal(verifierCalls,0);
+ assert.equal((await reputation.recordAuditOutcome({nodeId:'a'.repeat(64),outcome:'success',evidenceId:'e1',evidence:{}})).ok,true);
+ assert.equal((await reputation.recordAuditOutcome({nodeId:'a'.repeat(64),outcome:'success',evidenceId:'e1',evidence:{}})).reason,'duplicate-audit-evidence');
+ assert.equal(reputation.score('a'.repeat(64)),2);
+});

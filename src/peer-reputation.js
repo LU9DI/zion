@@ -7,26 +7,26 @@ const ID=/^[a-f0-9]{64}$/;
  */
 export class PeerReputation {
   constructor({ now=()=>Date.now(), maxEvents=100_000, receiptWeight=1, successWeight=2, failurePenalty=5, verifyAuditEvidence=async()=>false }={}) {
-    if(typeof now!=='function'||typeof verifyAuditEvidence!=='function'||![maxEvents].every(n=>Number.isSafeInteger(n)&&n>0)||
+    if(typeof now!=='function'||typeof verifyAuditEvidence!=='function'||![maxEvents].every(n=>Number.isSafeInteger(n)&&n>0&&n<=1_000_000)||
       ![receiptWeight,successWeight,failurePenalty].every(n=>Number.isFinite(n)&&n>=0&&n<=100))throw new TypeError('Invalid reputation configuration');
-    this.now=now;this.maxEvents=maxEvents;this.verifyAuditEvidence=verifyAuditEvidence;this.weights={receiptWeight,successWeight,failurePenalty};this.events=[];
+    this.now=now;this.maxEvents=maxEvents;this.verifyAuditEvidence=verifyAuditEvidence;this.weights={receiptWeight,successWeight,failurePenalty};this.events=[];this.receiptEvidence=new Set();this.auditEvidence=new Set();
   }
   recordReceipt({message, request}) {
     const result=verifyStoreReceipt(message,request,{now:this.now()});
     if(!result.ok)return result;
-    if(this.events.some(e=>e.type==='receipt'&&e.evidenceId===request.requestId))return {ok:false,reason:'duplicate-receipt-evidence'};
+    if(this.receiptEvidence.has(request.requestId))return {ok:false,reason:'duplicate-receipt-evidence'};
     if(this.events.length>=this.maxEvents)return {ok:false,reason:'event-capacity-reached'};
-    this.events.push(Object.freeze({nodeId:result.nodeId,type:'receipt',at:this.now(),weight:this.weights.receiptWeight, evidenceId:request.requestId}));
+    this.receiptEvidence.add(request.requestId);this.events.push(Object.freeze({nodeId:result.nodeId,type:'receipt',at:this.now(),weight:this.weights.receiptWeight, evidenceId:request.requestId}));
     return {ok:true,nodeId:result.nodeId};
   }
-  async recordAuditOutcome({nodeId, outcome, evidenceId, evidence}) {
-    let authenticated=false;try{authenticated=await this.verifyAuditEvidence(evidence,{nodeId,outcome,evidenceId});}catch{}
-    if(authenticated!==true)return {ok:false,reason:'unauthenticated-audit-outcome'};
+  async recordAuditOutcome({nodeId, outcome, evidenceId, evidence}={}) {
     if(!ID.test(nodeId??'')||!['success','failure'].includes(outcome)||typeof evidenceId!=='string'||evidenceId.length<1||evidenceId.length>256)
       return {ok:false,reason:'invalid-audit-outcome'};
+    let authenticated=false;try{authenticated=await this.verifyAuditEvidence(evidence,{nodeId,outcome,evidenceId});}catch{}
+    if(authenticated!==true)return {ok:false,reason:'unauthenticated-audit-outcome'};
     if(this.events.length>=this.maxEvents)return {ok:false,reason:'event-capacity-reached'};
-    if(this.events.some(e=>e.type==='audit'&&e.evidenceId===evidenceId))return {ok:false,reason:'duplicate-audit-evidence'};
-    this.events.push(Object.freeze({nodeId,type:'audit',outcome,at:this.now(),weight:outcome==='success'?this.weights.successWeight:-this.weights.failurePenalty,evidenceId}));
+    if(this.auditEvidence.has(evidenceId))return {ok:false,reason:'duplicate-audit-evidence'};
+    this.auditEvidence.add(evidenceId);this.events.push(Object.freeze({nodeId,type:'audit',outcome,at:this.now(),weight:outcome==='success'?this.weights.successWeight:-this.weights.failurePenalty,evidenceId}));
     return {ok:true,nodeId};
   }
   score(nodeId) { if(!ID.test(nodeId??''))throw new TypeError('Invalid node ID'); return this.events.filter(e=>e.nodeId===nodeId).reduce((s,e)=>s+e.weight,0); }
