@@ -89,3 +89,16 @@ test('checkpoint tmp symlink is refused, target untouched', () => {
   assert.throws(() => saveWitnessCheckpoint(path, cp(3)));
   assert.equal(loadWitnessCheckpoint(path), null);
 });
+
+test('checkpoint load refuses symlink and oversized file', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'zion-witness-load-'));
+  const real = join(dir, 'real.json');
+  saveWitnessCheckpoint(real, cp(3));
+  const link = join(dir, 'link.json');
+  symlinkSync(real, link);
+  assert.throws(() => loadWitnessCheckpoint(link));
+  const big = join(dir, 'big.json');
+  writeFileSync(big, 'x'.repeat(8192));
+  assert.throws(() => loadWitnessCheckpoint(big), /ceiling/);
+  assert.deepEqual(loadWitnessCheckpoint(real), cp(3));
+});
