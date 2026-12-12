@@ -97,3 +97,33 @@ test('strict conformance rejects unknown fields and non-canonical signatures', (
     peerIdentity: { ...peer, privateKey: identity().privateKey },
   }), /Invalid peer identity/);
 });
+
+// Consumed-count ceiling symmetry: restart load rejects consumed >
+// maxPending*10, so verify() must fail closed before the crossing consume
+// persists a snapshot no restart can load (anti-replay state bricked).
+test('verify at the consumed ceiling fails closed and restart stays loadable', t => {
+  const dir=mkdtempSync(join(tmpdir(),'zion-audit-consumed-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const path=join(dir,'audit-state.json'), auditor=identity(), peer=identity(), data=Buffer.alloc(5000,23);
+  let now=1_000_000;
+  const store=()=>new FileStorageAuditStateStore(path);
+  const opts=()=>({auditorIdentity:auditor,now:()=>now,ttlMs:60_000,maxPending:1,stateStore:store(),isTrustedPeer:id=>id===peer.nodeId});
+  const sessions=new StorageAuditSessions(opts());
+  const commitment=createStorageCommitment(data,{leafSize:512});
+  const cycle=()=>{
+    const envelope=sessions.issue({commitment,peerNodeId:peer.nodeId});
+    const signedResponse=signStorageAuditResponse({response:answerStorageChallenge(data,envelope.challenge),peerIdentity:peer});
+    return sessions.verify({envelope,signedResponse});
+  };
+  for (let i=0;i<10;i++) assert.equal(cycle().ok,true);
+  const blocked=cycle();
+  assert.equal(blocked.ok,false);
+  assert.equal(blocked.reason,'consumed-capacity-reached');
+  assert.equal(sessions.pendingCount,1);
+  assert.equal(store().load().consumed.length,10);
+  const restarted=new StorageAuditSessions(opts());
+  assert.equal(restarted.pendingCount,1);
+  // After the consumed window expires, auditing resumes.
+  now+=60_001;
+  assert.equal(cycle().ok,true);
+});

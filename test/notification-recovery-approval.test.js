@@ -49,3 +49,25 @@ test('approval record becomes invalid if the case report changes, even when its 
   assert.equal(decision.approvalValid, false);
 });
 
+
+test('approval refuses the write that would cross the list() record ceiling', () => {
+  const { root, casebook, saved } = setup();
+  const workflow = new NotificationRecoveryApprovalWorkflow({ casebook, directory: join(root, 'decisions'), maxEntries: 1 });
+  workflow.approve(request(saved));
+  const secondId = 'b0000000-0000-4000-8000-000000000002';
+  assert.throws(
+    () => workflow.approve({ ...request(saved), decisionId: secondId }),
+    error => error.code === 'NOTIFICATION_APPROVAL_DIRECTORY_TOO_LARGE');
+  // The refused write left no record behind: listing still works at the ceiling.
+  assert.equal(workflow.list().length, 1);
+  assert.equal(workflow.read(secondId), null);
+});
+
+test('approval maxEntries is bounded by the list() record ceiling', () => {
+  const { root, casebook } = setup();
+  for (const maxEntries of [0, -1, 1.5, 100_001, '1']) {
+    assert.throws(
+      () => new NotificationRecoveryApprovalWorkflow({ casebook, directory: join(root, 'decisions'), maxEntries }),
+      TypeError);
+  }
+});
