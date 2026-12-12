@@ -149,7 +149,10 @@ export function loadWitnessCheckpoint(path) {
 export function writeAllSync(fd, record, write = writeSync) {
   for (let off = 0; off < record.length;) {
     const n = write(fd, record, off, record.length - off);
-    if (!(n > 0)) throw new Error('checkpoint write made no progress');
+    // A writer claiming more bytes than requested (or a fractional
+    // count) would silently truncate the record: fail closed.
+    if (!Number.isInteger(n) || n <= 0 || n > record.length - off)
+      throw new Error('checkpoint write made no progress');
     off += n;
   }
 }

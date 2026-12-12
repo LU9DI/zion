@@ -114,3 +114,10 @@ test('checkpoint write loops over partial writes, refuses zero progress', () => 
   assert.throws(
     () => writeAllSync(0, Buffer.from('x'), () => 0), /no progress/);
 });
+
+test('checkpoint write refuses overshoot progress claims', () => {
+  assert.throws(
+    () => writeAllSync(0, Buffer.from('ab'), () => 99), /no progress/);
+  assert.throws(
+    () => writeAllSync(0, Buffer.from('ab'), () => 1.5), /no progress/);
+});
