@@ -46,3 +46,24 @@ test('malformed checkpoints and proofs fail closed', () => {
   assert.throws(() => w.cosign(cp(1), [Buffer.alloc(16)]), /proof/);
   assert.throws(() => w.cosign(cp(1), Array(65).fill(cp(1).root)), /proof/);
 });
+
+import { mkdtempSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { loadWitnessCheckpoint, saveWitnessCheckpoint } from '../src/witness-cosigning.js';
+
+test('checkpoint persistence is monotonic and fail-closed', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'zion-witness-')), 'cp.json');
+  assert.equal(loadWitnessCheckpoint(path), null);
+  saveWitnessCheckpoint(path, cp(3));
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  assert.deepEqual(loadWitnessCheckpoint(path), cp(3));
+  assert.throws(() => saveWitnessCheckpoint(path, cp(2)), /rollback/);
+  assert.throws(
+    () => saveWitnessCheckpoint(path, { size: 3, root: leafHash('other') }),
+    /equivocation/);
+  saveWitnessCheckpoint(path, cp(8));
+  assert.deepEqual(loadWitnessCheckpoint(path), cp(8));
+  writeFileSync(path, 'junk');
+  assert.throws(() => loadWitnessCheckpoint(path), /corrupt/);
+});

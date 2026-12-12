@@ -118,3 +118,39 @@ export function verifyCosigningQuorum(cp, cosignatures, publicKeys, k) {
   });
   return ok >= k;
 }
+
+// Durable last-checkpoint persistence (opt-in). The witness anti-rollback
+// guarantee only survives restarts if `last` is persisted before replying;
+// these helpers make that the easy path: atomic replace, mode 0600, and a
+// monotonic guard so a stale writer cannot roll the file back.
+import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
+
+export function loadWitnessCheckpoint(path) {
+  let raw;
+  try { raw = readFileSync(path, 'utf8'); }
+  catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { throw new Error('corrupt witness checkpoint'); }
+  if (!parsed || typeof parsed !== 'object' ||
+      Object.keys(parsed).sort().join() !== 'root,size' ||
+      typeof parsed.root !== 'string' || !/^[0-9a-f]{64}$/.test(parsed.root))
+    throw new Error('corrupt witness checkpoint');
+  return checkCheckpoint({ size: parsed.size, root: Buffer.from(parsed.root, 'hex') });
+}
+
+export function saveWitnessCheckpoint(path, cp) {
+  checkCheckpoint(cp);
+  const existing = loadWitnessCheckpoint(path);
+  if (existing) {
+    if (cp.size < existing.size) throw new Error('checkpoint rollback refused');
+    if (cp.size === existing.size && !cp.root.equals(existing.root))
+      throw new Error('checkpoint equivocation refused');
+  }
+  const tmp = `${path}.tmp-${process.pid}`;
+  const fd = openSync(tmp, 'w', 0o600);
+  try {
+    writeSync(fd, JSON.stringify({ size: cp.size, root: cp.root.toString('hex') }) + '\n');
+    fsyncSync(fd);
+  } finally { closeSync(fd); }
+  renameSync(tmp, path);
+}
