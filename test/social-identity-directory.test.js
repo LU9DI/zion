@@ -122,3 +122,24 @@ test('write ceiling mirrors load: registration past maxFileBytes is rejected wit
   assert.equal((await raised.register(bob)).created, true);
   assert.equal((await raised.stats()).profiles, 2);
 });
+
+test('directory ceilings and oversized lookup inputs fail closed', async t => {
+  const { dir, directory } = await fixture(t);
+  const filePath = join(dir, 'profiles.json');
+  assert.throws(() => new SocialIdentityDirectory({ filePath, maxProfiles: 1_000_001 }), /invalid directory configuration/);
+  assert.throws(() => new SocialIdentityDirectory({ filePath, maxFileBytes: 1024 * 1024 * 1024 + 1 }), /invalid directory configuration/);
+  assert.ok(new SocialIdentityDirectory({ filePath, maxProfiles: 1_000_000, maxFileBytes: 1024 * 1024 * 1024 }));
+  assert.equal(await directory.getById('x'.repeat(1_000_000)), null);
+  assert.equal(await directory.getById(null), null);
+  assert.equal(await directory.getByUsername('x'.repeat(1_000_000)), null);
+  assert.equal(await directory.getByUsername('Not A Username!'), null);
+  await assert.rejects(directory.list({ after: 'x'.repeat(129) }), /after cursor/);
+  await assert.rejects(directory.list({ after: 42 }), /after cursor/);
+  // Genuine lookups still work.
+  const keys = generateSocialIdentityKeys();
+  const registration = createSocialIdentityRegistration({ username: 'ceiling_user', ...keys });
+  await directory.register(registration);
+  assert.equal((await directory.getById(registration.identityId)).username, 'ceiling_user');
+  assert.equal((await directory.getByUsername('ceiling_user')).identityId, registration.identityId);
+  assert.equal((await directory.list({ after: '' })).length, 1);
+});
