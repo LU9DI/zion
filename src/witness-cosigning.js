@@ -123,7 +123,8 @@ export function verifyCosigningQuorum(cp, cosignatures, publicKeys, k) {
 // guarantee only survives restarts if `last` is persisted before replying;
 // these helpers make that the easy path: atomic replace, mode 0600, and a
 // monotonic guard so a stale writer cannot roll the file back.
-import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { dirname } from 'node:path';
 
 export function loadWitnessCheckpoint(path) {
   let raw;
@@ -147,12 +148,24 @@ export function saveWitnessCheckpoint(path, cp) {
       throw new Error('checkpoint equivocation refused');
   }
   const tmp = `${path}.tmp-${process.pid}`;
-  const fd = openSync(tmp, 'w', 0o600);
+  // 'wx': never follow a pre-planted symlink at the predictable tmp
+  // path; a stale tmp from a crash fails closed instead of truncating
+  // whatever it points at.
+  const fd = openSync(tmp, 'wx', 0o600);
   try {
     writeSync(fd, JSON.stringify({ size: cp.size, root: cp.root.toString('hex') }) + '\n');
     fsyncSync(fd);
-  } finally { closeSync(fd); }
+  } catch (e) {
+    closeSync(fd);
+    try { unlinkSync(tmp); } catch {}
+    throw e;
+  }
+  closeSync(fd);
   renameSync(tmp, path);
+  // fsync the directory so the rename itself survives a crash;
+  // without it the anti-rollback record can silently revert.
+  const dfd = openSync(dirname(path), 'r');
+  try { fsyncSync(dfd); } finally { closeSync(dfd); }
 }
 
 // Opt-in gate wiring cosigner + durable persistence in the only safe
