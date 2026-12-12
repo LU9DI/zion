@@ -184,7 +184,8 @@ export function stageWitnessTemporary({ root, stagingDir, bytes, publisherId, se
  * Recover signed Witness staging files. No unsigned/invalid item is ever promoted.
  * options: {root, stagingDir, quarantineDir, auditPath, publisherKeys, isSessionValid, now, maxSessionAgeMs}
  */
-function recoverWitnessTemporariesUnlocked({ root, stagingDir, quarantineDir, auditPath, publisherKeys, isSessionValid = () => false, now = Date.now(), maxSessionAgeMs = 15 * 60_000, replayLedgerPath } = {}) {
+function recoverWitnessTemporariesUnlocked({ root, stagingDir, quarantineDir, auditPath, publisherKeys, isSessionValid = () => false, now = Date.now(), maxSessionAgeMs = 15 * 60_000, replayLedgerPath, maxLedgerBytes = MAX_LEDGER_BYTES } = {}) {
+  if (!Number.isSafeInteger(maxLedgerBytes) || maxLedgerBytes < 1024 || maxLedgerBytes > MAX_LEDGER_BYTES) throw new Error('maxLedgerBytes must be between 1024 and the ledger size limit');
   if (!root || !stagingDir || !quarantineDir || !auditPath || !(publisherKeys instanceof Map)) throw new Error('root, stagingDir, quarantineDir, auditPath and publisherKeys Map are required');
   const dataRoot = resolve(root); const staging = resolve(stagingDir); const quarantine = resolve(quarantineDir);
   const within = p => { const r = relative(dataRoot, p); return r === '' || (r !== '..' && !r.startsWith(`..${sep}`) && !isAbsolute(r)); };
@@ -197,15 +198,24 @@ function recoverWitnessTemporariesUnlocked({ root, stagingDir, quarantineDir, au
   let replayLedger = Object.create(null);
   if (existsSync(ledgerPath)) {
     let parsed;
-    try { parsed = JSON.parse(readBoundedRegularFileSync(ledgerPath, MAX_LEDGER_BYTES)); }
+    try { parsed = JSON.parse(readBoundedRegularFileSync(ledgerPath, maxLedgerBytes)); }
     catch { throw new Error('replay ledger is corrupt; refusing recovery'); }
     if (!validLedgerShape(parsed)) throw new Error('replay ledger is corrupt; refusing recovery');
     replayLedger = Object.assign(Object.create(null), parsed.entries);
   }
   const persistLedger = () => {
+    // Mirror the load ceiling/shape on write: growth past maxLedgerBytes (or
+    // the entry cap) must fail here, quarantining the item, instead of
+    // persisting a ledger every later recovery rejects as corrupt, which
+    // would brick anti-replay recovery permanently. The previous loadable
+    // ledger stays untouched because nothing is written before this check.
+    const serialized = JSON.stringify({ schemaVersion: 1, entries: replayLedger }) + '\n';
+    if (Buffer.byteLength(serialized, 'utf8') > maxLedgerBytes || Object.keys(replayLedger).length > MAX_LEDGER_ENTRIES) {
+      throw new Error('replay ledger exceeds size limit; refusing to persist unloadable ledger');
+    }
     const tempPath = `${ledgerPath}.${process.pid}.${randomUUID()}.tmp`;
     const fd = openSync(tempPath, 'wx', 0o600);
-    try { writeFileSync(fd, JSON.stringify({ schemaVersion: 1, entries: replayLedger }) + '\n'); fsyncSync(fd); } finally { closeSync(fd); }
+    try { writeFileSync(fd, serialized); fsyncSync(fd); } finally { closeSync(fd); }
     renameSync(tempPath, ledgerPath); fsyncDirectory(dirname(ledgerPath));
   };
   const emit = (event, fields = {}) => {
@@ -252,7 +262,7 @@ function recoverWitnessTemporariesUnlocked({ root, stagingDir, quarantineDir, au
       const target = safeTarget(dataRoot, meta.targetPath);
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
       // Persist nonce reservation before commit. Same metadata may resume after a crash; a different record cannot reuse it.
-      if (!priorUse) { replayLedger[nonceKey] = { metadataId: meta.metadataId, status: 'RESERVED', targetPath: meta.targetPath, targetHash: meta.targetHash }; persistLedger(); }
+      if (!priorUse) { replayLedger[nonceKey] = { metadataId: meta.metadataId, status: 'RESERVED', targetPath: meta.targetPath, targetHash: meta.targetHash }; try { persistLedger(); } catch (error) { delete replayLedger[nonceKey]; throw error; } }
       if (existsSync(target)) {
         // Resume the narrow crash window after link(target) but before staging cleanup.
         const targetStat = regularFile(target);

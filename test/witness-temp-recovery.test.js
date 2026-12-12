@@ -270,3 +270,30 @@ test('replay ledger with unknown fields or malformed entries fails closed', t =>
     assert.equal(awaitlessExists(staged.temp), true);
   }
 });
+
+test('ledger growth past the size ceiling fails closed instead of bricking recovery', t => {
+  const f = fixture(t);
+  const entries = {};
+  for (let i = 0; i < 2; i += 1) {
+    entries[`${'p'.repeat(256)}:${String(i).padStart(64, '0')}`] = {
+      metadataId: randomUUID(), status: 'COMMITTED',
+      targetPath: `published/${'a'.repeat(900)}${i}.bin`, targetHash: 'a'.repeat(64),
+    };
+  }
+  const planted = JSON.stringify({ schemaVersion: 1, entries }) + '\n';
+  assert.ok(Buffer.byteLength(planted) < 4096, 'planted ledger fits the injected ceiling');
+  writeFileSync(join(f.root, '.witness-replay-ledger.json'), planted);
+  // A max-size reservation (256-char publisher, ~1000-char target) crosses it.
+  f.stage({ publisherId: 'p'.repeat(256), targetPath: `published/${('b'.repeat(100) + '/').repeat(9)}new.bin` });
+  const opts = { ...f, publisherKeys: new Map([['p'.repeat(256), f.keys.publicKey]]), maxLedgerBytes: 4096 };
+  const result = recoverWitnessTemporaries(opts);
+  assert.equal(result.recovered, 0);
+  assert.equal(result.quarantined, 1);
+  assert.equal(readFileSync(join(f.root, '.witness-replay-ledger.json'), 'utf8'), planted,
+    'previous loadable ledger is untouched');
+  // Recovery still runs afterwards instead of refusing a self-bricked ledger.
+  const second = recoverWitnessTemporaries(opts);
+  assert.equal(second.recovered, 0);
+  assert.equal(second.quarantined, 0);
+  assert.throws(() => recoverWitnessTemporaries({ ...f, maxLedgerBytes: 512 }), /maxLedgerBytes/);
+});
