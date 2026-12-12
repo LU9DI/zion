@@ -16,7 +16,11 @@ export class ReplicaRecoveryService {
   async recover({ chunkId, peers } = {}) {
     if (!SHA256.test(chunkId ?? '') || !Array.isArray(peers)) throw new TypeError('Invalid recovery request');
     const seen = new Set(); const candidates = [];
+    // Bound the scan itself: a peer list padded with invalid/duplicate
+    // entries must not force unbounded iteration before any fetch happens.
+    let examined = 0;
     for (const peer of peers) {
+      if (++examined > 4096) break;
       if (!peer || typeof peer.nodeId !== 'string' || !SHA256.test(peer.nodeId) || peer.nodeId === this.storageService.identity.nodeId ||
         !peer.socket || peer.socket.destroyed || !peer.socket.writable || seen.has(peer.nodeId) ||
         peer.quarantined === true || (peer.integrityStatus !== undefined && peer.integrityStatus !== 'verified')) continue;
@@ -27,6 +31,7 @@ export class ReplicaRecoveryService {
     for (const peer of candidates) {
       try {
         const envelope = await this.storageService.fetchChunk(this.transport, peer.socket, peer.nodeId, chunkId, { timeoutMs: this.requestTimeoutMs });
+        if (!Buffer.isBuffer(envelope) || envelope.length < 1 || envelope.length > 64 * 1024 * 1024) throw new Error('Recovered chunk envelope out of bounds');
         if (createHash('sha256').update(envelope).digest('hex') !== chunkId) throw new Error('Recovered chunk digest mismatch');
         if (this.destinationStore) await this.destinationStore.put(chunkId, envelope);
         return Object.freeze({ ok: true, chunkId, sourceNodeId: peer.nodeId, bytes: envelope.length, envelope: Buffer.from(envelope),

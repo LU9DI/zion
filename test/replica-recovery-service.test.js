@@ -103,3 +103,26 @@ test('recovery skips quarantined and explicitly unverified peers before network 
   assert.equal(result.attemptedPeers, 1);
   assert.deepEqual(result.envelope, bytes);
 });
+
+test('recovery scan is bounded and out-of-bounds envelopes fail over', async () => {
+  const self = createNodeIdentity();
+  let fetches = 0;
+  const goodBytes = Buffer.concat([Buffer.from('REAC1'), randomBytes(100)]);
+  const chunkId = createHash('sha256').update(goodBytes).digest('hex');
+  const socket = { destroyed: false, writable: true };
+  const service = {
+    identity: self,
+    fetchChunk: async () => { fetches++; return fetches === 1 ? 'not-a-buffer' : goodBytes; },
+  };
+  const recovery = new ReplicaRecoveryService({ transport: {}, storageService: service });
+  // 100k invalid entries: scan stops at the cap, no fetch is attempted.
+  const padded = Array.from({ length: 100_000 }, () => ({ nodeId: 'bad', socket }));
+  const none = await recovery.recover({ chunkId, peers: padded });
+  assert.equal(none.ok, false); assert.equal(fetches, 0);
+  // First peer returns a non-Buffer envelope: fail over to the next peer.
+  const p1 = createNodeIdentity(); const p2 = createNodeIdentity();
+  const result = await recovery.recover({ chunkId, peers: [
+    { nodeId: p1.nodeId, socket }, { nodeId: p2.nodeId, socket }] });
+  assert.equal(result.ok, true); assert.equal(result.sourceNodeId, p2.nodeId);
+  assert.equal(result.attemptedPeers, 2);
+});
