@@ -102,3 +102,23 @@ test('a broken injected clock fails the write instead of persisting an unloadabl
   assert.equal((await restarted.get(chunkId)).receipts.length, 1);
   assert.equal(await restarted.get(id('other')), null);
 });
+
+test('write ceiling mirrors the read ceiling so growth cannot brick the catalog', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'rea-catalog-')); t.after(() => rm(root, { recursive: true, force: true }));
+  // Small injected ceiling: each 100-receipt entry serializes to ~16 KiB,
+  // so the second entry would push the file past the read ceiling.
+  const catalog = new ReplicaCatalog(root, { maxFileBytes: 20_000 }); await catalog.init();
+  const receiptsFor = chunkId => Array.from({ length: 100 }, (_, j) => receipt(chunkId, id(`node-${chunkId}-${j}`)));
+  const first = id('first');
+  await catalog.recordReplication({ chunkId: first, bytes: 100, desiredReplicas: 1, receipts: receiptsFor(first) });
+  await assert.rejects(
+    catalog.recordReplication({ chunkId: id('second'), bytes: 100, desiredReplicas: 1, receipts: receiptsFor(id('second')) }),
+    /exceeds configured size limit/);
+  // Nothing oversized was persisted: the first entry still loads and lists.
+  const restarted = new ReplicaCatalog(root, { maxFileBytes: 20_000 }); await restarted.init();
+  assert.equal((await restarted.get(first)).receipts.length, 100);
+  assert.equal(await restarted.get(id('second')), null);
+  assert.equal((await restarted.list()).length, 1);
+  // A ceiling above the read maximum is invalid configuration.
+  assert.throws(() => new ReplicaCatalog(root, { maxFileBytes: 64 * 1024 * 1024 + 1 }), /Invalid replica catalog configuration/);
+});
