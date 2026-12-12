@@ -61,6 +61,9 @@ export function verifyConsistency(m, oldRoot, n, newRoot, proof) {
   if (m > n) return false;
   if (m === n) return proof.length === 0 && oldRoot.equals(newRoot);
   if (m === 0) return proof.length === 0;
+  // An empty proof for a non-trivial extension is a refusal, not a
+  // crash on proof[0] (fail closed, never throw on attacker input).
+  if (proof.length === 0 && (m & (m - 1)) !== 0) return false;
   if ((m & (m - 1)) === 0) proof = [oldRoot, ...proof];
   let fn = m - 1, sn = n - 1;
   while (fn & 1) { fn >>= 1; sn >>= 1; }
