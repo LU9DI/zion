@@ -99,7 +99,7 @@ export class SocialIdentityDirectory {
 
   constructor({ filePath, now = () => Date.now(), maxProfiles = 100_000, maxFileBytes = 64 * 1024 * 1024 } = {}) {
     if (typeof filePath !== 'string' || !filePath) throw new TypeError('filePath is required');
-    if (typeof now !== 'function' || !Number.isSafeInteger(maxProfiles) || maxProfiles < 1 || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1024) throw new TypeError('invalid directory configuration');
+    if (typeof now !== 'function' || !Number.isSafeInteger(maxProfiles) || maxProfiles < 1 || maxProfiles > 1_000_000 || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1024 || maxFileBytes > 1024 * 1024 * 1024) throw new TypeError('invalid directory configuration');
     this.filePath = resolve(filePath);
     this.now = now;
     this.maxProfiles = maxProfiles;
@@ -152,11 +152,12 @@ export class SocialIdentityDirectory {
     });
   }
 
-  async getById(id) { await this.init(); const record = this.#records.get(id); return record ? publicProfile(record) : null; }
-  async getByUsername(username) { await this.init(); const id = this.#usernames.get(username); return id ? publicProfile(this.#records.get(id)) : null; }
+  async getById(id) { if (typeof id !== 'string' || id.length < 1 || id.length > 128) return null; await this.init(); const record = this.#records.get(id); return record ? publicProfile(record) : null; }
+  async getByUsername(username) { if (typeof username !== 'string' || !USERNAME.test(username)) return null; await this.init(); const id = this.#usernames.get(username); return id ? publicProfile(this.#records.get(id)) : null; }
   async list({ limit = 50, after = '' } = {}) {
     await this.init();
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new RangeError('limit must be between 1 and 100');
+    if (typeof after !== 'string' || after.length > 128) throw new RangeError('after cursor must be a string of at most 128 characters');
     // Binary-search the maintained index instead of sorting every profile
     // on each public list request (M3).
     let lo = 0; let hi = this.#sortedIds.length;
