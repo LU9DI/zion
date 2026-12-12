@@ -20,10 +20,17 @@ export class AdmissionRolloutPolicy {
     const normalized = {};
     for (const name of STAGES) {
       const cap = caps[name];
-      if (!Number.isSafeInteger(cap) || cap < 0 || (name !== 'paused' && cap < 1)) {
+      if (!Number.isSafeInteger(cap) || cap < 0 || cap > 1_000_000 || (name !== 'paused' && cap < 1) ||
+        (name === 'paused' && cap !== 0)) {
         throw new TypeError('Every rollout stage requires a valid non-negative integer cap');
       }
       normalized[name] = cap;
+    }
+    // Advancing a stage must never silently lower the cap: a mis-ordered
+    // config would otherwise throttle admission exactly when the operator
+    // intended to widen it.
+    if (!(normalized.pilot <= normalized.cohort && normalized.cohort <= normalized.scale)) {
+      throw new TypeError('Rollout stage caps must be non-decreasing (pilot <= cohort <= scale)');
     }
     this.stage = stage;
     this.caps = Object.freeze(normalized);

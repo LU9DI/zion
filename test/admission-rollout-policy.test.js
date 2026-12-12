@@ -22,3 +22,13 @@ test('invalid capacity and caps fail closed', () => {
   assert.equal(policy.evaluate(null).reason, 'capacity-unavailable');
   assert.throws(() => new AdmissionRolloutPolicy({ caps: { paused: 0, pilot: -1, cohort: 100, scale: 500 } }), /valid non-negative integer cap/);
 });
+
+test('rollout caps have ceilings, paused is zero, and stages are non-decreasing', () => {
+  assert.throws(() => new AdmissionRolloutPolicy({ caps: { paused: 0, pilot: 25, cohort: 100, scale: 1_000_001 } }), /valid non-negative integer cap/);
+  assert.throws(() => new AdmissionRolloutPolicy({ caps: { paused: 10, pilot: 25, cohort: 100, scale: 500 } }), /valid non-negative integer cap/);
+  assert.throws(() => new AdmissionRolloutPolicy({ caps: { paused: 0, pilot: 100, cohort: 25, scale: 500 } }), /non-decreasing/);
+  assert.throws(() => new AdmissionRolloutPolicy({ caps: { paused: 0, pilot: 25, cohort: 500, scale: 100 } }), /non-decreasing/);
+  const equal = new AdmissionRolloutPolicy({ stage: 'scale', caps: { paused: 0, pilot: 50, cohort: 50, scale: 50 } });
+  assert.equal(equal.evaluate({ activePeers: 49 }).allowed, true);
+  assert.equal(equal.evaluate({ activePeers: 50 }).allowed, false);
+});
