@@ -27,7 +27,14 @@ function decodeCanonicalSignature(value) {
 
 /** Client helper: signs the exact challenge fields returned by the authority. */
 export function createSocialAuthenticationProof(challenge, signingPrivateKeyPem) {
-  if (!exactFields(challenge, CHALLENGE_FIELDS) || challenge.version !== VERSION || typeof challenge.challengeId !== 'string' || typeof challenge.nonce !== 'string' || typeof challenge.identityId !== 'string' || !Number.isSafeInteger(challenge.issuedAt) || !Number.isSafeInteger(challenge.expiresAt)) throw new TypeError('invalid authentication challenge');
+  // Bounded field lengths match what issueChallenge mints (32-hex id,
+  // 43-char base64url nonce, zion:<64-hex> identity); anything larger is not
+  // a challenge this authority issued and must not be signed over.
+  if (!exactFields(challenge, CHALLENGE_FIELDS) || challenge.version !== VERSION ||
+    typeof challenge.challengeId !== 'string' || challenge.challengeId.length < 1 || challenge.challengeId.length > 128 ||
+    typeof challenge.nonce !== 'string' || challenge.nonce.length < 1 || challenge.nonce.length > 128 ||
+    typeof challenge.identityId !== 'string' || challenge.identityId.length < 1 || challenge.identityId.length > 128 ||
+    !Number.isSafeInteger(challenge.issuedAt) || !Number.isSafeInteger(challenge.expiresAt)) throw new TypeError('invalid authentication challenge');
   let privateKey;
   try { privateKey = createPrivateKey(signingPrivateKeyPem); } catch { throw new TypeError('signingPrivateKeyPem is invalid'); }
   if (privateKey.asymmetricKeyType !== 'ed25519') throw new TypeError('Signing keys must use Ed25519');
@@ -57,7 +64,7 @@ export class SocialSessionAuthority {
     if (typeof now !== 'function') throw new TypeError('now must be a function');
     if (!Number.isSafeInteger(challengeTtlMs) || challengeTtlMs < 5_000 || challengeTtlMs > 5 * 60_000) throw new RangeError('challengeTtlMs must be 5000..300000');
     if (!Number.isSafeInteger(sessionTtlMs) || sessionTtlMs < 60_000 || sessionTtlMs > 24 * 60 * 60_000) throw new RangeError('sessionTtlMs must be 60000..86400000');
-    if (!Number.isSafeInteger(maxPendingChallenges) || maxPendingChallenges < 1 || !Number.isSafeInteger(maxSessions) || maxSessions < 1) throw new RangeError('invalid capacity limits');
+    if (!Number.isSafeInteger(maxPendingChallenges) || maxPendingChallenges < 1 || maxPendingChallenges > 1_000_000 || !Number.isSafeInteger(maxSessions) || maxSessions < 1 || maxSessions > 1_000_000) throw new RangeError('invalid capacity limits');
     if (!Number.isSafeInteger(maxPendingChallengesPerIdentity) || maxPendingChallengesPerIdentity < 1 || maxPendingChallengesPerIdentity > 100) throw new RangeError('maxPendingChallengesPerIdentity must be 1..100');
     if (!Number.isSafeInteger(pruneIntervalMs) || pruneIntervalMs < 0 || pruneIntervalMs > 60_000) throw new RangeError('pruneIntervalMs must be 0..60000');
     this.identityDirectory = identityDirectory; this.now = now; this.challengeTtlMs = challengeTtlMs;
@@ -84,6 +91,11 @@ export class SocialSessionAuthority {
   }
 
   async issueChallenge(identityId) {
+    // Unauthenticated endpoint: reject oversized ids before they become map
+    // keys or directory lookup work. Real ids are zion:<64-hex> (69 chars).
+    if (typeof identityId !== 'string' || identityId.length < 1 || identityId.length > 128) {
+      throw Object.assign(new Error('identity_not_found'), { code: 'IDENTITY_NOT_FOUND' });
+    }
     this.#maybePrune();
     const generation = this.#trackInFlight(identityId);
     try {
@@ -169,6 +181,7 @@ export class SocialSessionAuthority {
 
   /** Revoke every session (and pending challenge) for an identity, e.g. on key rotation/removal. Returns sessions revoked. */
   revokeIdentity(identityId) {
+    if (typeof identityId !== 'string' || identityId.length < 1 || identityId.length > 128) return 0;
     // Bump the generation first so in-flight issueChallenge/createSession
     // calls for this identity fail instead of minting after revocation.
     // Only tracked when there is state or in-flight work to fence, so

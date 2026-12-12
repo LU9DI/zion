@@ -194,3 +194,26 @@ test('strict conformance rejects unknown proof fields and non-canonical signatur
   }
   assert.equal((await login(f.authority, f.alice, f.aliceKeys)).identityId, f.alice.identityId);
 });
+
+test('session capacity ceilings and oversized identity ids fail closed', async (t) => {
+  const f = await fixture(t);
+  assert.throws(() => new SocialSessionAuthority({ identityDirectory: f.directory, maxPendingChallenges: 1_000_001 }), /invalid capacity limits/);
+  assert.throws(() => new SocialSessionAuthority({ identityDirectory: f.directory, maxSessions: 1_000_001 }), /invalid capacity limits/);
+  assert.ok(new SocialSessionAuthority({ identityDirectory: f.directory, maxPendingChallenges: 1_000_000, maxSessions: 1_000_000 }));
+  await assert.rejects(f.authority.issueChallenge('x'.repeat(1_000_000)), { code: 'IDENTITY_NOT_FOUND' });
+  await assert.rejects(f.authority.issueChallenge(''), { code: 'IDENTITY_NOT_FOUND' });
+  await assert.rejects(f.authority.issueChallenge(null), { code: 'IDENTITY_NOT_FOUND' });
+  assert.equal(f.authority.stats().pendingChallenges, 0, 'oversized ids must not create challenge state');
+  assert.equal(f.authority.revokeIdentity('x'.repeat(1_000_000)), 0);
+  // Oversized challenge fields are never signed over.
+  const challenge = await f.authority.issueChallenge(f.alice.identityId);
+  assert.throws(() => createSocialAuthenticationProof(
+    { ...challenge, nonce: 'n'.repeat(1_000_000) }, f.aliceKeys.signingPrivateKeyPem),
+    /invalid authentication challenge/);
+  assert.throws(() => createSocialAuthenticationProof(
+    { ...challenge, identityId: 'i'.repeat(129) }, f.aliceKeys.signingPrivateKeyPem),
+    /invalid authentication challenge/);
+  // The genuine challenge still proves and logs in.
+  const proof = createSocialAuthenticationProof(challenge, f.aliceKeys.signingPrivateKeyPem);
+  assert.equal((await f.authority.createSession(proof)).identityId, f.alice.identityId);
+});
