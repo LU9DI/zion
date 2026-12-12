@@ -38,10 +38,10 @@ test('peer messages reject stale and malformed envelopes', () => {
 
 test('replay guard accepts once and rejects duplicates and cache overflow', () => {
   const g = new ReplayGuard({ ttlMs: 100, maxEntries: 1 });
-  const m = { nodeId: 'a', nonce: '1' };
+  const m = { nodeId: 'a'.repeat(64), nonce: '1'.repeat(32) };
   assert.equal(g.accept(m, 0), true); assert.equal(g.accept(m, 1), false);
-  assert.equal(g.accept({ nodeId: 'b', nonce: '2' }, 1), false);
-  assert.equal(g.accept({ nodeId: 'b', nonce: '2' }, 101), true);
+  assert.equal(g.accept({ nodeId: 'b'.repeat(64), nonce: '2'.repeat(32) }, 1), false);
+  assert.equal(g.accept({ nodeId: 'b'.repeat(64), nonce: '2'.repeat(32) }, 101), true);
 });
 
 test('replay guard membership check never inserts or consumes capacity', () => {
@@ -127,17 +127,17 @@ test('rate limiter rotates bounded cleanup across maps larger than one sweep bat
 
 test('replay guard expires entries through an ordered heap and rejects invalid clocks', () => {
   const guard = new ReplayGuard({ ttlMs: 10, maxEntries: 3 });
-  assert.equal(guard.accept({ nodeId: 'a', nonce: '1' }, 100), true);
-  assert.equal(guard.accept({ nodeId: 'b', nonce: '2' }, 105), true);
-  assert.equal(guard.accept({ nodeId: 'c', nonce: '3' }, 106), true);
-  assert.equal(guard.accept({ nodeId: 'd', nonce: '4' }, 107), false, 'cache stays bounded before expiry');
-  assert.equal(guard.accept({ nodeId: 'd', nonce: '4' }, 110), true, 'the earliest entry expires at its deadline');
-  assert.equal(guard.accept({ nodeId: 'e', nonce: '5' }, Number.NaN), false);
-  assert.equal(guard.accept({ nodeId: 'e', nonce: '5' }, Number.MAX_VALUE), false,
+  assert.equal(guard.accept({ nodeId: 'a'.repeat(64), nonce: '1'.repeat(32) }, 100), true);
+  assert.equal(guard.accept({ nodeId: 'b'.repeat(64), nonce: '2'.repeat(32) }, 105), true);
+  assert.equal(guard.accept({ nodeId: 'c'.repeat(64), nonce: '3'.repeat(32) }, 106), true);
+  assert.equal(guard.accept({ nodeId: 'd'.repeat(64), nonce: '4'.repeat(32) }, 107), false, 'cache stays bounded before expiry');
+  assert.equal(guard.accept({ nodeId: 'd'.repeat(64), nonce: '4'.repeat(32) }, 110), true, 'the earliest entry expires at its deadline');
+  assert.equal(guard.accept({ nodeId: 'e'.repeat(64), nonce: '5'.repeat(32) }, Number.NaN), false);
+  assert.equal(guard.accept({ nodeId: 'e'.repeat(64), nonce: '5'.repeat(32) }, Number.MAX_VALUE), false,
     'unsafe finite clocks must not create entries with infinite expiry');
-  assert.equal(guard.accept({ nodeId: 'e', nonce: '5' }, Number.MAX_SAFE_INTEGER + 1), false,
+  assert.equal(guard.accept({ nodeId: 'e'.repeat(64), nonce: '5'.repeat(32) }, Number.MAX_SAFE_INTEGER + 1), false,
     'unsafe integer clocks must fail closed');
-  assert.equal(guard.accept({ nodeId: 'e', nonce: '5' }, Number.MAX_SAFE_INTEGER - 5), false,
+  assert.equal(guard.accept({ nodeId: 'e'.repeat(64), nonce: '5'.repeat(32) }, Number.MAX_SAFE_INTEGER - 5), false,
     'expiry arithmetic must remain within the safe integer range');
   assert.equal(guard.seen.size, 3);
 });
@@ -259,4 +259,47 @@ test('B9: replay guard snapshot/restore survives a restart inside the window and
     assert.equal(fresh.seen.size, 0);
   }
   assert.throws(() => restarted.restore(state, 3_000), /empty guard/);
+});
+
+test('ReplayGuard rejects unbounded or malformed key parts so snapshots stay restorable', () => {
+  const guard = new ReplayGuard({ ttlMs: 120_000, maxEntries: 10 });
+  assert.equal(guard.accept({ nodeId: 'a'.repeat(1_000_000), nonce: 'b'.repeat(32) }, 0), false);
+  assert.equal(guard.accept({ nodeId: 'a'.repeat(64), nonce: 'b'.repeat(1_000_000) }, 0), false);
+  assert.equal(guard.accept({ nodeId: 'A'.repeat(64), nonce: 'b'.repeat(32) }, 0), false);
+  assert.equal(guard.accept({ nodeId: 'a'.repeat(64), nonce: 'b'.repeat(31) }, 0), false);
+  assert.equal(guard.has({ nodeId: 'a'.repeat(1_000_000), nonce: 'b'.repeat(32) }), false);
+  assert.equal(guard.snapshot(0).entries.length, 0, 'rejected parts must not consume capacity');
+  const valid = { nodeId: 'a'.repeat(64), nonce: 'b'.repeat(128) };
+  assert.equal(guard.accept(valid, 0), true);
+  const restored = new ReplayGuard({ ttlMs: 120_000, maxEntries: 10 });
+  assert.equal(restored.restore(guard.snapshot(0), 0), 1, 'own snapshot must restore');
+});
+
+test('replay and rate-limit configuration ceilings cannot disable bounds', () => {
+  assert.throws(() => new ReplayGuard({ maxEntries: 1_000_001 }), /Invalid replay guard limits/);
+  assert.throws(() => new ReplayGuard({ ttlMs: 86_400_001 }), /Invalid replay guard limits/);
+  assert.ok(new ReplayGuard({ ttlMs: 86_400_000, maxEntries: 1_000_000 }));
+  assert.throws(() => new PeerRateLimiter({ maxPeers: 1_000_001 }), /Invalid rate limits/);
+  assert.throws(() => new PeerRateLimiter({ capacity: 1_000_001 }), /Invalid rate limits/);
+  assert.throws(() => new PeerRateLimiter({ refillPerSecond: 1_000_001 }), /Invalid rate limits/);
+  assert.throws(() => new PeerRateLimiter({ idleTtlMs: 7 * 86_400_000 + 1 }), /Invalid rate limits/);
+  const limiter = new PeerRateLimiter();
+  assert.equal(limiter.retryAfterMs('p'.repeat(257)), Infinity);
+  assert.equal(limiter.forget('p'.repeat(257)), false);
+});
+
+test('peer canonicalisation fails closed on deep, cyclic and oversized payloads', () => {
+  const id = createNodeIdentity();
+  let deep = { v: 1 }; for (let i = 0; i < 200; i++) deep = { next: deep };
+  assert.throws(() => signPeerMessage(id, deep, { now: 1000 }), /maximum nesting depth/);
+  const cyclic = {}; cyclic.self = cyclic;
+  assert.throws(() => signPeerMessage(id, cyclic, { now: 1000 }), /maximum nesting depth/);
+  assert.throws(() => signPeerMessage(id, { items: Array.from({ length: 100_001 }, (_, i) => i) }, { now: 1000 }),
+    /maximum node count/);
+  // A forged deeply nested payload is a clean malformed rejection, not a crash.
+  const msg = signPeerMessage(id, { ok: true }, { now: 1000 });
+  assert.equal(verifyPeerMessage({ ...msg, payload: deep }, { now: 1000 }).ok, false);
+  // Legitimate nesting still signs and verifies.
+  let ok = { v: 1 }; for (let i = 0; i < 32; i++) ok = { next: ok };
+  assert.equal(verifyPeerMessage(signPeerMessage(id, ok, { now: 1000 }), { now: 1000 }).ok, true);
 });
