@@ -6,7 +6,7 @@ export class InactivityPolicyScheduler {
   constructor({ policy, intervalMs = 60 * 60 * 1000, setIntervalFn = setInterval,
     clearIntervalFn = clearInterval, onError = () => {} } = {}) {
     if (!policy || typeof policy.evaluate !== 'function' || typeof policy.markActivity !== 'function' ||
-      !Number.isSafeInteger(intervalMs) || intervalMs < 1 || typeof setIntervalFn !== 'function' ||
+      !Number.isSafeInteger(intervalMs) || intervalMs < 1_000 || intervalMs > 7 * 86_400_000 || typeof setIntervalFn !== 'function' ||
       typeof clearIntervalFn !== 'function' || typeof onError !== 'function') {
       throw new TypeError('Invalid inactivity scheduler configuration');
     }

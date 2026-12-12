@@ -61,3 +61,13 @@ test('reports bounded hook failures without terminating future scheduling', asyn
   assert.deepEqual(second, { state: 'active' });
   await scheduler.stop();
 });
+
+test('scheduler interval is bounded against busy-loop and timer overflow', () => {
+  const base = { controller: { evaluate: async () => ({}) }, getTelemetry: async () => ({}) };
+  // Node clamps setInterval delays above 2^31-1 to 1ms; tiny intervals spin.
+  assert.throws(() => new IdleParticipationScheduler({ ...base, intervalMs: 1 }), /Invalid idle participation scheduler/);
+  assert.throws(() => new IdleParticipationScheduler({ ...base, intervalMs: 999 }), /Invalid idle participation scheduler/);
+  assert.throws(() => new IdleParticipationScheduler({ ...base, intervalMs: 2 ** 31 }), /Invalid idle participation scheduler/);
+  assert.ok(new IdleParticipationScheduler({ ...base, intervalMs: 1_000 }));
+  assert.ok(new IdleParticipationScheduler({ ...base, intervalMs: 7 * 86_400_000 }));
+});

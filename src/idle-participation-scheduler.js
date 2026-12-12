@@ -6,7 +6,7 @@ export class IdleParticipationScheduler {
   constructor({ controller, getTelemetry, intervalMs = 60_000, setIntervalFn = setInterval,
     clearIntervalFn = clearInterval, onError = () => {} } = {}) {
     if (!controller || typeof controller.evaluate !== 'function' || typeof getTelemetry !== 'function' ||
-        !Number.isSafeInteger(intervalMs) || intervalMs < 1 ||
+        !Number.isSafeInteger(intervalMs) || intervalMs < 1_000 || intervalMs > 7 * 86_400_000 ||
         typeof setIntervalFn !== 'function' || typeof clearIntervalFn !== 'function' || typeof onError !== 'function') {
       throw new TypeError('Invalid idle participation scheduler configuration');
     }
