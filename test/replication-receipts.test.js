@@ -123,3 +123,22 @@ test('create refuses sub-floor sizes and tracker enforces the closed receipt sch
   // the payload on send, so only the request window bounds storedAt.
   assert.equal(tracker.accept(createStoreReceipt(storage, request, { storedBytes: 100, now: 2000 })).ok, true);
 });
+
+// Clock/limit options fail closed: NaN/Infinity/string maxTtlMs or
+// maxClockSkewMs made the TTL/future-dated comparisons false, disabling
+// the store-request time window.
+test('store request validator fails closed on invalid clock/limit options', () => {
+  const target = createNodeIdentity();
+  const request = createStoreRequest({ chunkId: hash('a'), bytes: 100, targetNodeId: target.nodeId, now: 10_000, ttlMs: 100 });
+  for (const options of [
+    { now: NaN }, { now: Infinity }, { now: '10001' }, { now: -1 },
+    { now: 10_001, maxTtlMs: NaN }, { now: 10_001, maxTtlMs: Infinity },
+    { now: 10_001, maxTtlMs: -1 }, { now: 10_001, maxTtlMs: 1.5 },
+    { now: 10_001, maxClockSkewMs: NaN }, { now: 10_001, maxClockSkewMs: Infinity },
+    { now: 10_001, maxClockSkewMs: -1 }, { now: 10_001, maxClockSkewMs: '120000' },
+  ]) {
+    assert.equal(validateStoreRequest(request, options).reason, 'invalid-request-time-options');
+  }
+  assert.equal(validateStoreRequest(request, { now: 10_001, maxTtlMs: 100, maxClockSkewMs: 0 }).ok, true);
+  assert.equal(validateStoreRequest(request, { now: 10_001, maxTtlMs: 99 }).reason, 'invalid-request-time-window');
+});

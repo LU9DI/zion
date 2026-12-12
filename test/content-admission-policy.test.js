@@ -54,3 +54,22 @@ test('local hash screening bounds the blacklist input', () => {
     blacklistSha256: Array.from({ length: 100_001 }, () => 'a'.repeat(64)),
   }), /at most 100000/);
 });
+
+// Clock/limit options fail closed: NaN/Infinity/string now or maxAgeMs made
+// every time comparison false, accepting stale manifests and expired
+// moderation decisions.
+test('content verifiers fail closed on invalid clock/limit options', () => {
+  const k = pair();
+  const m = createUploaderAttributionManifest({ cid: 'cid:abc', contentSha256: digest(Buffer.from('file')), uploaderPublicKeyPem: pem(k.publicKey), createdAt: 1000, nonce: '1234567890abcdef', privateKeyPem: pem(k.privateKey) });
+  for (const options of [{ now: NaN }, { now: Infinity }, { now: '1001' }, { now: -1 }, { now: 1001, maxAgeMs: NaN }, { now: 1001, maxAgeMs: Infinity }, { now: 1001, maxAgeMs: -1 }, { now: 1001, maxAgeMs: 1.5 }]) {
+    assert.equal(verifyUploaderAttributionManifest(m, options).reason, 'invalid-verification-options');
+  }
+  assert.equal(verifyUploaderAttributionManifest(m, { now: 1001, maxAgeMs: 1 }).valid, true);
+  const d = createGatewayModerationDecision({ cid: 'cid:xyz', action: 'block', caseId: 'case-7', authorityId: 'gov-1', issuedAt: 100, expiresAt: 200, privateKeyPem: pem(k.privateKey) });
+  for (const now of [NaN, Infinity, '150', -1, 150.5]) {
+    assert.equal(verifyGatewayModerationDecision(d, { authorityPublicKeyPem: pem(k.publicKey), expectedAuthorityId: 'gov-1', now }).reason, 'invalid-verification-options');
+  }
+  assert.equal(verifyGatewayModerationDecision(d, { authorityPublicKeyPem: pem(k.publicKey), expectedAuthorityId: 'gov-1', now: 150 }).valid, true);
+  assert.throws(() => createGatewayModerationDecision({ cid: 'cid:xyz', action: 'block', caseId: 'case-7', authorityId: 'gov-1', issuedAt: -100, expiresAt: 200, privateKeyPem: pem(k.privateKey) }), /timestamps/);
+  assert.throws(() => new GatewayModerationRegistry({ authorityPublicKeyPem: pem(k.publicKey), authorityId: 'gov-1', now: 150 }), /clock/);
+});

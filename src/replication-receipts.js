@@ -15,7 +15,12 @@ export function validateStoreRequest(request, { now = Date.now(), maxTtlMs = 10 
   if (request.type !== 'STORE_REQUEST' || !REQUEST_ID.test(request.requestId ?? '') || !SHA256_HEX.test(request.chunkId ?? '') ||
       !SHA256_HEX.test(request.targetNodeId ?? '')) return fail('invalid-request-identity');
   if (!Number.isSafeInteger(request.bytes) || request.bytes < 33 || request.bytes > 64 * 1024 * 1024) return fail('invalid-request-size');
-  if (!Number.isSafeInteger(now) || !Number.isSafeInteger(request.createdAt) || !Number.isSafeInteger(request.expiresAt) ||
+  // Fail closed on invalid clock/limit options: NaN/Infinity/string limits
+  // make the future-dated and TTL comparisons false, silently disabling
+  // the request time window at the storage boundary.
+  if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(maxTtlMs) || maxTtlMs < 0 ||
+      !Number.isSafeInteger(maxClockSkewMs) || maxClockSkewMs < 0) return fail('invalid-request-time-options');
+  if (!Number.isSafeInteger(request.createdAt) || !Number.isSafeInteger(request.expiresAt) ||
       request.createdAt < 0 || request.expiresAt < request.createdAt || request.createdAt > now + maxClockSkewMs ||
       request.expiresAt < now || request.expiresAt - request.createdAt > maxTtlMs) return fail('invalid-request-time-window');
   if (expectedTargetNodeId !== undefined && request.targetNodeId !== expectedTargetNodeId) return fail('wrong-request-target');

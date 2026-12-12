@@ -79,7 +79,11 @@ export function verifyUploaderAttributionManifest(manifest, { expectedCid, now =
       manifest.schemaVersion !== 1 || typeof manifest.cid !== 'string' || !manifest.cid.trim() || manifest.cid.length > 512) return fail('invalid-manifest');
   try { assertHash(manifest.contentSha256, 'contentSha256'); } catch { return fail('invalid-content-hash'); }
   if (expectedCid !== undefined && manifest.cid !== expectedCid) return fail('cid-mismatch');
-  if (!Number.isSafeInteger(manifest.createdAt) || manifest.createdAt > now + MAX_CLOCK_SKEW_MS || now - manifest.createdAt > maxAgeMs) return fail('manifest-time-invalid-or-stale');
+  // Fail closed on invalid clock/limit options first: NaN/Infinity/string
+  // values make every time comparison false, silently disabling the
+  // future-dated and staleness checks on a peer-supplied manifest.
+  if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(maxAgeMs) || maxAgeMs < 0) return fail('invalid-verification-options');
+  if (!Number.isSafeInteger(manifest.createdAt) || manifest.createdAt < 0 || manifest.createdAt > now + MAX_CLOCK_SKEW_MS || now - manifest.createdAt > maxAgeMs) return fail('manifest-time-invalid-or-stale');
   if (typeof manifest.nonce !== 'string' || manifest.nonce.length < 16 || manifest.nonce.length > 256) return fail('invalid-nonce');
   const { signature, ...payload } = manifest;
   if (!verifyObject(payload, signature, manifest.uploaderPublicKeyPem)) return fail('invalid-uploader-signature');
@@ -95,7 +99,7 @@ export function createGatewayModerationDecision({ cid, action, caseId, authority
   if (!['block', 'unblock'].includes(action)) throw new TypeError('action must be block or unblock');
   if (typeof caseId !== 'string' || !caseId.trim() || caseId.length > 256) throw new TypeError('invalid caseId');
   if (typeof authorityId !== 'string' || !authorityId.trim() || authorityId.length > 256) throw new TypeError('invalid authorityId');
-  if (!Number.isSafeInteger(issuedAt) || !Number.isSafeInteger(expiresAt) || expiresAt <= issuedAt) throw new TypeError('invalid decision timestamps');
+  if (!Number.isSafeInteger(issuedAt) || issuedAt < 0 || !Number.isSafeInteger(expiresAt) || expiresAt <= issuedAt) throw new TypeError('invalid decision timestamps');
   const payload = { schemaVersion: 1, cid, action, caseId, authorityId, issuedAt, expiresAt };
   return { ...payload, signature: signObject(payload, privateKeyPem) };
 }
@@ -108,7 +112,10 @@ export function verifyGatewayModerationDecision(decision, { authorityPublicKeyPe
       typeof decision.caseId !== 'string' || !decision.caseId.trim() || decision.caseId.length > 256 ||
       typeof decision.authorityId !== 'string' || !decision.authorityId.trim() || decision.authorityId.length > 256) return fail('invalid-decision');
   if (decision.authorityId !== expectedAuthorityId) return fail('unexpected-authority');
-  if (!Number.isSafeInteger(decision.issuedAt) || !Number.isSafeInteger(decision.expiresAt) || decision.issuedAt > now + MAX_CLOCK_SKEW_MS || decision.expiresAt <= now || decision.expiresAt <= decision.issuedAt) return fail('decision-expired-or-time-invalid');
+  // Same fail-closed clock guard: a NaN/Infinity now would make the
+  // future-dated and expiry comparisons false, accepting expired decisions.
+  if (!Number.isSafeInteger(now) || now < 0) return fail('invalid-verification-options');
+  if (!Number.isSafeInteger(decision.issuedAt) || decision.issuedAt < 0 || !Number.isSafeInteger(decision.expiresAt) || decision.issuedAt > now + MAX_CLOCK_SKEW_MS || decision.expiresAt <= now || decision.expiresAt <= decision.issuedAt) return fail('decision-expired-or-time-invalid');
   const { signature, ...payload } = decision;
   if (!verifyObject(payload, signature, authorityPublicKeyPem)) return fail('invalid-authority-signature');
   return { valid: true, cid: decision.cid, action: decision.action, caseId: decision.caseId, expiresAt: decision.expiresAt };
@@ -118,7 +125,7 @@ export function verifyGatewayModerationDecision(decision, { authorityPublicKeyPe
 export class GatewayModerationRegistry {
   #blocked = new Map();
   constructor({ authorityPublicKeyPem, authorityId, now = () => Date.now() }) {
-    if (!authorityPublicKeyPem || !authorityId) throw new TypeError('authority key and id are required');
+    if (!authorityPublicKeyPem || !authorityId || typeof now !== 'function') throw new TypeError('authority key, id and clock are required');
     this.authorityPublicKeyPem = authorityPublicKeyPem; this.authorityId = authorityId; this.now = now;
   }
   apply(decision) {
