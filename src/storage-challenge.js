@@ -86,10 +86,16 @@ export function verifyStorageChallengeResponse({ challenge, response, maxRespons
     response.root!==challenge.root||!Array.isArray(response.samples)||
     !Number.isSafeInteger(maxResponseBytes)||maxResponseBytes<1||
     response.samples.length!==challenge.indices.length) return fail('challenge-mismatch');
+  // Exact proof-depth ceiling before any hashing: a valid proof has
+  // ceil(log2(leafCount)) steps, and proof steps are not counted by
+  // maxResponseBytes, so a padded peer-supplied proof is a CPU DoS.
+  let proofDepth=0;
+  for(let levelCount=challenge.leafCount;levelCount>1;levelCount=Math.ceil(levelCount/2))proofDepth++;
   let total=0;
   const seen=new Set();
   for(const sample of response.samples){
     if(!exactFields(sample,['index','bytes','proof'])||!Number.isSafeInteger(sample.index)||!challenge.indices.includes(sample.index)||seen.has(sample.index)||typeof sample.bytes!=='string'||!Array.isArray(sample.proof))return fail('invalid-sample');
+    if(sample.proof.length!==proofDepth)return fail('invalid-merkle-proof');
     seen.add(sample.index);
     const bytes=Buffer.from(sample.bytes,'base64');
     if(bytes.toString('base64')!==sample.bytes)return fail('invalid-sample-bytes');

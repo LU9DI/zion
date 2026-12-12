@@ -1,5 +1,10 @@
 import { NotificationRecoveryAuditAnchor } from './notification-recovery-audit-anchor.js';
 
+// Bound verification work before any signature check: the history is
+// file/peer supplied and each checkpoint costs an Ed25519 verify. The cap
+// matches the trust registry's 100,000-event ceiling.
+const MAX_CHECKPOINTS = 100_000;
+
 /**
  * Read-only verifier for an explicitly supplied ordered checkpoint history.
  * It verifies every signature and requires a linked, strictly advancing revision chain.
@@ -15,6 +20,7 @@ export function verifyNotificationRecoveryCheckpointChain({
   trustedCheckpoint,
 } = {}) {
   if (!Array.isArray(checkpoints)) throw new TypeError('checkpoints must be an array');
+  if (checkpoints.length > MAX_CHECKPOINTS) return { valid: false, code: 'history-too-large', index: null, verifiedCount: 0 };
   if (!publicKey) throw new TypeError('publicKey is required');
   if (!Number.isSafeInteger(now) || now < 0) throw new TypeError('now must be a non-negative safe integer');
   if (!(maxAgeMs === Infinity || (Number.isSafeInteger(maxAgeMs) && maxAgeMs >= 0))) throw new TypeError('maxAgeMs must be Infinity or a non-negative safe integer');

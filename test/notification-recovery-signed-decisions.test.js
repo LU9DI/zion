@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { NotificationRecoveryCasebook } from '../src/notification-recovery-casebook.js';
@@ -105,4 +105,25 @@ test('strict conformance rejects unknown fields, non-canonical signature, oversi
   writeFileSync(path, JSON.stringify({ ...record, pad: 'x'.repeat(100_000) }));
   assert.throws(() => store.read(decisionId, { now: now + 1000 }),
     error => error.code === 'NOTIFICATION_SIGNED_DECISION_INVALID_RECORD');
+});
+
+// Write/list ceiling symmetry: list() refuses >100,000 records and there is
+// no removal API, so signDecision must fail before the crossing write.
+test('signing at the record ceiling fails closed and listing stays usable', () => {
+  const { casebook, root, publicKey, request } = setup();
+  const directory = join(root, 'capped');
+  const store = new NotificationRecoverySignedDecisionStore({ casebook, directory, trustedPublicKeys: { [keyId]: publicKey }, maxEntries: 1 });
+  store.signDecision(request);
+  const before = readFileSync(join(directory, `signed-decision-${decisionId}.json`), 'utf8');
+  assert.throws(
+    () => store.signDecision({ ...request, decisionId: 'c0000000-0000-4000-8000-000000000009' }),
+    error => error.code === 'NOTIFICATION_SIGNED_DECISION_DIRECTORY_TOO_LARGE');
+  assert.equal(readFileSync(join(directory, `signed-decision-${decisionId}.json`), 'utf8'), before);
+  assert.deepEqual(readdirSync(directory), [`signed-decision-${decisionId}.json`]);
+  assert.equal(store.list({ now: now + 1000 }).length, 1);
+  for (const maxEntries of [0, 100_001, 1.5]) {
+    assert.throws(
+      () => new NotificationRecoverySignedDecisionStore({ casebook, directory, trustedPublicKeys: { [keyId]: publicKey }, maxEntries }),
+      /maxEntries must be an integer from 1 to 100000/);
+  }
 });

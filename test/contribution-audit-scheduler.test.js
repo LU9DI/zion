@@ -76,3 +76,27 @@ test('rejects an invalid audit batch size', () => {
 test('resource-aware configuration requires controller and telemetry provider together', () => {
   assert.throws(() => new ContributionAuditScheduler({ storageService: { refreshVerifiedContribution() {} }, fairSharePolicy: policy(), intervalMs: 1000, adaptiveController: { evaluate() {} } }), /Invalid contribution audit scheduler configuration/);
 });
+
+test('forwards a raised checkpoint ceiling so large checkpointed audits stay configurable', async () => {
+  let observed;
+  const scheduler = new ContributionAuditScheduler({
+    storageService: { async refreshVerifiedContribution(_policy, options) { observed = options; return { verifiedBytes: 1 }; } },
+    fairSharePolicy: policy(), intervalMs: 1000, maxEntries: 500_000,
+    checkpointPath: '/tmp/zion-audit-checkpoint.json', maxCheckpointBytes: 32 * 1024 * 1024,
+  });
+  assert.equal((await scheduler.runOnce()).ok, true);
+  assert.deepEqual(observed, {
+    maxEntries: 500_000, batchSize: 128,
+    checkpointPath: '/tmp/zion-audit-checkpoint.json', maxCheckpointBytes: 32 * 1024 * 1024,
+  });
+  scheduler.close();
+});
+
+test('rejects a checkpoint ceiling outside the audit inventory bounds', () => {
+  for (const maxCheckpointBytes of [512, 64 * 1024 * 1024 + 1, 1.5, '4096']) {
+    assert.throws(() => new ContributionAuditScheduler({
+      storageService: { refreshVerifiedContribution() {} }, fairSharePolicy: policy(),
+      intervalMs: 1000, checkpointPath: '/tmp/zion-audit-checkpoint.json', maxCheckpointBytes,
+    }), /Invalid contribution audit scheduler configuration/);
+  }
+});

@@ -42,3 +42,10 @@ test('rejects duplicated witness identities and keys', () => {
 test('rejects invalid threshold configuration', () => {
   assert.equal(verifyNotificationRecoveryAnchorFreshnessQuorum({ witnesses: [member('w1')], threshold: 2, expectedHistoryHeadSha256: head, now: 50_100 }).code, 'quorum-configuration-invalid');
 });
+
+test('rejects an oversized witness list before verifying any signature', () => {
+  const result = verifyNotificationRecoveryAnchorFreshnessQuorum({ witnesses: Array(1025).fill(null), threshold: 1, expectedHistoryHeadSha256: head, now: 50_100 });
+  assert.equal(result.valid, false);
+  assert.equal(result.code, 'quorum-configuration-invalid');
+  assert.equal(result.verifiedCount, 0);
+});

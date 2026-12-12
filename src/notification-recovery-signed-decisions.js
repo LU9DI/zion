@@ -13,6 +13,8 @@ const MAX_TTL_MS = 24 * 60 * 60 * 1000;
 // signature, and a bounded read for stored records (a valid envelope is
 // well under 8 KiB: rationale <= 4000 chars, approver <= 200).
 const MAX_RECORD_BYTES = 64 * 1024;
+const MAX_ENTRIES = 100_000;
+const ENTRY_RE = /^signed-decision-[a-f0-9-]{36}\.json$/i;
 const RECORD_FIELDS = ['schemaVersion', 'decisionId', 'caseId', 'reportSha256', 'action',
   'approver', 'rationale', 'keyId', 'issuedAt', 'expiresAt', 'executionPerformed',
   'signature', 'decisionSha256'];
@@ -39,16 +41,29 @@ function canonicalBody(record) {
 
 /** Ed25519-signed, append-only recovery decisions. Signatures authorize review decisions only; this class never executes delivery. */
 export class NotificationRecoverySignedDecisionStore {
-  constructor({ casebook, directory, trustedPublicKeys = {}, revokedKeyIds = [], trustRegistry = null } = {}) {
+  constructor({ casebook, directory, trustedPublicKeys = {}, revokedKeyIds = [], trustRegistry = null, maxEntries = MAX_ENTRIES } = {}) {
     if (!casebook || typeof casebook.read !== 'function') throw new TypeError('A casebook with read(caseId) is required');
     if (typeof directory !== 'string' || !directory.trim()) throw new TypeError('Decision directory is required');
+    if (!Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_ENTRIES) throw new TypeError('Signed decision maxEntries must be an integer from 1 to 100000');
     if (!trustedPublicKeys || typeof trustedPublicKeys !== 'object' || Array.isArray(trustedPublicKeys)) throw new TypeError('Trusted public keys must be an object keyed by key ID');
     this.casebook = casebook;
     this.directory = resolve(directory);
+    this.maxEntries = maxEntries;
     this.trustedPublicKeys = new Map(Object.entries(trustedPublicKeys));
     if (trustRegistry !== null && (typeof trustRegistry.getPublicKey !== 'function' || typeof trustRegistry.isRevoked !== 'function')) throw new TypeError('trustRegistry must expose getPublicKey() and isRevoked()');
     this.trustRegistry = trustRegistry;
     this.revokedKeyIds = new Set(revokedKeyIds);
+  }
+
+  #countEntries() {
+    const directory = opendirSync(this.directory);
+    try {
+      let count = 0;
+      for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+        if (ENTRY_RE.test(entry.name)) count += 1;
+      }
+      return count;
+    } finally { directory.closeSync(); }
   }
 
   signDecision({ caseId, expectedReportSha256, action, approver, rationale, keyId, privateKey, decisionId = randomUUID(), ttlMs = 60 * 60 * 1000, now = Date.now() } = {}) {
@@ -76,6 +91,12 @@ export class NotificationRecoverySignedDecisionStore {
     const signature = cryptoSign(null, Buffer.from(canonicalBody(body)), privateKey).toString('base64');
     const envelope = { ...body, signature, decisionSha256: sha256(canonicalBody(body)) };
     assertDirectory(this.directory);
+    // Mirror the list() record ceiling on write: list() refuses a directory
+    // over the ceiling and there is no removal API, so the crossing sign
+    // would brick listing permanently. Fail here, before any temp file.
+    if (this.#countEntries() >= this.maxEntries) {
+      throw fail('NOTIFICATION_SIGNED_DECISION_DIRECTORY_TOO_LARGE', 'Decision directory exceeds record limit');
+    }
     const target = join(this.directory, `signed-decision-${decisionId}.json`);
     const temp = join(this.directory, `.signed-decision-${decisionId}.${randomUUID()}.tmp`);
     let fd;
@@ -151,9 +172,9 @@ export class NotificationRecoverySignedDecisionStore {
       for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
         scanned += 1;
         if (scanned > 1_000_000) throw fail('NOTIFICATION_SIGNED_DECISION_DIRECTORY_TOO_LARGE', 'Decision directory exceeds scan limit');
-        if (/^signed-decision-[a-f0-9-]{36}\.json$/i.test(entry.name)) {
+        if (ENTRY_RE.test(entry.name)) {
           names.push(entry.name);
-          if (names.length > 100_000) throw fail('NOTIFICATION_SIGNED_DECISION_DIRECTORY_TOO_LARGE', 'Decision directory exceeds record limit');
+          if (names.length > this.maxEntries) throw fail('NOTIFICATION_SIGNED_DECISION_DIRECTORY_TOO_LARGE', 'Decision directory exceeds record limit');
         }
       }
     } finally { directory.closeSync(); }

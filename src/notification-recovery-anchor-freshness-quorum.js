@@ -1,9 +1,14 @@
 import { verifyNotificationRecoveryAnchorFreshnessWitness } from './notification-recovery-anchor-freshness-witness.js';
 
+// Bound verification work before any signature check: a quorum manifest is
+// file/peer supplied, and each member costs an Ed25519 verify (plus a
+// spread into Math.min/max), so an unbounded list is a CPU/stack DoS.
+const MAX_QUORUM_WITNESSES = 1024;
+
 /** Verify a threshold of distinct independently provisioned freshness witnesses. */
 export function verifyNotificationRecoveryAnchorFreshnessQuorum({ witnesses, threshold, expectedHistoryHeadSha256, now = Date.now(), maxAgeMs = 300_000 } = {}) {
   const invalid = (code, extra = {}) => ({ valid: false, code, verifiedCount: 0, threshold: Number.isSafeInteger(threshold) ? threshold : null, ...extra });
-  if (!Array.isArray(witnesses) || witnesses.length < 1 || !Number.isSafeInteger(threshold) || threshold < 1 || threshold > witnesses.length) return invalid('quorum-configuration-invalid');
+  if (!Array.isArray(witnesses) || witnesses.length < 1 || witnesses.length > MAX_QUORUM_WITNESSES || !Number.isSafeInteger(threshold) || threshold < 1 || threshold > witnesses.length) return invalid('quorum-configuration-invalid');
   const witnessIds = new Set();
   const keyIds = new Set();
   for (const entry of witnesses) {
