@@ -27,6 +27,24 @@ test('signed manifest rejects duplicate and malformed chunks', () => {
   assert.equal(verifySignedManifest({ ...manifest, chunks: [{ id: 'bad', bytes: 200 }, chunks[1]] }).reason, 'invalid-chunk');
 });
 
+// Limits ceiling: a non-integer limit (NaN, Infinity, string) makes every
+// `>` comparison false, silently disabling the chunk/size ceilings before
+// the verifier loops over and canonicalises peer-supplied chunks.
+test('signed manifest verification fails closed on invalid limits', () => {
+  const manifest = createSignedManifest(createNodeIdentity(), chunks, { createdAt: 1234 });
+  for (const limits of [
+    { maxChunks: NaN }, { maxChunks: Infinity }, { maxChunks: '2' },
+    { maxChunks: -1 }, { maxChunks: 1.5 },
+    { maxTotalBytes: NaN }, { maxTotalBytes: Infinity }, { maxTotalBytes: '200' },
+    { maxTotalBytes: -1 }, { maxTotalBytes: 1.5 },
+  ]) {
+    assert.deepEqual(verifySignedManifest(manifest, limits), { ok: false, reason: 'invalid-limits' });
+  }
+  assert.equal(verifySignedManifest(manifest, { maxChunks: 2, maxTotalBytes: 200 }).ok, true);
+  assert.equal(verifySignedManifest(manifest, { maxChunks: 1 }).reason, 'invalid-manifest');
+  assert.equal(verifySignedManifest(manifest, { maxTotalBytes: 199 }).reason, 'invalid-size');
+});
+
 test('signed manifest rejects signature tampering and identity substitution', () => {
   const manifest = createSignedManifest(createNodeIdentity(), chunks, { createdAt: 1234 });
   assert.equal(verifySignedManifest({ ...manifest, fileId: 'c'.repeat(64) }).reason, 'bad-signature');
