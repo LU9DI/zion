@@ -68,6 +68,11 @@ export function createSignedManifest(identity, chunks, { createdAt = Date.now(),
 
 export function verifySignedManifest(manifest, { maxChunks = MAX_CHUNKS, maxTotalBytes = MAX_TOTAL_BYTES } = {}) {
   try {
+    // Fail closed on invalid limits first: NaN/Infinity/string limits make
+    // every `>` ceiling comparison false, silently disabling the chunk and
+    // size bounds before peer-supplied chunks are looped/canonicalised.
+    if (!Number.isSafeInteger(maxChunks) || maxChunks < 0 ||
+      !Number.isSafeInteger(maxTotalBytes) || maxTotalBytes < 0) return { ok: false, reason: 'invalid-limits' };
     if (!exactFields(manifest, MANIFEST_FIELDS) || manifest.version !== 1 || !Array.isArray(manifest.chunks) || manifest.chunks.length > maxChunks) return { ok: false, reason: 'invalid-manifest' };
     if (typeof manifest.publicKeyPem !== 'string' || manifest.publicKeyPem.length > MAX_PUBLIC_KEY_PEM_CHARS || typeof manifest.ownerNodeId !== 'string' || !HEX64.test(manifest.ownerNodeId)) return { ok: false, reason: 'invalid-identity' };
     if (!Number.isSafeInteger(manifest.createdAt) || manifest.createdAt < 0 || typeof manifest.fileId !== 'string' || !HEX64.test(manifest.fileId)) return { ok: false, reason: 'invalid-metadata' };
