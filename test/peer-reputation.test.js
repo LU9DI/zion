@@ -16,3 +16,10 @@ test('counts only valid signed receipts and authenticated unique audit outcomes'
  assert.equal((await reputation.recordAuditOutcome({nodeId:peer.nodeId,outcome:'failure',evidenceId:'audit-1',evidence:{signature:'trusted'}})).reason,'duplicate-audit-evidence');
  assert.equal(reputation.summary(peer.nodeId).auditFailures,1);
 });
+
+test('maxEvents fails closed above the hard ceiling',()=>{
+ assert.throws(()=>new PeerReputation({maxEvents:1_000_001}),TypeError);
+ assert.throws(()=>new PeerReputation({maxEvents:Number.MAX_SAFE_INTEGER}),TypeError);
+ assert.throws(()=>new PeerReputation({maxEvents:0}),TypeError);
+ assert.equal(new PeerReputation({maxEvents:1_000_000}).maxEvents,1_000_000);
+});

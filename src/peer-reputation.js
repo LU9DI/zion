@@ -1,13 +1,16 @@
 import { verifyStoreReceipt } from './replication-receipts.js';
 
 const ID=/^[a-f0-9]{64}$/;
+// Hard ceiling: events are retained in memory for the process lifetime, so a
+// misconfigured maxEvents must fail closed instead of unbounding retention.
+const MAX_EVENTS_CEILING=1_000_000;
 /**
  * Local, bounded reputation derived only from cryptographically verified receipts and
  * externally authenticated audit outcomes. It is a ranking signal, never proof of identity uniqueness.
  */
 export class PeerReputation {
   constructor({ now=()=>Date.now(), maxEvents=100_000, receiptWeight=1, successWeight=2, failurePenalty=5, verifyAuditEvidence=async()=>false }={}) {
-    if(typeof now!=='function'||typeof verifyAuditEvidence!=='function'||![maxEvents].every(n=>Number.isSafeInteger(n)&&n>0)||
+    if(typeof now!=='function'||typeof verifyAuditEvidence!=='function'||![maxEvents].every(n=>Number.isSafeInteger(n)&&n>0&&n<=MAX_EVENTS_CEILING)||
       ![receiptWeight,successWeight,failurePenalty].every(n=>Number.isFinite(n)&&n>=0&&n<=100))throw new TypeError('Invalid reputation configuration');
     this.now=now;this.maxEvents=maxEvents;this.verifyAuditEvidence=verifyAuditEvidence;this.weights={receiptWeight,successWeight,failurePenalty};this.events=[];
   }
