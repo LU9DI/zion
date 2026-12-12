@@ -2,12 +2,32 @@ import { createHash, randomBytes } from 'node:crypto';
 
 const ID=/^[a-zA-Z0-9._:-]{1,128}$/;
 const sha=value=>createHash('sha256').update(value).digest('hex');
-function canonical(value){if(value===null||typeof value==='string'||typeof value==='boolean')return JSON.stringify(value);if(typeof value==='number'){if(!Number.isFinite(value))throw new TypeError('Non-finite record number');return JSON.stringify(value);}if(Array.isArray(value))return '['+value.map(canonical).join(',')+']';if(typeof value==='object'){if(Object.getPrototypeOf(value)!==Object.prototype&&Object.getPrototypeOf(value)!==null)throw new TypeError('Only plain record objects are supported');return '{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical(value[k])).join(',')+'}';}throw new TypeError('Unsupported record value');}
+// Fail-closed ceilings: canonicalization recurses over caller/remote-supplied
+// values, so depth and total node count are capped before hashing. Without
+// this a deeply nested or cyclic record overflows the stack (RangeError from
+// the runtime, or a crash in stricter embedders) instead of a clean rejection,
+// and an oversized value forces unbounded hashing/memory work per record.
+const MAX_CANONICAL_DEPTH=64;
+const MAX_CANONICAL_NODES=100_000;
+const MAX_RECORDS_CEILING=1_000_000;
+const MAX_KEEP_HASHES=1024;
+function canonical(value,depth=0,budget={nodes:0}){
+  if(depth>MAX_CANONICAL_DEPTH)throw new TypeError('Record value exceeds maximum nesting depth');
+  if(++budget.nodes>MAX_CANONICAL_NODES)throw new TypeError('Record value exceeds maximum node count');
+  if(value===null||typeof value==='string'||typeof value==='boolean')return JSON.stringify(value);
+  if(typeof value==='number'){if(!Number.isFinite(value))throw new TypeError('Non-finite record number');return JSON.stringify(value);}
+  if(Array.isArray(value))return '['+value.map(item=>canonical(item,depth+1,budget)).join(',')+']';
+  if(typeof value==='object'){
+    if(Object.getPrototypeOf(value)!==Object.prototype&&Object.getPrototypeOf(value)!==null)throw new TypeError('Only plain record objects are supported');
+    return '{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical(value[k],depth+1,budget)).join(',')+'}';
+  }
+  throw new TypeError('Unsupported record value');
+}
 export function hashLocalFirstRecord(record){if(!record||typeof record!=='object')throw new TypeError('Invalid record');const {hash,...body}=record;return sha(canonical(body));}
 /** Small local-first append-only record store. Persistence/encryption are injected, not implied. */
 export class LocalFirstStore {
   constructor({persistLocal=async()=>{},replicateAsync=async()=>{},maxRecords=100_000,onReplicationError=()=>{},verifyRemoteRecord=async()=>false}={}) {
-    if(typeof persistLocal!=='function'||typeof replicateAsync!=='function'||typeof onReplicationError!=='function'||typeof verifyRemoteRecord!=='function'||!Number.isSafeInteger(maxRecords)||maxRecords<1)throw new TypeError('Invalid local-first store configuration');
+    if(typeof persistLocal!=='function'||typeof replicateAsync!=='function'||typeof onReplicationError!=='function'||typeof verifyRemoteRecord!=='function'||!Number.isSafeInteger(maxRecords)||maxRecords<1||maxRecords>MAX_RECORDS_CEILING)throw new TypeError('Invalid local-first store configuration');
     this.persistLocal=persistLocal;this.replicateAsync=replicateAsync;this.maxRecords=maxRecords;this.onReplicationError=onReplicationError;this.verifyRemoteRecord=verifyRemoteRecord;this.records=new Map();this.heads=new Map();this.conflicts=new Map();this.replicationTasks=new Set();
   }
   async write({key,parentHash=null,value,deviceId}={}) {
@@ -33,19 +53,20 @@ export class LocalFirstStore {
     try{if(hashLocalFirstRecord(record)!==record.hash)return {ok:false,reason:'record-hash-mismatch'};}catch{return {ok:false,reason:'invalid-record'};}
     const current=this.heads.get(record.key)??null;
     if(record.parentHash!==current&&record.hash!==current){
-      if(!this.records.has(record.hash)){await this.persistLocal(record);this.records.set(record.hash,Object.freeze({...record}));}
+      if(!this.records.has(record.hash)){if(this.records.size>=this.maxRecords)return {ok:false,reason:'capacity-reached'};await this.persistLocal(record);this.records.set(record.hash,Object.freeze({...record}));}
       const branches=new Set([current,record.hash].filter(Boolean));
       this.conflicts.set(record.key,Object.freeze({key:record.key,branches:Object.freeze([...branches]),detectedAt:Date.now(),status:'unresolved'}));
       return {ok:false,reason:'fork-detected',conflict:this.conflicts.get(record.key)};
     }
     if(this.records.has(record.hash))return {ok:true,duplicate:true};
+    if(this.records.size>=this.maxRecords)return {ok:false,reason:'capacity-reached'};
     await this.persistLocal(record);this.records.set(record.hash,Object.freeze({...record}));this.heads.set(record.key,record.hash);
     return {ok:true};
   }
   async resolveConflict(key,{keepHashes,mergedValue,deviceId}={}) {
     const conflict=this.conflicts.get(key);
     if(!conflict)throw new Error('No unresolved conflict for key');
-    if(!Array.isArray(keepHashes)||keepHashes.length<1||keepHashes.some(h=>!conflict.branches.includes(h)))throw new TypeError('Resolution must explicitly reference known branches');
+    if(!Array.isArray(keepHashes)||keepHashes.length<1||keepHashes.length>MAX_KEEP_HASHES||keepHashes.some(h=>!conflict.branches.includes(h)))throw new TypeError('Resolution must explicitly reference known branches');
     if(typeof deviceId!=='string'||!ID.test(deviceId))throw new TypeError('Resolution deviceId is required');
     if(this.records.size>=this.maxRecords)throw new Error('Local-first record capacity reached');
     const base={version:1,key,parentHash:null,parentHashes:Object.freeze([...new Set(keepHashes)]),deviceId,createdAt:Date.now(),recordId:randomBytes(16).toString('hex'),value:mergedValue??null,resolution:true};
