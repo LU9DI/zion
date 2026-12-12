@@ -8,6 +8,11 @@ const HASH = /^[a-f0-9]{64}$/;
 const NODE = /^[a-f0-9]{64}$/;
 const REQUEST_ID = /^[a-f0-9]{32}$/;
 const VERSION = 1;
+// Read ceiling for the persisted catalog. #write mirrors it so a catalog
+// grown entry by entry (100 receipts per entry, up to maxEntries entries)
+// is rejected on write instead of being persisted past the ceiling and
+// then bricking every subsequent read/list/mutate as "oversized".
+const MAX_FILE_BYTES = 64 * 1024 * 1024;
 // Closed persisted shape (AUDIT_CURRENT_ZION P2-17): unknown fields in a
 // planted/corrupted catalog fail closed instead of being carried forward
 // into every rewrite.
@@ -17,11 +22,12 @@ const exactFields = (value, fields) => !!value && typeof value === 'object' && !
 
 /** Durable local metadata catalog. Stored receipts are historical claims, not proof of current availability. */
 export class ReplicaCatalog {
-  constructor(root, { maxEntries = 100_000, lockTimeoutMs = 2_000, now = () => Date.now() } = {}) {
+  constructor(root, { maxEntries = 100_000, lockTimeoutMs = 2_000, now = () => Date.now(), maxFileBytes = MAX_FILE_BYTES } = {}) {
     if (typeof root !== 'string' || !root || !Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 1_000_000 ||
-      !Number.isSafeInteger(lockTimeoutMs) || lockTimeoutMs < 50 || lockTimeoutMs > 30_000 || typeof now !== 'function') throw new TypeError('Invalid replica catalog configuration');
+      !Number.isSafeInteger(lockTimeoutMs) || lockTimeoutMs < 50 || lockTimeoutMs > 30_000 || typeof now !== 'function' ||
+      !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1024 || maxFileBytes > MAX_FILE_BYTES) throw new TypeError('Invalid replica catalog configuration');
     this.root = path.resolve(root); this.file = path.join(this.root, 'catalog.json'); this.lock = path.join(this.root, '.catalog.lock');
-    this.maxEntries = maxEntries; this.lockTimeoutMs = lockTimeoutMs; this.now = now; this.queue = Promise.resolve();
+    this.maxEntries = maxEntries; this.lockTimeoutMs = lockTimeoutMs; this.now = now; this.maxFileBytes = maxFileBytes; this.queue = Promise.resolve();
   }
 
   async init() {
@@ -132,8 +138,8 @@ export class ReplicaCatalog {
   async #read() {
     let st;
     try { st = await lstat(this.file); } catch (e) { throw e; }
-    if (!st.isFile() || st.isSymbolicLink() || st.size > 64 * 1024 * 1024) throw new Error('Invalid or oversized replica catalog file');
-    const text = (await readBoundedFile(this.file, 64 * 1024 * 1024)).toString('utf8');
+    if (!st.isFile() || st.isSymbolicLink() || st.size > this.maxFileBytes) throw new Error('Invalid or oversized replica catalog file');
+    const text = (await readBoundedFile(this.file, this.maxFileBytes)).toString('utf8');
     let state; try { state = JSON.parse(text); } catch { throw new Error('Replica catalog is corrupt; refusing to overwrite it'); }
     if (!exactFields(state, ['version', 'entries']) || state.version !== VERSION || !state.entries || typeof state.entries !== 'object' || Array.isArray(state.entries)) throw new Error('Unsupported or invalid replica catalog schema');
     const entries = Object.entries(state.entries);
@@ -201,11 +207,15 @@ export class ReplicaCatalog {
   }
 
   async #write(state) {
+    const serialized = `${JSON.stringify(state)}\n`;
+    if (Buffer.byteLength(serialized, 'utf8') > this.maxFileBytes) {
+      throw new Error('Replica catalog exceeds configured size limit; refusing to persist an unloadable catalog');
+    }
     const temp = path.join(this.root, `.catalog-${randomBytes(16).toString('hex')}.tmp`);
     let handle;
     try {
       handle = await open(temp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
-      await handle.writeFile(`${JSON.stringify(state)}\n`, 'utf8'); await handle.sync(); await handle.close(); handle = null;
+      await handle.writeFile(serialized, 'utf8'); await handle.sync(); await handle.close(); handle = null;
       await rename(temp, this.file);
       const dir = await open(this.root, fsConstants.O_RDONLY); try { await dir.sync(); } finally { await dir.close(); }
     } finally { if (handle) await handle.close().catch(() => {}); await unlink(temp).catch(() => {}); }
