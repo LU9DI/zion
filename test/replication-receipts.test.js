@@ -142,3 +142,30 @@ test('store request validator fails closed on invalid clock/limit options', () =
   assert.equal(validateStoreRequest(request, { now: 10_001, maxTtlMs: 100, maxClockSkewMs: 0 }).ok, true);
   assert.equal(validateStoreRequest(request, { now: 10_001, maxTtlMs: 99 }).reason, 'invalid-request-time-window');
 });
+
+test('receipt tracker ceilings and total tracked-chunk cap fail closed', () => {
+  for (const bad of [{ maxPending: 1_000_001 }, { maxReceiptsPerChunk: 10_001 },
+    { maxClockSkewMs: 24 * 60 * 60_000 + 1 }, { maxTrackedChunks: 1_000_001 }, { maxTrackedChunks: 0 }]) {
+    assert.throws(() => new ReplicaReceiptTracker(bad), /Invalid receipt tracker limits/);
+  }
+  let now = 1000;
+  const storage = createNodeIdentity();
+  const tracker = new ReplicaReceiptTracker({ now: () => now, maxTrackedChunks: 1 });
+  const first = createStoreRequest({ chunkId: hash('a'), bytes: 100, targetNodeId: storage.nodeId, now });
+  tracker.register(first);
+  assert.equal(tracker.accept(createStoreReceipt(storage, first, { storedBytes: 100, now: 1001 })).ok, true);
+  // A second distinct chunk would grow retained receipts past the total cap.
+  const second = createStoreRequest({ chunkId: hash('b'), bytes: 100, targetNodeId: storage.nodeId, now });
+  tracker.register(second);
+  assert.deepEqual(tracker.accept(createStoreReceipt(storage, second, { storedBytes: 100, now: 1001 })),
+    { ok: false, reason: 'receipt-capacity-reached' });
+  assert.equal(tracker.confirmedCount(hash('b')), 0);
+  assert.equal(tracker.confirmedCount('x'.repeat(1_000_000)), 0);
+  assert.deepEqual(tracker.confirmedNodeIds('not-a-chunk'), []);
+  // More receipts for the already-tracked chunk still work (new node).
+  const other = createNodeIdentity();
+  const again = createStoreRequest({ chunkId: hash('a'), bytes: 100, targetNodeId: other.nodeId, now });
+  tracker.register(again);
+  assert.equal(tracker.accept(createStoreReceipt(other, again, { storedBytes: 100, now: 1001 })).ok, true);
+  assert.equal(tracker.confirmedCount(hash('a')), 2);
+});

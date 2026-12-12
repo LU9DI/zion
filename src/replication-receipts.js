@@ -91,9 +91,9 @@ export function verifyStoreReceipt(message, request) {
  * Callers must only issue receipts after local persistence and integrity verification.
  */
 export class ReplicaReceiptTracker {
-  constructor({ now = () => Date.now(), maxPending = 10_000, maxReceiptsPerChunk = 100, maxClockSkewMs = 120_000 } = {}) {
-    if (typeof now !== 'function' || !Number.isSafeInteger(maxPending) || maxPending < 1 || !Number.isSafeInteger(maxReceiptsPerChunk) || maxReceiptsPerChunk < 1 || !Number.isSafeInteger(maxClockSkewMs) || maxClockSkewMs < 0) throw new RangeError('Invalid receipt tracker limits');
-    this.now = now; this.maxPending = maxPending; this.maxReceiptsPerChunk = maxReceiptsPerChunk; this.maxClockSkewMs = maxClockSkewMs;
+  constructor({ now = () => Date.now(), maxPending = 10_000, maxReceiptsPerChunk = 100, maxClockSkewMs = 120_000, maxTrackedChunks = 100_000 } = {}) {
+    if (typeof now !== 'function' || !Number.isSafeInteger(maxPending) || maxPending < 1 || maxPending > 1_000_000 || !Number.isSafeInteger(maxReceiptsPerChunk) || maxReceiptsPerChunk < 1 || maxReceiptsPerChunk > 10_000 || !Number.isSafeInteger(maxClockSkewMs) || maxClockSkewMs < 0 || maxClockSkewMs > 24 * 60 * 60_000 || !Number.isSafeInteger(maxTrackedChunks) || maxTrackedChunks < 1 || maxTrackedChunks > 1_000_000) throw new RangeError('Invalid receipt tracker limits');
+    this.now = now; this.maxPending = maxPending; this.maxReceiptsPerChunk = maxReceiptsPerChunk; this.maxClockSkewMs = maxClockSkewMs; this.maxTrackedChunks = maxTrackedChunks;
     this.pending = new Map(); this.receipts = new Map();
   }
 
@@ -127,6 +127,9 @@ export class ReplicaReceiptTracker {
     if (request.expiresAt < now) { this.pending.delete(p.requestId); return { ok: false, reason: 'expired-request' }; }
     if (checked.nodeId !== request.targetNodeId) return { ok: false, reason: 'unexpected-node' };
     if (p.chunkId !== request.chunkId || p.storedBytes !== request.bytes || p.storedAt < request.createdAt || p.storedAt > request.expiresAt) return { ok: false, reason: 'receipt-does-not-match-request' };
+    // Receipts are retained per chunk indefinitely, so the per-chunk cap
+    // alone does not bound total memory across many chunks.
+    if (!this.receipts.has(request.chunkId) && this.receipts.size >= this.maxTrackedChunks) return { ok: false, reason: 'receipt-capacity-reached' };
     const list = this.receipts.get(request.chunkId) ?? [];
     if (list.some(r => r.nodeId === checked.nodeId)) return { ok: false, reason: 'duplicate-node-receipt' };
     if (list.length >= this.maxReceiptsPerChunk) return { ok: false, reason: 'receipt-capacity-reached' };
@@ -135,8 +138,8 @@ export class ReplicaReceiptTracker {
     return { ok: true, receipt };
   }
 
-  confirmedNodeIds(chunkId) { return Object.freeze((this.receipts.get(chunkId) ?? []).map(r => r.nodeId)); }
-  confirmedCount(chunkId) { return (this.receipts.get(chunkId) ?? []).length; }
+  confirmedNodeIds(chunkId) { if (!SHA256_HEX.test(chunkId ?? '')) return Object.freeze([]); return Object.freeze((this.receipts.get(chunkId) ?? []).map(r => r.nodeId)); }
+  confirmedCount(chunkId) { if (!SHA256_HEX.test(chunkId ?? '')) return 0; return (this.receipts.get(chunkId) ?? []).length; }
   isFullyReplicated(chunkId, desiredReplicas = 3) {
     if (!SHA256_HEX.test(chunkId ?? '') || !Number.isSafeInteger(desiredReplicas) || desiredReplicas < 1) throw new TypeError('Invalid replication query');
     return this.confirmedCount(chunkId) >= desiredReplicas;
