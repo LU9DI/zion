@@ -16,7 +16,7 @@ const input = () => ({
   maxAdmissionsPerIssuer: 5,
 });
 
-function fakePool({ failInvitationInsert = false, retryOnce = false, failCommit = false } = {}) {
+function fakePool({ failInvitationInsert = false, retryOnce = false, failCommit = false, failRollback = false } = {}) {
   const calls = [];
   let retryPending = retryOnce;
   let commitPending = failCommit;
@@ -26,6 +26,9 @@ function fakePool({ failInvitationInsert = false, retryOnce = false, failCommit 
       return {
         async query(sql, params = []) {
           calls.push({ sql: sql.replace(/\s+/g, ' ').trim(), params });
+          if (sql === 'ROLLBACK' && failRollback) {
+            throw Object.assign(new Error('connection lost during ROLLBACK'), { code: '08006' });
+          }
           if (sql === 'COMMIT' && commitPending) {
             commitPending = false;
             throw Object.assign(new Error('connection lost during COMMIT'), { code: '08006' });
@@ -50,7 +53,7 @@ function fakePool({ failInvitationInsert = false, retryOnce = false, failCommit 
           }
           return { rows: [] };
         },
-        release() { calls.push({ sql: 'RELEASE', params: [] }); },
+        release(error) { calls.push({ sql: error ? 'RELEASE_DESTROY' : 'RELEASE', params: [] }); },
       };
     },
   };
@@ -123,4 +126,36 @@ test('ambiguous commit outcome fails closed and is never automatically retried',
     ok: false, reason: 'admission-state-unavailable',
   });
   assert.equal(pool.calls.filter(x => x.sql === 'BEGIN ISOLATION LEVEL SERIALIZABLE').length, 1);
+});
+
+test('ambiguous commit destroys the client instead of returning it to the pool', async () => {
+  const pool = fakePool({ failCommit: true });
+  const store = new PostgresPeerAdmissionStore({ pool });
+  await store.commitAdmission(input());
+  assert.ok(pool.calls.some(x => x.sql === 'RELEASE_DESTROY'));
+  assert.ok(!pool.calls.some(x => x.sql === 'RELEASE'));
+});
+
+test('failed rollback destroys the client and latches state unavailable', async () => {
+  const pool = fakePool({ failInvitationInsert: true, failRollback: true });
+  const store = new PostgresPeerAdmissionStore({ pool });
+  assert.deepEqual(await store.commitAdmission(input()), {
+    ok: false, reason: 'admission-state-unavailable',
+  });
+  assert.ok(pool.calls.some(x => x.sql === 'RELEASE_DESTROY'));
+  const begins = pool.calls.filter(x => x.sql.startsWith('BEGIN')).length;
+  assert.deepEqual(await store.releaseAdmission(id('a')), {
+    ok: false, reason: 'admission-state-unavailable',
+  });
+  assert.equal(pool.calls.filter(x => x.sql.startsWith('BEGIN')).length, begins);
+});
+
+test('operator can clear the latch only by explicit reconciliation acknowledgement', async () => {
+  const pool = fakePool({ failCommit: true });
+  const store = new PostgresPeerAdmissionStore({ pool });
+  await store.commitAdmission(input());
+  assert.equal(store.acknowledgeReconciledCommitOutcome(), true);
+  assert.equal(store.acknowledgeReconciledCommitOutcome(), false);
+  const result = await store.commitAdmission({ ...input(), subjectNodeId: id('b') });
+  assert.equal(result.ok, true);
 });

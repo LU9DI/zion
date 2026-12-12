@@ -64,7 +64,7 @@ The real PostgreSQL integration test now exercises independent processes and che
 
 Additional gates remain:
 - Rollback leaves no consumed nonce, membership row, or capacity reservation behind.
-- Simulated connection loss during commit is treated as ambiguous; the client re-reads authoritative state before retrying. (Fail-closed latch exists, but durable restart reconciliation is outstanding.)
+- Simulated connection loss during commit is treated as ambiguous; the client re-reads authoritative state before retrying. (Fail-closed latch exists; the poisoned client is destroyed rather than pooled, a failed rollback latches the same way, and the latch clears only via explicit operator acknowledgement after reconciliation. Durable restart reconciliation is outstanding.)
 - Database restart preserves admission, nonce, quota, and capacity invariants.
 - Serialization/deadlock retries are bounded and rerun the complete transaction.
 - Repeated migration/upgrade/rollback and backup-restore behavior is validated against realistic operational data.
