@@ -131,11 +131,15 @@ export function verifyCosigningQuorum(cp, cosignatures, publicKeys, k) {
       id = publicKeys[i].export({ type: 'spki', format: 'der' }).toString('hex');
     } catch { return; }
     if (seen.has(id)) return;
-    seen.add(id);
     // A public key of the wrong type makes verify() throw; that is a
     // non-counting cosignature, not a crash on attacker input.
+    // Mark the key seen only once it counts: an invalid first entry
+    // for a key must not shadow a valid later cosignature from it.
     try {
-      if (sig && verify(null, checkpointBytes(cp), publicKeys[i], sig)) ok++;
+      if (sig && verify(null, checkpointBytes(cp), publicKeys[i], sig)) {
+        seen.add(id);
+        ok++;
+      }
     } catch { /* invalid key/signature pair: does not count */ }
   });
   return ok >= k;
