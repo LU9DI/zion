@@ -391,3 +391,35 @@ test('adversarial split-view: staggered witnesses, only fresh cosigns fork', () 
   const honestSigs = control.map((w, i) => w.cosign(honestCp, honestProofs[i]));
   assert.equal(verifyCosigningQuorum(honestCp, honestSigs, control.map((w) => w.publicKey), 2), true);
 });
+
+test('adversarial split-view: first-seen poisoning is sticky, quorum recovers', () => {
+  // Pre-registered FAIL if a fresh witness first shown the fork later
+  // cosigns the honest checkpoint/extension (valid honest proofs), if
+  // the fork reaches k=2, or if the two honest witnesses fail k=2 on
+  // the honest extension. Honest limit: poisoning is sticky -- that
+  // witness follows the fork extension; recovery is quorum-level only.
+  // Witness opt-in; quorum policy (k/N) remains Lucas's decision.
+  const all = Array.from({ length: 20 }, (_, i) => leafHash(`leaf-${i}`));
+  const fork = [...all.slice(0, 7), leafHash('evil'), ...all.slice(8)];
+  const honestCp = { size: 20, root: merkleRoot(all) };
+  const forkCp = { size: 20, root: merkleRoot(fork) };
+  const poisoned = witness(), honest = [witness(), witness()];
+  poisoned.cosign({ size: 16, root: merkleRoot(fork.slice(0, 16)) }, []);
+  honest.forEach((w) => w.cosign(cp(8), []));
+  assert.throws(() => poisoned.cosign(
+    { size: 16, root: merkleRoot(all.slice(0, 16)) }, []), /fork/);
+  assert.throws(() => poisoned.cosign(honestCp,
+    consistencyProof(16, all)), /fork/);
+  const honestSigs = honest.map((w) => w.cosign(honestCp, consistencyProof(8, all)));
+  const pubs = [poisoned, ...honest].map((w) => w.publicKey);
+  assert.equal(verifyCosigningQuorum(honestCp, honestSigs, pubs, 2), true);
+  const forkSigs = [poisoned.cosign(forkCp, consistencyProof(16, fork)),
+    ...honest.map((w) => {
+      try { return w.cosign(forkCp, consistencyProof(20, fork)); }
+      catch { return null; }
+    })];
+  // Honest witnesses are at size 20 already: tailored fork proof from
+  // their own size cannot switch roots (equal-size equivocation).
+  assert.deepEqual(forkSigs.map(Boolean), [true, false, false]);
+  assert.equal(verifyCosigningQuorum(forkCp, forkSigs, pubs, 2), false);
+});
