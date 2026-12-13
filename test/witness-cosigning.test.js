@@ -147,10 +147,12 @@ test('quorum validates public keys instead of crashing', () => {
 });
 
 test('failed signing does not advance witness state', () => {
+  // A public key as private key is now refused at construction
+  // (keypair check), so no witness state can advance on it.
   const { publicKey } = generateKeyPairSync('ed25519');
-  const w = new WitnessCosigner({ privateKey: publicKey, publicKey });
-  assert.throws(() => w.cosign(cp(3), []));
-  assert.equal(w.last, null);
+  assert.throws(
+    () => new WitnessCosigner({ privateKey: publicKey, publicKey }),
+    /keypair mismatch/);
 });
 
 test('quorum key whose export throws does not crash', () => {
@@ -500,4 +502,11 @@ test('adversarial: pre-existing witness lock refuses cosign fail-closed', () => 
   assert.throws(() => gate.cosign(cp(3), []), /locked/);
   assert.equal(loadWitnessCheckpoint(path), null);
   assert.equal(gate.last, null);
+});
+
+test('mismatched witness keypair refused at construction', () => {
+  const a = generateKeyPairSync('ed25519'), b = generateKeyPairSync('ed25519');
+  assert.throws(() => new WitnessCosigner(
+    { privateKey: a.privateKey, publicKey: b.publicKey }), /keypair mismatch/);
+  assert.ok(new WitnessCosigner(a));
 });
