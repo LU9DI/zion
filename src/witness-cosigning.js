@@ -113,7 +113,9 @@ export function verifyCosigningQuorum(cp, cosignatures, publicKeys, k) {
   checkCheckpoint(cp);
   if (!Array.isArray(cosignatures) || !Array.isArray(publicKeys) ||
       cosignatures.length !== publicKeys.length ||
-      !Number.isSafeInteger(k) || k < 1 || k > publicKeys.length)
+      !Number.isSafeInteger(k) || k < 1 || k > publicKeys.length ||
+      publicKeys.some((key) => !key || key.type !== 'public' ||
+        typeof key.export !== 'function'))
     throw new Error('invalid quorum inputs');
   // Distinct keys only: one witness must not fill the quorum alone.
   const seen = new Set();
@@ -122,7 +124,11 @@ export function verifyCosigningQuorum(cp, cosignatures, publicKeys, k) {
     const id = publicKeys[i].export({ type: 'spki', format: 'der' }).toString('hex');
     if (seen.has(id)) return;
     seen.add(id);
-    if (sig && verify(null, checkpointBytes(cp), publicKeys[i], sig)) ok++;
+    // A public key of the wrong type makes verify() throw; that is a
+    // non-counting cosignature, not a crash on attacker input.
+    try {
+      if (sig && verify(null, checkpointBytes(cp), publicKeys[i], sig)) ok++;
+    } catch { /* invalid key/signature pair: does not count */ }
   });
   return ok >= k;
 }
