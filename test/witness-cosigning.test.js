@@ -132,3 +132,15 @@ test('consistencyProof validates leaves instead of crashing', () => {
   assert.throws(() => consistencyProof(1, [Buffer.alloc(31)]), /invalid leaves/);
   assert.throws(() => consistencyProof(1, 'nope'), /invalid leaves/);
 });
+
+test('quorum validates public keys instead of crashing', () => {
+  const w = witness();
+  const sig = w.cosign(cp(8), []);
+  assert.throws(
+    () => verifyCosigningQuorum(cp(8), [sig], [null], 1), /invalid quorum/);
+  assert.throws(
+    () => verifyCosigningQuorum(cp(8), [sig], ['nope'], 1), /invalid quorum/);
+  // Wrong key type: verify() would throw; it must simply not count.
+  const ec = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  assert.equal(verifyCosigningQuorum(cp(8), [sig], [ec.publicKey], 1), false);
+});
