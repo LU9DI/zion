@@ -524,3 +524,9 @@ test('load/save checkpoint refuse non-string or empty path', () => {
     assert.throws(() => saveWitnessCheckpoint(bad, cp(1)), /checkpoint path required/);
   }
 });
+
+test('checkpoint with unknown field refused', () => {
+  const w = witness();
+  assert.throws(() => w.cosign({ ...cp(3), extra: 1 }, []), /invalid checkpoint/);
+  assert.throws(() => verifyCosigningQuorum({ ...cp(3), size2: 9 }, [], [w.publicKey], 1), /invalid checkpoint/);
+});
