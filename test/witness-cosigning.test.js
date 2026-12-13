@@ -156,3 +156,15 @@ test('quorum key whose export throws does not crash', () => {
   const bad = { type: 'public', export() { throw new Error('boom'); } };
   assert.equal(verifyCosigningQuorum(cp(8), [Buffer.alloc(64)], [bad], 1), false);
 });
+
+test('invalid first entry does not shadow a valid cosignature', () => {
+  const w = witness();
+  const sig = w.cosign(cp(8), []);
+  assert.equal(
+    verifyCosigningQuorum(cp(8), [Buffer.alloc(64), sig],
+      [w.publicKey, w.publicKey], 1), true);
+  // ...but the same valid key still counts only once.
+  assert.equal(
+    verifyCosigningQuorum(cp(8), [Buffer.alloc(64), sig, sig],
+      [w.publicKey, w.publicKey, w.publicKey], 2), false);
+});
