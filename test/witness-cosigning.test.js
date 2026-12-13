@@ -274,3 +274,40 @@ test('adversarial: one malicious witness cannot reach quorum k=2', () => {
   // Threshold assumption documented: k=1 trusts that single witness.
   assert.equal(verifyCosigningQuorum(fork, forkSigs, pubs, 1), true);
 });
+
+test('adversarial: two colluding witnesses reach quorum k=2 (honest limit)', () => {
+  // Pre-registered: FAIL if 2 colluding witnesses signing the fork directly
+  // do NOT verify at k=2 (would misstate the threshold), if they verify at
+  // k=3, or if the honest third witness cosigns the fork. Witness stays
+  // opt-in; k must exceed the assumed colluding count.
+  const honest = cp(8);
+  const fork = { size: 8, root: merkleRoot([...leaves.slice(0, 7), leafHash('evil')]) };
+  const keys = [generateKeyPairSync('ed25519'), generateKeyPairSync('ed25519'), generateKeyPairSync('ed25519')];
+  const ws = keys.map((k) => new WitnessCosigner(k));
+  ws.forEach((w) => w.cosign(honest, []));
+  const forkSigs = keys.slice(0, 2).map((k) => sign(null, checkpointBytes(fork), k.privateKey));
+  assert.throws(() => ws[2].cosign(fork, []), /fork|equivocation/);
+  const pubs = ws.map((w) => w.publicKey);
+  assert.equal(verifyCosigningQuorum(fork, forkSigs, pubs, 2), true);
+  assert.equal(verifyCosigningQuorum(fork, forkSigs, pubs, 3), false);
+});
+
+test('adversarial split-view: conflicting quorums iff 2k<=N (property)', () => {
+  // Pre-registered FAIL if honest witnesses yield conflicting certificates
+  // when 2k>N, or fail to when 2k<=N via disjoint sets that never saw the
+  // other checkpoint. Quorum policy (choice of k/N) is Lucas's decision;
+  // this only pins the threshold arithmetic. Witness remains opt-in.
+  const honest = cp(8);
+  const fork = { size: 8, root: merkleRoot([...leaves.slice(0, 7), leafHash('evil')]) };
+  for (const [n, k] of [[4, 2], [5, 2], [6, 3], [3, 2], [5, 3], [4, 3]]) {
+    const ws = Array.from({ length: n }, () => witness());
+    const pubs = ws.map((w) => w.publicKey);
+    const honestSigs = ws.slice(0, k).map((w) => w.cosign(honest, []));
+    assert.equal(verifyCosigningQuorum(honest, honestSigs, pubs, k), true, `N=${n} k=${k}`);
+    // Fork quorum tries disjoint witnesses first, then reuses honest ones
+    // (which must refuse) only if disjoint witnesses run out.
+    const forkPool = [...ws.slice(k), ...ws.slice(0, k)].slice(0, k);
+    const forkSigs = forkPool.map((w) => { try { return w.cosign(fork, []); } catch { return null; } });
+    assert.equal(verifyCosigningQuorum(fork, forkSigs, pubs, k), 2 * k <= n, `N=${n} k=${k}`);
+  }
+});
