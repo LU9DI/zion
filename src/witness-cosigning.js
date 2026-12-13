@@ -43,10 +43,18 @@ function checkProof(proof) {
   return proof.map((p) => Buffer.from(p));
 }
 
-export function merkleRoot(leaves) {
-  if (!Array.isArray(leaves) || leaves.length > MAX_CHECKPOINT_SIZE ||
-      leaves.some((l) => !Buffer.isBuffer(l) || l.length !== 32))
+function checkLeaves(leaves) {
+  if (!Array.isArray(leaves) || leaves.length > MAX_CHECKPOINT_SIZE)
     throw new Error('invalid leaves');
+  // Snapshot each element exactly once: a getter swapping a leaf
+  // after validation must not change the tree that was checked.
+  const snap = leaves.map((l) => l);
+  if (snap.some((l) => !Buffer.isBuffer(l) || l.length !== 32))
+    throw new Error('invalid leaves');
+  return snap.map((l) => Buffer.from(l));
+}
+export function merkleRoot(rawLeaves) {
+  const leaves = checkLeaves(rawLeaves);
   if (!leaves.length) return H(Buffer.alloc(0));
   if (leaves.length === 1) return leaves[0];
   const k = largestPow2Less(leaves.length);
@@ -60,12 +68,8 @@ function subproof(m, leaves, b) {
   if (m <= k) return [...subproof(m, leaves.slice(0, k), b), merkleRoot(leaves.slice(k))];
   return [...subproof(m - k, leaves.slice(k), false), merkleRoot(leaves.slice(0, k))];
 }
-export const consistencyProof = (oldSize, leaves) => {
-  // Validate leaves like merkleRoot: null/non-buffer input crashed
-  // with TypeError instead of refusing cleanly (fail closed).
-  if (!Array.isArray(leaves) || leaves.length > MAX_CHECKPOINT_SIZE ||
-      leaves.some((l) => !Buffer.isBuffer(l) || l.length !== 32))
-    throw new Error('invalid leaves');
+export const consistencyProof = (oldSize, rawLeaves) => {
+  const leaves = checkLeaves(rawLeaves);
   if (!Number.isSafeInteger(oldSize) || oldSize < 0 || oldSize > leaves.length)
     throw new Error('invalid old size');
   return oldSize === 0 ? [] : subproof(oldSize, leaves, true);
