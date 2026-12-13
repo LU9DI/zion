@@ -70,6 +70,12 @@ export function inspectPersistentAnchorState(args = {}) {
       Reflect.ownKeys(args).some(k => !known.includes(k))) throw new TypeError('Unknown anchor diagnostics option');
   const { anchorPath, historyPath, publicKeyPath, trustPolicyPath, rotationHistoryPath, revocationHistoryPath, revocationAuthorityPublicKeyPath, freshnessWitnessPath, freshnessPublicKeyPath, freshnessQuorumManifestPath, freshnessChallengeResponsePath, freshnessChallengeNonce, expectedWitnessKeyId, minimumWitnessSequence = 1, freshnessMaxAgeMs = 300_000, requireFreshnessWitness = false, expectedSignerKeyId, now = Date.now(), maxAgeMs = Infinity } = args;
   if (typeof anchorPath !== 'string' || !anchorPath.trim()) throw new TypeError('anchorPath is required');
+  if (!Number.isSafeInteger(now) || now < 0 ||
+      !(maxAgeMs === Infinity || (Number.isSafeInteger(maxAgeMs) && maxAgeMs >= 0)) ||
+      !Number.isSafeInteger(freshnessMaxAgeMs) || freshnessMaxAgeMs < 0 ||
+      !Number.isSafeInteger(minimumWitnessSequence) || minimumWitnessSequence < 1 ||
+      typeof requireFreshnessWitness !== 'boolean')
+    throw new TypeError('Invalid anchor diagnostics option');
   const canonicalPath = resolve(anchorPath);
   const directory = dirname(canonicalPath);
   const anchor = inspectRegularJson(canonicalPath, 4096);
@@ -302,7 +308,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.
       else if (flag === '--minimum-witness-sequence' && /^\d+$/.test(value || '') && Number.isSafeInteger(Number(value)) && Number(value) >= 1) options.minimumWitnessSequence = Number(value);
       else if (flag === '--freshness-max-age-ms' && /^\d+$/.test(value || '') && Number.isSafeInteger(Number(value))) options.freshnessMaxAgeMs = Number(value);
       else if (flag === '--signer-key-id') options.expectedSignerKeyId = value;
-      else if (flag === '--max-age-ms' && /^\d+$/.test(value || '')) options.maxAgeMs = Number(value);
+      else if (flag === '--max-age-ms' && /^\d+$/.test(value || '') && Number.isSafeInteger(Number(value))) options.maxAgeMs = Number(value);
       else { console.error(`Unknown or invalid option: ${flag}`); process.exitCode = 2; break; }
     }
     if (!process.exitCode) try { process.stdout.write(`${JSON.stringify(inspectPersistentAnchorState(options), null, 2)}\n`); }

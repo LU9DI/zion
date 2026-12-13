@@ -381,3 +381,14 @@ test('diagnostics refuses extra presented option fields', () => {
     { anchorPath: ctx.anchorPath, [Symbol('bogus')]: 1 },
   ]) assert.throws(() => inspectPersistentAnchorState(args), /Unknown anchor diagnostics option/);
 });
+
+test('diagnostics refuses invalid numeric options', () => {
+  const ctx = fixture();
+  for (const args of [
+    { now: -1 }, { now: 1.5 }, { maxAgeMs: -1 }, { maxAgeMs: NaN },
+    { freshnessMaxAgeMs: '1000' }, { minimumWitnessSequence: 0 },
+    { requireFreshnessWitness: 'yes' },
+  ]) assert.throws(
+    () => inspectPersistentAnchorState({ anchorPath: ctx.anchorPath, ...args }),
+    /Invalid anchor diagnostics option/);
+});
