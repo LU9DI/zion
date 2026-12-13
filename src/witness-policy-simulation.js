@@ -124,3 +124,28 @@ export function witnessPolicyFrontier({ optIn = 0.5, malicious = 0.25, maxN = 51
   }
   return { optIn, malicious, maxN, impossible: false, qualifying: null };
 }
+
+// Brief closure sweep (thresholds fixed before running: conflict<0.01,
+// quorum>0.90). Explicit N=3..16 (bridge max) x k x optIn x malicious,
+// exact. Consistency step: witnesses gossip fork hashes before cosigning;
+// on seeing both forks honest witnesses abstain, so a conflicting pair of
+// certificates needs malicious alone >= k on both. Quorum unchanged.
+// Verdict numbers in test: no N<=16 qualifies without consistency at
+// malicious=0.25; with consistency the smallest qualifying N is reported.
+export function witnessSweep({ consistency = false } = {}) {
+  const rows = [];
+  for (const optIn of [0.25, 0.5, 1])
+    for (const malicious of [0, 0.1, 0.25, 1 / 3])
+      for (let n = 3; n <= 16; n++)
+        for (let k = 1; k <= n; k++) {
+          const r = exactWitnessPolicy({ n, k, optIn, malicious });
+          let pConflict = r.pConflictingQuorums;
+          if (consistency) {
+            const pb = binomPmf(n, optIn * malicious);
+            pConflict = 0; for (let b = k; b <= n; b++) pConflict += pb[b];
+          }
+          rows.push({ ...r, consistency, pConflictingQuorums: pConflict,
+            recommendable: pConflict < 0.01 && r.pHonestQuorum > 0.90 });
+        }
+  return rows;
+}

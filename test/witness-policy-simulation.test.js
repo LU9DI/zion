@@ -50,3 +50,13 @@ test('malicious >= 1/3 impossible: quorum > 0.90 forces conflict > 0.80 (opt-in)
   assert.throws(() => exactWitnessPolicy({ n: 16, k: 17 }), /invalid/);
   assert.throws(() => witnessPolicyFrontier({ malicious: 1 }), /invalid/);
 });
+import { witnessSweep } from '../src/witness-policy-simulation.js';
+test('brief sweep N<=16: consistency step verdict (opt-in)', () => {
+  const plain = witnessSweep().filter((r) => r.recommendable);
+  const cons = witnessSweep({ consistency: true }).filter((r) => r.recommendable);
+  console.log('sweep qualifying plain/consistency', plain.length, cons.length,
+    cons.filter((r) => r.malicious === 0.25).map((r) => [r.optIn, r.n, r.k]));
+  // Pre-registered: at malicious=0.25 no N<=16 qualifies without consistency.
+  assert.equal(plain.filter((r) => r.malicious === 0.25).length, 0);
+  assert.ok(cons.length > plain.length);
+});
