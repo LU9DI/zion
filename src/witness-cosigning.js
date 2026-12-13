@@ -212,6 +212,11 @@ export function countCosigningQuorum(rawCp, rawCosignatures, rawPublicKeys) {
 }
 
 export function verifyCosigningQuorum(cp, cosignatures, rawPublicKeys, k) {
+  // Bound k/array before snapshotting: mapping first would run every
+  // element getter of a huge attacker array before refusing it.
+  if (!Number.isSafeInteger(k) || k < 1 || k > 64 ||
+      (Array.isArray(rawPublicKeys) && rawPublicKeys.length > 64))
+    throw new Error('invalid quorum inputs');
   const publicKeys = Array.isArray(rawPublicKeys) ? rawPublicKeys.map((x) => x) : rawPublicKeys;
   if (!Number.isSafeInteger(k) || k < 1 ||
       !Array.isArray(publicKeys) || k > publicKeys.length)
