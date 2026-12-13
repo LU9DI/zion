@@ -359,3 +359,35 @@ test('adversarial: fork extension with valid fork proof cannot reach quorum', ()
       consistencyProof(8, all.slice(0, n))).length > 0, `control size=${n}`);
   }
 });
+
+test('adversarial split-view: staggered witnesses, only fresh cosigns fork', () => {
+  // Pre-registered FAIL if a witness that saw honest size 8 or 12 cosigns
+  // a fork extension to 16 (tailored valid fork proof per witness), or
+  // fork sigs reach k=2; honest limit: a fresh witness (never saw any
+  // checkpoint) cosigns first-seen, so exactly 1 fork sig. Control:
+  // honest 16 cosigns from all three staggered states. Witness opt-in;
+  // quorum policy (k/N) remains Lucas's decision.
+  const all = Array.from({ length: 16 }, (_, i) => leafHash(`leaf-${i}`));
+  const fork = [...all.slice(0, 7), leafHash('evil'), ...all.slice(8)];
+  const forkCp = { size: 16, root: merkleRoot(fork) };
+  const honestCp = { size: 16, root: merkleRoot(all) };
+  const setup = () => {
+    const ws = [witness(), witness(), witness()];
+    ws[0].cosign(cp(8), []);
+    ws[1].cosign(cp(8), []);
+    ws[1].cosign({ size: 12, root: merkleRoot(all.slice(0, 12)) },
+      consistencyProof(8, all.slice(0, 12)));
+    return ws; // ws[2] fresh
+  };
+  const ws = setup();
+  const proofs = [consistencyProof(8, fork), consistencyProof(12, fork), []];
+  const forkSigs = ws.map((w, i) => {
+    try { return w.cosign(forkCp, proofs[i]); } catch { return null; }
+  });
+  assert.deepEqual(forkSigs.map(Boolean), [false, false, true]);
+  assert.equal(verifyCosigningQuorum(forkCp, forkSigs, ws.map((w) => w.publicKey), 2), false);
+  const control = setup();
+  const honestProofs = [consistencyProof(8, all), consistencyProof(12, all), []];
+  const honestSigs = control.map((w, i) => w.cosign(honestCp, honestProofs[i]));
+  assert.equal(verifyCosigningQuorum(honestCp, honestSigs, control.map((w) => w.publicKey), 2), true);
+});
