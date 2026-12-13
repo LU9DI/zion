@@ -489,3 +489,15 @@ test('adversarial: stale twin gate cannot jump persisted honest checkpoint', () 
     g.cosign(at(all, 20), consistencyProof(16, all)));
   assert.equal(verifyCosigningQuorum(at(all, 20), honestSigs, pubs, 2), true);
 });
+
+test('adversarial: pre-existing witness lock refuses cosign fail-closed', () => {
+  // Pre-registered FAIL if a held/stale lock still yields a signature
+  // or advances persisted state; control: unlocked gate cosigns.
+  const path = join(mkdtempSync(join(tmpdir(), 'zion-lock-')), 'cp.json');
+  const keys = generateKeyPairSync('ed25519');
+  const gate = new WitnessGate({ ...keys, checkpointPath: path });
+  writeFileSync(`${path}.lock`, 'held');
+  assert.throws(() => gate.cosign(cp(3), []), /locked/);
+  assert.equal(loadWitnessCheckpoint(path), null);
+  assert.equal(gate.last, null);
+});
