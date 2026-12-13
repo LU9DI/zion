@@ -601,3 +601,10 @@ test('oversized quorum arrays refused before element getters run (opt-in)', () =
   assert.throws(() => verifyCosigningQuorum(cp(3), evil, [w.publicKey], 1), /invalid quorum/);
   assert.equal(reads, 0);
 });
+
+test('oversized quorum k/keys refused before element getters run (opt-in)', () => {
+  let reads = 0; const evil = new Array(65);
+  Object.defineProperty(evil, '0', { get() { reads++; return null; } });
+  assert.throws(() => verifyCosigningQuorum(cp(3), [], evil, 65), /invalid quorum/);
+  assert.equal(reads, 0);
+});
