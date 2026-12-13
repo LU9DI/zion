@@ -154,7 +154,9 @@ export function countCosigningQuorum(rawCp, rawCosignatures, rawPublicKeys) {
   const cp = checkCheckpoint(rawCp);
   // Snapshot array elements once: getters swapping a signature/key
   // mid-count must not change what was validated/counted.
-  const cosignatures = Array.isArray(rawCosignatures) ? rawCosignatures.map((s) => s) : rawCosignatures;
+  // Snapshot signature bytes too, bounded: an oversized/coercible
+  // signature is a verify() DoS and never counts (fail closed).
+  const cosignatures = Array.isArray(rawCosignatures) ? rawCosignatures.map((s) => s instanceof Uint8Array && s.length <= 1024 ? Buffer.from(s) : null) : rawCosignatures;
   const publicKeys = Array.isArray(rawPublicKeys) ? rawPublicKeys.map((k) => k) : rawPublicKeys;
   if (!Array.isArray(cosignatures) || !Array.isArray(publicKeys) ||
       cosignatures.length > 64 || publicKeys.length > 64 ||

@@ -580,3 +580,10 @@ test('merkleRoot/consistencyProof reject oversized leaf arrays (opt-in)', () => 
   assert.throws(() => consistencyProof(1, huge), /invalid leaves/);
   assert.equal(merkleRoot(leaves.slice(0, 4)).length, 32);
 });
+
+test('oversized/coercible signatures never count toward quorum (opt-in)', () => {
+  const w = witness(); const sig = w.cosign(cp(3), []);
+  assert.equal(verifyCosigningQuorum(cp(3), [Buffer.alloc(1025)], [w.publicKey], 1), false);
+  assert.equal(verifyCosigningQuorum(cp(3), ['junk', 123], [w.publicKey], 1), false);
+  assert.equal(verifyCosigningQuorum(cp(3), [Buffer.alloc(1025), sig], [w.publicKey], 1), true);
+});
