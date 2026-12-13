@@ -51,6 +51,7 @@ function validAnnouncement(a) {
   } catch { return false; }
 }
 
+export const isValidForkAnnouncement = (a) => validAnnouncement(a);
 const keyId = (key) => { try {
   return key.export({ type: 'spki', format: 'der' }).toString('base64'); } catch { return null; } };
 // Attributable proof the operator equivocated: two valid operator-signed
