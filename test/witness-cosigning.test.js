@@ -184,3 +184,23 @@ test('patched export cannot let one witness fill the quorum', () => {
   assert.equal(
     verifyCosigningQuorum(cp(8), [s1], [ec.publicKey], 1), true);
 });
+
+test('quorum key with throwing getter is invalid input, not a crash', () => {
+  const w = witness();
+  const sig = w.cosign(cp(8), []);
+  const evilType = {};
+  Object.defineProperty(evilType, 'type', {
+    get() { throw new Error('boom'); },
+  });
+  assert.throws(
+    () => verifyCosigningQuorum(cp(8), [sig], [evilType], 1),
+    /invalid quorum/);
+  const evilExport = { type: 'public' };
+  Object.defineProperty(evilExport, 'export', {
+    get() { throw new Error('boom'); },
+  });
+  assert.throws(
+    () => verifyCosigningQuorum(cp(8), [sig], [evilExport], 1),
+    /invalid quorum/);
+  assert.equal(verifyCosigningQuorum(cp(8), [sig], [w.publicKey], 1), true);
+});
