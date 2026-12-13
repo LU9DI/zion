@@ -311,3 +311,23 @@ test('adversarial split-view: conflicting quorums iff 2k<=N (property)', () => {
     assert.equal(verifyCosigningQuorum(fork, forkSigs, pubs, k), 2 * k <= n, `N=${n} k=${k}`);
   }
 });
+
+test('adversarial: outsider Sybil collusion cannot substitute quorum', () => {
+  // Pre-registered FAIL if signatures from keys outside the trusted set
+  // count toward k=2, alone or padding one colluding insider, or if the
+  // honest witnesses cosign the fork. Opt-in set membership is the trust
+  // boundary; quorum policy (k/N) remains Lucas's decision.
+  const honest = cp(8);
+  const fork = { size: 8, root: merkleRoot([...leaves.slice(0, 7), leafHash('evil')]) };
+  const keys = [generateKeyPairSync('ed25519'), generateKeyPairSync('ed25519'), generateKeyPairSync('ed25519')];
+  const ws = keys.map((k) => new WitnessCosigner(k));
+  ws.forEach((w) => w.cosign(honest, []));
+  const outsiders = Array.from({ length: 10 }, () => generateKeyPairSync('ed25519'));
+  const outsiderSigs = outsiders.map((k) => sign(null, checkpointBytes(fork), k.privateKey));
+  const pubs = ws.map((w) => w.publicKey);
+  assert.equal(verifyCosigningQuorum(fork, outsiderSigs, pubs, 2), false);
+  const insiderSig = sign(null, checkpointBytes(fork), keys[0].privateKey);
+  assert.equal(verifyCosigningQuorum(fork, [insiderSig, ...outsiderSigs], pubs, 2), false);
+  assert.throws(() => ws[1].cosign(fork, []), /fork|equivocation/);
+  assert.throws(() => ws[2].cosign(fork, []), /fork|equivocation/);
+});
