@@ -55,8 +55,9 @@ export async function solveNodeProofOfWork(options = {}) {
   if (!Number.isSafeInteger(difficultyBits) || difficultyBits < 0 || difficultyBits > MAX_DIFFICULTY_BITS) throw new RangeError('difficultyBits must be between 0 and 28');
   if (typeof maxAttempts !== 'number' || !Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 100_000_000) throw new RangeError('Invalid maxAttempts');
   if (typeof yieldEvery !== 'number' || !Number.isSafeInteger(yieldEvery) || yieldEvery < 1) throw new RangeError('Invalid yieldEvery');
-  let nonce = BigInt(startNonce);
-  if (nonce < 0n || nonce > MAX_NONCE) throw new RangeError('Invalid startNonce');
+  // BigInt() would coerce true->1n, '0x10'->16n, ''->0n; require a real bigint.
+  if (typeof startNonce !== 'bigint' || startNonce < 0n || startNonce > MAX_NONCE) throw new RangeError('Invalid startNonce');
+  let nonce = startNonce;
   const startedAt = Date.now();
   for (let attempts = 0; attempts < maxAttempts; attempts++, nonce++) {
     if (signal?.aborted) throw signal.reason ?? new Error('Proof-of-work cancelled');

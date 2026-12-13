@@ -40,3 +40,13 @@ test('proof of work verification refuses extra presented option fields', async (
   }
   assert.equal(verifyNodeProofOfWork({ ...base, nodeId: 'f'.repeat(64) }), false);
 });
+
+test('proof of work solver refuses coerced startNonce values', async () => {
+  const identity = createNodeIdentity();
+  const base = { publicKeyPem: identity.publicKeyPem, nodeId: identity.nodeId, difficultyBits: 0 };
+  for (const startNonce of [true, '0x10', '', 5]) {
+    await assert.rejects(solveNodeProofOfWork({ ...base, startNonce }), /Invalid startNonce/);
+  }
+  const proof = await solveNodeProofOfWork({ ...base, startNonce: 7n });
+  assert.equal(proof.nonce, '7');
+});
