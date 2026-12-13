@@ -149,3 +149,102 @@ export function witnessSweep({ consistency = false } = {}) {
         }
   return rows;
 }
+
+// Gossip/consistency frontier, lower opt-in/malicious regime (thresholds
+// fixed before running: conflict < 0.01, honest quorum > 0.90; witness
+// stays opt-in, no default change). Exact, no Monte Carlo noise: each
+// opted-in honest witness makes `contacts` gossip contacts to uniformly
+// random other potential witnesses before cosigning; a contact reveals
+// the split only if it reaches an opted-in honest witness holding the
+// opposite fork (absent/malicious/same-fork contacts reveal nothing, so
+// low opt-in and malicious witnesses both dilute gossip). A witness that
+// sees both forks abstains; malicious witnesses cosign both. In a
+// single-fork world nobody abstains, so honest quorum is unchanged:
+// P(H >= k), H ~ Bin(n, optIn*(1-malicious)). contacts=0 is no gossip
+// (matches exactWitnessPolicy); contacts=Infinity is the perfect
+// consistency step of witnessSweep. Conflict is summed exactly over
+// (malicious, honestA, honestB) counts; conditional on counts, undetected
+// cosigners on each side are independent binomials.
+const tailCache = new Map();
+function binomTail(n, p, t) {
+  if (t <= 0) return 1;
+  if (t > n) return 0;
+  const key = `${n}|${p}|${t}`;
+  let v = tailCache.get(key);
+  if (v === undefined) {
+    const w = binomPmf(n, p); v = 0;
+    for (let i = t; i <= n; i++) v += w[i];
+    tailCache.set(key, v);
+  }
+  return v;
+}
+export function exactWitnessGossip({ n = 16, k = 2, optIn = 0.5, malicious = 0.25, contacts = 1 } = {}) {
+  if (!Number.isSafeInteger(n) || n < 2 || n > 64 || !Number.isSafeInteger(k) || k < 1 || k > n ||
+      !(contacts === Infinity || (Number.isSafeInteger(contacts) && contacts >= 0 && contacts <= 64)))
+    throw new Error('invalid simulation inputs');
+  checkRegime(optIn, malicious);
+  const pm = optIn * malicious, ph = optIn * (1 - malicious);
+  const pQuorum = binomTail(n, ph, k);
+  let pConflict = 0;
+  const wm = binomPmf(n, pm);
+  for (let m = 0; m <= n; m++) {
+    if (!wm[m]) continue;
+    const wh = binomPmf(n - m, pm < 1 ? ph / (1 - pm) : 0);
+    for (let h = 0; h <= n - m; h++) {
+      if (!wh[h]) continue;
+      const wa = binomPmf(h, 0.5);
+      for (let a = 0; a <= h; a++) {
+        const b = h - a, p = wm[m] * wh[h] * wa[a];
+        if (!p) continue;
+        if (m >= k) { pConflict += p; continue; }
+        const ua = contacts === Infinity ? (b === 0 ? 1 : 0) : (1 - b / (n - 1)) ** contacts;
+        const ub = contacts === Infinity ? (a === 0 ? 1 : 0) : (1 - a / (n - 1)) ** contacts;
+        pConflict += p * binomTail(a, ua, k - m) * binomTail(b, ub, k - m);
+      }
+    }
+  }
+  return { n, k, optIn, malicious, contacts, meanOptedIn: n * optIn,
+           pHonestQuorum: pQuorum, pConflictingQuorums: pConflict,
+           recommendable: pConflict < 0.01 && pQuorum > 0.90 };
+}
+// Sweep malicious x optIn x n<=16 x k on a fixed grid (optIn 0.10..1
+// step 0.05, malicious 0..0.50 step 0.025, n 3..16). At fixed
+// (optIn, malicious, n) conflict falls as k grows, so a cell qualifies
+// for some k iff it qualifies at the largest k with quorum > 0.90;
+// each cell is checked exactly there. Verdict (grid frontier): a
+// qualified regime exists at every contact count, but low opt-in only
+// tolerates near-zero malicious -- 1 contact: max malicious 0.20
+// (only optIn=1, n=13, k=9, quorum 0.9009, conflict 0.0070), min optIn
+// 0.40 at malicious=0 rising to 0.65 at malicious=0.10 and 1.0 at 0.20;
+// 3 contacts reach malicious=0.25 only at optIn=1; even perfect gossip
+// caps at malicious=0.275 (optIn=1) and needs optIn>=0.45 at
+// malicious=0.10. No gossip (0 contacts) caps at malicious=0.175.
+export function witnessGossipFrontier() {
+  return [0, 1, 2, 3, Infinity].map((contacts) => {
+    const cells = [];
+    for (let oi = 2; oi <= 20; oi++) {
+      const optIn = oi / 20;
+      for (let mi = 0; mi <= 20; mi++) {
+        const malicious = mi / 40;
+        for (let n = 3; n <= 16; n++) {
+          let k = 0, pQuorum = 0;
+          for (let kk = 1; kk <= n; kk++) {
+            const q = binomTail(n, optIn * (1 - malicious), kk);
+            if (q > 0.90) { k = kk; pQuorum = q; }
+          }
+          if (!k) continue;
+          // Perfect gossip lower-bounds conflict at any finite contacts.
+          if (binomTail(n, optIn * malicious, k) >= 0.01) continue;
+          const r = exactWitnessGossip({ n, k, optIn, malicious, contacts });
+          if (r.recommendable) cells.push({ optIn, malicious, n, k,
+            pHonestQuorum: pQuorum, pConflictingQuorums: r.pConflictingQuorums });
+        }
+      }
+    }
+    const byMalicious = [...new Set(cells.map((c) => c.malicious))].sort((x, y) => x - y)
+      .map((malicious) => cells.filter((c) => c.malicious === malicious)
+        .sort((x, y) => x.optIn - y.optIn || x.n - y.n)[0]);
+    return { contacts, qualifyingCells: cells.length,
+             maxMalicious: byMalicious[byMalicious.length - 1], minOptInByMalicious: byMalicious };
+  });
+}

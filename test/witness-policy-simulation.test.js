@@ -60,3 +60,55 @@ test('brief sweep N<=16: consistency step verdict (opt-in)', () => {
   assert.equal(plain.filter((r) => r.malicious === 0.25).length, 0);
   assert.ok(cons.length > plain.length);
 });
+import { exactWitnessGossip, witnessGossipFrontier } from '../src/witness-policy-simulation.js';
+test('gossip exact: 0 contacts = no gossip, Infinity = perfect consistency (opt-in)', () => {
+  const cfg = { n: 16, k: 7, optIn: 0.65, malicious: 0.1 };
+  assert.ok(Math.abs(exactWitnessGossip({ ...cfg, contacts: 0 }).pConflictingQuorums
+    - exactWitnessPolicy(cfg).pConflictingQuorums) < 1e-12);
+  const perfect = witnessSweep({ consistency: true })
+    .find((r) => r.optIn === 1 && r.malicious === 0.25 && r.n === 16 && r.k === 10);
+  assert.ok(Math.abs(exactWitnessGossip({ n: 16, k: 10, optIn: 1, malicious: 0.25, contacts: Infinity })
+    .pConflictingQuorums - perfect.pConflictingQuorums) < 1e-12);
+  const cs = [0, 1, 2, 3, Infinity].map((contacts) => exactWitnessGossip({ ...cfg, contacts }).pConflictingQuorums);
+  for (let i = 1; i < cs.length; i++) assert.ok(cs[i] < cs[i - 1]); // more gossip, less conflict
+  assert.throws(() => exactWitnessGossip({ contacts: -1 }), /invalid/);
+  assert.throws(() => exactWitnessGossip({ contacts: 1.5 }), /invalid/);
+});
+test('gossip exact matches Monte Carlo of the contact process (opt-in)', () => {
+  const cfg = { n: 12, k: 5, optIn: 0.7, malicious: 0.15, contacts: 2 };
+  let s = 42; const rand = () => (s = (s * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+  let conflict = 0; const trials = 200000;
+  for (let t = 0; t < trials; t++) {
+    const kind = []; // 0 absent, 1 honestA, 2 honestB, 3 malicious
+    for (let i = 0; i < cfg.n; i++)
+      kind.push(rand() >= cfg.optIn ? 0 : rand() < cfg.malicious ? 3 : rand() < 0.5 ? 1 : 2);
+    let certA = 0, certB = 0;
+    for (let i = 0; i < cfg.n; i++) {
+      if (kind[i] === 3) { certA++; certB++; continue; }
+      if (kind[i] === 0) continue;
+      let seesBoth = false;
+      for (let c = 0; c < cfg.contacts; c++) {
+        let j = Math.floor(rand() * (cfg.n - 1)); if (j >= i) j++;
+        if (kind[j] === 3 - kind[i]) seesBoth = true;
+      }
+      if (!seesBoth) { if (kind[i] === 1) certA++; else certB++; }
+    }
+    if (certA >= cfg.k && certB >= cfg.k) conflict++;
+  }
+  assert.ok(Math.abs(conflict / trials - exactWitnessGossip(cfg).pConflictingQuorums) < 0.01);
+});
+test('gossip frontier verdict: qualified regime exists, low opt-in only near-zero malicious (opt-in)', () => {
+  const f = witnessGossipFrontier();
+  assert.deepEqual(f.map((r) => [r.contacts, r.qualifyingCells, r.maxMalicious.malicious, r.maxMalicious.optIn]),
+    [[0, 330, 0.175, 1], [1, 541, 0.2, 1], [2, 678, 0.225, 1], [3, 770, 0.25, 1], [Infinity, 1014, 0.275, 1]]);
+  const one = f[1];
+  assert.deepEqual([one.maxMalicious.n, one.maxMalicious.k], [13, 9]);
+  assert.ok(one.maxMalicious.pHonestQuorum > 0.90 && one.maxMalicious.pConflictingQuorums < 0.01);
+  // Smallest optIn that qualifies rises with malicious (1 contact).
+  assert.deepEqual(one.minOptInByMalicious.map((c) => [c.malicious, c.optIn]),
+    [[0, 0.4], [0.025, 0.5], [0.05, 0.55], [0.075, 0.55], [0.1, 0.65],
+     [0.125, 0.75], [0.15, 0.85], [0.175, 0.9], [0.2, 1]]);
+  console.log('gossip frontier maxMalicious/minOptIn@mal=0.1 by contacts',
+    f.map((r) => [r.contacts, r.maxMalicious.malicious,
+      r.minOptInByMalicious.find((c) => c.malicious === 0.1)?.optIn]));
+});
