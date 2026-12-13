@@ -6,7 +6,7 @@
 // fork or rollback is refused fail-closed. Limits: consistency, not
 // completeness; no transport or disk persistence here -- the caller
 // persists `witness.last` before replying, as in the prototype.
-import { createHash, sign, verify } from 'node:crypto';
+import { createHash, KeyObject, sign, verify } from 'node:crypto';
 
 const H = (buf) => createHash('sha256').update(buf).digest();
 const nodeHash = (l, r) => H(Buffer.concat([Buffer.from([1]), l, r]));
@@ -126,9 +126,14 @@ export function verifyCosigningQuorum(cp, cosignatures, publicKeys, k) {
   cosignatures.forEach((sig, i) => {
     // A key object whose export() throws is a non-counting
     // cosignature, not a crash on attacker input.
+    // Only a real KeyObject counts, and its identity comes from the
+    // prototype export: an own-property export() returning fresh
+    // bytes per call let one witness fill the quorum alone.
+    if (!(publicKeys[i] instanceof KeyObject)) return;
     let id;
     try {
-      id = publicKeys[i].export({ type: 'spki', format: 'der' }).toString('hex');
+      id = Object.getPrototypeOf(publicKeys[i]).export.call(
+        publicKeys[i], { type: 'spki', format: 'der' }).toString('hex');
     } catch { return; }
     if (seen.has(id)) return;
     // A public key of the wrong type makes verify() throw; that is a
