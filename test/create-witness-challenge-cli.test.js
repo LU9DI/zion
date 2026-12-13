@@ -40,4 +40,6 @@ test('challenge CLI rejects invalid TTL and empty history', () => {
   const empty = spawnSync(process.execPath, ['scripts/create-witness-challenge.js', emptyHistory], { encoding: 'utf8' });
   assert.notEqual(empty.status, 0);
   assert.match(empty.stderr, /non-empty array/);
+  const duplicateTtl = spawnSync(process.execPath, ['scripts/create-witness-challenge.js', historyPath, '--ttl-ms', '1000', '--ttl-ms', '2000'], { encoding: 'utf8' });
+  assert.notEqual(duplicateTtl.status, 0);
 });
