@@ -331,3 +331,31 @@ test('adversarial: outsider Sybil collusion cannot substitute quorum', () => {
   assert.throws(() => ws[1].cosign(fork, []), /fork|equivocation/);
   assert.throws(() => ws[2].cosign(fork, []), /fork|equivocation/);
 });
+
+test('adversarial: fork extension with valid fork proof cannot reach quorum', () => {
+  // Pre-registered FAIL if a larger fork checkpoint (sizes 9/12/16) whose
+  // consistency proof is internally valid in the fork tree is cosigned by
+  // any witness that saw the honest size-8 checkpoint, or reaches k=2;
+  // control: the honest extension of the same size must cosign. Prior
+  // rounds only equivocated at equal size. Witness opt-in; quorum policy
+  // (k/N) remains Lucas's decision.
+  const all = Array.from({ length: 16 }, (_, i) => leafHash(`leaf-${i}`));
+  const fork = [...all.slice(0, 7), leafHash('evil'), ...all.slice(8)];
+  const honest = cp(8);
+  for (const n of [9, 12, 16]) {
+    const ext = { size: n, root: merkleRoot(fork.slice(0, n)) };
+    const ws = [witness(), witness(), witness()];
+    ws.forEach((w) => w.cosign(honest, []));
+    const sigs = ws.map((w) => {
+      try { return w.cosign(ext, consistencyProof(8, fork.slice(0, n))); }
+      catch { return null; }
+    });
+    assert.deepEqual(sigs, [null, null, null], `size=${n}`);
+    assert.equal(verifyCosigningQuorum(ext, sigs, ws.map((w) => w.publicKey), 2), false);
+    const control = witness();
+    control.cosign(honest, []);
+    assert.ok(control.cosign(
+      { size: n, root: merkleRoot(all.slice(0, n)) },
+      consistencyProof(8, all.slice(0, n))).length > 0, `control size=${n}`);
+  }
+});
