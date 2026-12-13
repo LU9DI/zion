@@ -259,6 +259,20 @@ export class WitnessGate {
     });
   }
   cosign(cp, proof) {
+    // Reload before signing: a stale twin instance (same key/file,
+    // e.g. a duplicated process) still holding an old `last` could
+    // cosign a fork diverging after that point and jump over the
+    // newer honest checkpoint persisted by the primary, since the
+    // save guard only refuses rollback/equal-size equivocation.
+    // Any divergence between disk and memory fails closed; the
+    // operator restarts the gate to reload. (A truly simultaneous
+    // race between reload and save would still need a file lock.)
+    const persisted = loadWitnessCheckpoint(this.checkpointPath);
+    const last = this.cosigner.last;
+    if ((persisted === null) !== (last === null) ||
+        (persisted && (persisted.size !== last.size ||
+          !persisted.root.equals(last.root))))
+      throw new Error('stale witness state: checkpoint changed on disk, restart gate');
     const previous = this.cosigner.last;
     const signature = this.cosigner.cosign(cp, proof);
     try {

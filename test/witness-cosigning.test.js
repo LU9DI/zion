@@ -457,3 +457,35 @@ test('adversarial: amnesic restart cosigns fork, quorum bounds loss', () => {
   assert.equal(verifyCosigningQuorum(fork, twoSigs, pubs, 2), true);
   assert.equal(verifyCosigningQuorum(fork, twoSigs, pubs, 3), false);
 });
+
+test('adversarial: stale twin gate cannot jump persisted honest checkpoint', () => {
+  // Pre-registered FAIL if a stale twin gate (same key/file, last=8)
+  // cosigns a fork to 20 diverging after 8 once the primary persisted
+  // honest 16, if the persisted checkpoint is overwritten by the fork,
+  // or if fork sigs reach k=2; control: primaries cosign honest 20.
+  // Witness opt-in; quorum policy (k/N) remains Lucas's decision.
+  const all = Array.from({ length: 20 }, (_, i) => leafHash(`leaf-${i}`));
+  const fork = [...all.slice(0, 8), leafHash('evil'), ...all.slice(9)];
+  const at = (arr, n) => ({ size: n, root: merkleRoot(arr.slice(0, n)) });
+  const primaries = [], twins = [], paths = [];
+  for (let i = 0; i < 3; i++) {
+    const path = join(mkdtempSync(join(tmpdir(), 'zion-stale-gate-')), 'cp.json');
+    const keys = generateKeyPairSync('ed25519');
+    const primary = new WitnessGate({ ...keys, checkpointPath: path });
+    primary.cosign(at(all, 8), []);
+    twins.push(new WitnessGate({ ...keys, checkpointPath: path }));
+    primary.cosign(at(all, 16), consistencyProof(8, all.slice(0, 16)));
+    primaries.push(primary); paths.push(path);
+  }
+  const forkSigs = twins.map((t) => {
+    try { return t.cosign(at(fork, 20), consistencyProof(8, fork)); }
+    catch (e) { assert.match(e.message, /stale witness state/); return null; }
+  });
+  assert.deepEqual(forkSigs, [null, null, null]);
+  paths.forEach((p) => assert.deepEqual(loadWitnessCheckpoint(p), at(all, 16)));
+  const pubs = primaries.map((g) => g.cosigner.publicKey);
+  assert.equal(verifyCosigningQuorum(at(fork, 20), forkSigs, pubs, 2), false);
+  const honestSigs = primaries.map((g) =>
+    g.cosign(at(all, 20), consistencyProof(16, all)));
+  assert.equal(verifyCosigningQuorum(at(all, 20), honestSigs, pubs, 2), true);
+});
