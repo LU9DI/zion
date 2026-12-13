@@ -248,3 +248,44 @@ export function witnessGossipFrontier() {
              maxMalicious: byMalicious[byMalicious.length - 1], minOptInByMalicious: byMalicious };
   });
 }
+
+// Sensitivity of the qualifying N=13,k=8 point (optIn=1, malicious=0.25,
+// perfect gossip: quorum 0.9198, conflict 0.0056; witness stays opt-in).
+// Thresholds fixed BEFORE running: FRAGILE if >25% of the neighborhood
+// has conflict >= 0.01 or quorum <= 0.90. Neighborhood: availability
+// (optIn) +-0.05 -- +0.05 is impossible at the optIn=1 ceiling, so only
+// {0.95, 1} -- x malicious +-1 witness (+-1/13): 6 cells. Verdict:
+// FRAGILE, 3/6 cells fail (50%): optIn=0.95 alone drops quorum to
+// 0.8593; +1 malicious witness (0.3269) gives quorum 0.7744/conflict
+// 0.0308 at optIn=1 and 0.6874/0.0226 at optIn=0.95. Only -1 malicious
+// witness and the baseline itself pass.
+export function witnessSensitivity13x8() {
+  const cells = [];
+  for (const optIn of [0.95, 1])
+    for (const d of [-1, 0, 1]) {
+      const r = exactWitnessGossip({ n: 13, k: 8, optIn, malicious: 0.25 + d / 13, contacts: Infinity });
+      cells.push({ ...r, maliciousDeltaWitnesses: d,
+        fails: r.pConflictingQuorums >= 0.01 || r.pHonestQuorum <= 0.90 });
+    }
+  const failing = cells.filter((c) => c.fails).length;
+  return { cells, failing, total: cells.length, fragile: failing / cells.length > 0.25 };
+}
+
+// Abstention as attack (same point, perfect gossip): an attacker who
+// shows honest witnesses a conflicting fork weaponizes the abstain-on-
+// split rule -- each honest opted-in witness abstains with prob
+// `abstain`. Safety is untouched (conflict still needs malicious >= k:
+// 0.0056 at every abstain), liveness collapses: quorum 0.9198 at
+// abstain=0, 0.8980 at 0.02 (already <= 0.90), 0.8593 at 0.05, 0.7790
+// at 0.10, 0 at abstain=1. ~2% induced abstention kills the quorum.
+export function exactWitnessAbstention({ n = 13, k = 8, optIn = 1, malicious = 0.25, abstain = 0 } = {}) {
+  if (!Number.isSafeInteger(n) || n < 2 || n > 64 || !Number.isSafeInteger(k) || k < 1 || k > n ||
+      !(abstain >= 0 && abstain <= 1))
+    throw new Error('invalid simulation inputs');
+  checkRegime(optIn, malicious);
+  const pQuorum = binomTail(n, optIn * (1 - malicious) * (1 - abstain), k);
+  const pConflict = binomTail(n, optIn * malicious, k);
+  return { n, k, optIn, malicious, abstain, pHonestQuorum: pQuorum,
+           pConflictingQuorums: pConflict,
+           recommendable: pConflict < 0.01 && pQuorum > 0.90 };
+}
