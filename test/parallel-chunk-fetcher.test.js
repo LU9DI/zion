@@ -351,3 +351,10 @@ test('parallel fetch refuses extra presented option fields', async () => {
     await assert.rejects(fetchChunksParallel(args), /Unknown parallel fetch option/);
   }
 });
+
+test('rejects chunk entries with unknown fields or duplicate peerIds', async () => {
+  const chunkId = 'a'.repeat(64), peerId = 'b'.repeat(64);
+  const base = { transport: { send() {} }, storageService: { fetchChunk() {} }, peers: [] };
+  await assert.rejects(fetchChunksParallel({ ...base, chunks: [{ chunkId, peerIds: [peerId], extra: 1 }] }), TypeError);
+  await assert.rejects(fetchChunksParallel({ ...base, chunks: [{ chunkId, peerIds: [peerId, peerId] }] }), TypeError);
+});
