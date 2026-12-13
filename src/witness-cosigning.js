@@ -124,7 +124,12 @@ export function verifyCosigningQuorum(cp, cosignatures, publicKeys, k) {
   const seen = new Set();
   let ok = 0;
   cosignatures.forEach((sig, i) => {
-    const id = publicKeys[i].export({ type: 'spki', format: 'der' }).toString('hex');
+    // A key object whose export() throws is a non-counting
+    // cosignature, not a crash on attacker input.
+    let id;
+    try {
+      id = publicKeys[i].export({ type: 'spki', format: 'der' }).toString('hex');
+    } catch { return; }
     if (seen.has(id)) return;
     seen.add(id);
     // A public key of the wrong type makes verify() throw; that is a

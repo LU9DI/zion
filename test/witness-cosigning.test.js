@@ -151,3 +151,8 @@ test('failed signing does not advance witness state', () => {
   assert.throws(() => w.cosign(cp(3), []));
   assert.equal(w.last, null);
 });
+
+test('quorum key whose export throws does not crash', () => {
+  const bad = { type: 'public', export() { throw new Error('boom'); } };
+  assert.equal(verifyCosigningQuorum(cp(8), [Buffer.alloc(64)], [bad], 1), false);
+});
