@@ -138,8 +138,12 @@ export class WitnessCosigner {
   }
 }
 
-export function countCosigningQuorum(rawCp, cosignatures, publicKeys) {
+export function countCosigningQuorum(rawCp, rawCosignatures, rawPublicKeys) {
   const cp = checkCheckpoint(rawCp);
+  // Snapshot array elements once: getters swapping a signature/key
+  // mid-count must not change what was validated/counted.
+  const cosignatures = Array.isArray(rawCosignatures) ? rawCosignatures.map((s) => s) : rawCosignatures;
+  const publicKeys = Array.isArray(rawPublicKeys) ? rawPublicKeys.map((k) => k) : rawPublicKeys;
   if (!Array.isArray(cosignatures) || !Array.isArray(publicKeys) ||
       cosignatures.length > 64 || publicKeys.length > 64 ||
       // A throwing type/export getter is invalid input, not a crash
@@ -188,7 +192,8 @@ export function countCosigningQuorum(rawCp, cosignatures, publicKeys) {
   return ok;
 }
 
-export function verifyCosigningQuorum(cp, cosignatures, publicKeys, k) {
+export function verifyCosigningQuorum(cp, cosignatures, rawPublicKeys, k) {
+  const publicKeys = Array.isArray(rawPublicKeys) ? rawPublicKeys.map((x) => x) : rawPublicKeys;
   if (!Number.isSafeInteger(k) || k < 1 ||
       !Array.isArray(publicKeys) || k > publicKeys.length)
     throw new Error('invalid quorum inputs');

@@ -558,3 +558,11 @@ test('leaf getters cannot swap leaves after validation', () => {
   assert.deepEqual(merkleRoot(evil), merkleRoot(good));
   assert.deepEqual(consistencyProof(2, evil), consistencyProof(2, good));
 });
+
+test('quorum array getters cannot swap signatures after validation', () => {
+  const w = witness(); const sig = w.cosign(cp(3), []);
+  const evil = [sig]; let reads = 0;
+  Object.defineProperty(evil, '0', { get() {
+    return reads++ < 1 ? sig : Buffer.alloc(64); } });
+  assert.equal(verifyCosigningQuorum(cp(3), evil, [w.publicKey], 1), true);
+});
