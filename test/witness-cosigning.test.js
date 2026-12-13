@@ -423,3 +423,37 @@ test('adversarial split-view: first-seen poisoning is sticky, quorum recovers', 
   assert.deepEqual(forkSigs.map(Boolean), [true, false, false]);
   assert.equal(verifyCosigningQuorum(forkCp, forkSigs, pubs, 2), false);
 });
+
+test('adversarial: amnesic restart cosigns fork, quorum bounds loss', () => {
+  // Pre-registered FAIL if a witness restarted WITH its persisted last
+  // cosigns the fork, if 1 amnesic restart (same key, last lost) plus
+  // honest refusals reaches k=2, or if 2 amnesic restarts do NOT reach
+  // k=2 (would misstate that persistence of `last` is load-bearing).
+  // Honest limit: identity without state is first-seen again; quorum
+  // tolerates <k simultaneous state losses. Witness opt-in; quorum
+  // policy (k/N) remains Lucas's decision.
+  const honest = cp(8);
+  const fork = { size: 8, root: merkleRoot([...leaves.slice(0, 7), leafHash('evil')]) };
+  const keys = [0, 1, 2].map(() => generateKeyPairSync('ed25519'));
+  keys.forEach((k) => new WitnessCosigner(k).cosign(honest, []));
+  const pubs = keys.map((k) => k.publicKey);
+  const attempt = (ws) => ws.map((w) => {
+    try { return w.cosign(fork, []); } catch { return null; }
+  });
+  // Control: all restart with persisted last -> all refuse.
+  const restored = keys.map((k) => new WitnessCosigner({ ...k, last: honest }));
+  assert.deepEqual(attempt(restored), [null, null, null]);
+  // 1 amnesic: exactly 1 fork sig, below k=2.
+  const one = [new WitnessCosigner(keys[0]),
+    ...keys.slice(1).map((k) => new WitnessCosigner({ ...k, last: honest }))];
+  const oneSigs = attempt(one);
+  assert.deepEqual(oneSigs.map(Boolean), [true, false, false]);
+  assert.equal(verifyCosigningQuorum(fork, oneSigs, pubs, 2), false);
+  // 2 amnesic: reaches k=2 -- state loss, not key compromise, suffices.
+  const two = [...keys.slice(0, 2).map((k) => new WitnessCosigner(k)),
+    new WitnessCosigner({ ...keys[2], last: honest })];
+  const twoSigs = attempt(two);
+  assert.deepEqual(twoSigs.map(Boolean), [true, true, false]);
+  assert.equal(verifyCosigningQuorum(fork, twoSigs, pubs, 2), true);
+  assert.equal(verifyCosigningQuorum(fork, twoSigs, pubs, 3), false);
+});
