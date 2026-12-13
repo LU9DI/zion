@@ -117,8 +117,14 @@ export function verifyCosigningQuorum(cp, cosignatures, publicKeys, k) {
   if (!Array.isArray(cosignatures) || !Array.isArray(publicKeys) ||
       cosignatures.length !== publicKeys.length ||
       !Number.isSafeInteger(k) || k < 1 || k > publicKeys.length ||
-      publicKeys.some((key) => !key || key.type !== 'public' ||
-        typeof key.export !== 'function'))
+      // A throwing type/export getter is invalid input, not a crash
+      // with the attacker's error escaping the fail-closed check.
+      publicKeys.some((key) => {
+        try {
+          return !key || key.type !== 'public' ||
+            typeof key.export !== 'function';
+        } catch { return true; }
+      }))
     throw new Error('invalid quorum inputs');
   // Distinct keys only: one witness must not fill the quorum alone.
   const seen = new Set();
