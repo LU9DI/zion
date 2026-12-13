@@ -23,11 +23,16 @@ function checkCheckpoint(cp) {
   if (!cp || typeof cp !== 'object' || Array.isArray(cp) ||
       Reflect.ownKeys(cp).some((k) => !['size', 'root'].includes(k)))
     throw new Error('invalid checkpoint');
-  if (!Number.isSafeInteger(cp.size) || cp.size < 0 ||
-      cp.size > MAX_CHECKPOINT_SIZE) throw new Error('invalid checkpoint size');
-  if (!Buffer.isBuffer(cp.root) || cp.root.length !== 32)
+  // Read each field exactly once into locals: a getter returning a
+  // different size/root on re-read must not split validation from use.
+  const { size, root } = cp;
+  if (!Number.isSafeInteger(size) || size < 0 ||
+      size > MAX_CHECKPOINT_SIZE) throw new Error('invalid checkpoint size');
+  if (!Buffer.isBuffer(root) || root.length !== 32)
     throw new Error('invalid checkpoint root');
-  return cp;
+  // Snapshot copy: later mutation of the caller's root cannot rewrite
+  // the checkpoint that was validated/signed/stored (TOCTOU).
+  return { size, root: Buffer.from(root) };
 }
 function checkProof(proof) {
   if (!Array.isArray(proof) || proof.length > MAX_PROOF_NODES ||
@@ -90,8 +95,8 @@ export function verifyConsistency(m, oldRoot, n, newRoot, proof) {
 }
 
 export const checkpointBytes = (cp) => {
-  checkCheckpoint(cp);
-  return Buffer.from(`zion-checkpoint-v1\n${cp.size}\n${cp.root.toString('base64')}\n`);
+  const snap = checkCheckpoint(cp);
+  return Buffer.from(`zion-checkpoint-v1\n${snap.size}\n${snap.root.toString('base64')}\n`);
 };
 
 export class WitnessCosigner {
@@ -110,10 +115,10 @@ export class WitnessCosigner {
     } catch { throw new Error('witness keypair mismatch'); }
     this.privateKey = privateKey;
     this.publicKey = publicKey;
-    this.last = last ? { size: last.size, root: Buffer.from(checkCheckpoint(last).root) } : null;
+    this.last = last ? checkCheckpoint(last) : null;
   }
-  cosign(cp, proof) {
-    checkCheckpoint(cp); checkProof(proof);
+  cosign(rawCp, proof) {
+    const cp = checkCheckpoint(rawCp); checkProof(proof);
     if (this.last) {
       if (cp.size < this.last.size) throw new Error('rollback refused');
       if (!verifyConsistency(this.last.size, this.last.root, cp.size, cp.root, proof))
@@ -122,13 +127,13 @@ export class WitnessCosigner {
     // Sign before advancing state: a signing failure (bad key) must
     // not leave `last` pointing at a checkpoint never cosigned.
     const signature = sign(null, checkpointBytes(cp), this.privateKey);
-    this.last = { size: cp.size, root: Buffer.from(cp.root) };
+    this.last = { size: cp.size, root: Buffer.from(cp.root) }; // cp already snapshot
     return signature;
   }
 }
 
-export function countCosigningQuorum(cp, cosignatures, publicKeys) {
-  checkCheckpoint(cp);
+export function countCosigningQuorum(rawCp, cosignatures, publicKeys) {
+  const cp = checkCheckpoint(rawCp);
   if (!Array.isArray(cosignatures) || !Array.isArray(publicKeys) ||
       cosignatures.length > 64 || publicKeys.length > 64 ||
       // A throwing type/export getter is invalid input, not a crash
@@ -230,9 +235,9 @@ export function writeAllSync(fd, record, write = writeSync) {
   }
 }
 
-export function saveWitnessCheckpoint(path, cp) {
+export function saveWitnessCheckpoint(path, rawCp) {
   checkCheckpointPath(path);
-  checkCheckpoint(cp);
+  const cp = checkCheckpoint(rawCp);
   const existing = loadWitnessCheckpoint(path);
   if (existing) {
     if (cp.size < existing.size) throw new Error('checkpoint rollback refused');
