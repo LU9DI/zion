@@ -58,7 +58,8 @@ export function createWitnessedCheckpoint({ witnessGate, ...checkpointArgs } = {
 }
 
 export function verifyWitnessedCheckpoint(envelope, {
-  publicKey, witnessPublicKeys, quorum = 1, expectedSignerKeyId, now, maxAgeMs,
+  registryPath, publicKey, witnessPublicKeys, quorum = 1,
+  expectedSignerKeyId, now, maxAgeMs,
 } = {}) {
   if (!envelope || typeof envelope !== 'object' || !envelope.witness ||
       !Number.isSafeInteger(envelope.witness.size) ||
@@ -68,6 +69,18 @@ export function verifyWitnessedCheckpoint(envelope, {
   const anchor = NotificationRecoveryAuditAnchor.verifyCheckpoint(
     envelope.checkpoint, { publicKey, expectedSignerKeyId, now, maxAgeMs });
   if (!anchor.valid) return anchor;
+  // Bind the cosigned Merkle checkpoint to the actual registry: without
+  // recomputing leaves, a valid checkpoint could be paired with a
+  // cosignature over a different (e.g. older or forked) event log.
+  if (typeof registryPath !== 'string' || !registryPath)
+    return { valid: false, code: 'witness-registry-required' };
+  let leaves, head;
+  try { ({ leaves, head } = eventLeaves(registryPath)); }
+  catch { return { valid: false, code: 'witness-registry-unreadable' }; }
+  if (head !== envelope.checkpoint.auditHeadSha256 ||
+      leaves.length !== envelope.witness.size ||
+      merkleRoot(leaves).toString('hex') !== envelope.witness.root)
+    return { valid: false, code: 'witness-registry-mismatch' };
   const cosignature = Buffer.from(envelope.witness.cosignature, 'base64');
   if (cosignature.length !== 64 ||
       cosignature.toString('base64') !== envelope.witness.cosignature)

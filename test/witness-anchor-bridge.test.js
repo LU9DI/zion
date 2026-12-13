@@ -43,7 +43,7 @@ test('witnessed checkpoint verifies and advances with the event log', () => {
   const first = ctx.create();
   assert.equal(first.witness.size, 1);
   assert.equal(verifyWitnessedCheckpoint(first, {
-    publicKey: ctx.anchor.publicKey,
+    registryPath: ctx.registryPath, publicKey: ctx.anchor.publicKey,
     witnessPublicKeys: [ctx.witness.publicKey], now,
   }).valid, true);
   ctx.trust('operator-b', now + 1);
@@ -87,7 +87,25 @@ test('tampered cosignature does not verify', () => {
     witness: { ...envelope.witness, cosignature: Buffer.alloc(64, 7).toString('base64') },
   };
   assert.equal(verifyWitnessedCheckpoint(bad, {
-    publicKey: ctx.anchor.publicKey,
+    registryPath: ctx.registryPath, publicKey: ctx.anchor.publicKey,
     witnessPublicKeys: [ctx.witness.publicKey], now,
   }).valid, false);
+});
+
+test('verify binds witness root to the actual registry, fail-closed', () => {
+  const ctx = setup();
+  ctx.trust('operator-a', now);
+  const envelope = ctx.create();
+  const opts = {
+    publicKey: ctx.anchor.publicKey,
+    witnessPublicKeys: [ctx.witness.publicKey], now,
+  };
+  // No registry: cannot bind, refuse.
+  assert.equal(verifyWitnessedCheckpoint(envelope, opts).code,
+    'witness-registry-required');
+  // Log advanced after cosigning: size/root no longer match.
+  ctx.trust('operator-b', now + 1);
+  assert.equal(verifyWitnessedCheckpoint(envelope, {
+    ...opts, registryPath: ctx.registryPath,
+  }).code, 'witness-registry-mismatch');
 });
