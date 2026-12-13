@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import {
-  WitnessCosigner, consistencyProof, leafHash, merkleRoot,
+  WitnessCosigner, consistencyProof, leafHash, merkleRoot, verifyConsistency,
   verifyCosigningQuorum,
 } from '../src/witness-cosigning.js';
 
@@ -120,4 +120,15 @@ test('checkpoint write refuses overshoot progress claims', () => {
     () => writeAllSync(0, Buffer.from('ab'), () => 99), /no progress/);
   assert.throws(
     () => writeAllSync(0, Buffer.from('ab'), () => 1.5), /no progress/);
+});
+
+test('empty consistency proof refuses instead of crashing', () => {
+  assert.equal(verifyConsistency(3, cp(3).root, 5, cp(5).root, []), false);
+  assert.equal(verifyConsistency(6, cp(6).root, 8, cp(8).root, []), false);
+});
+
+test('consistencyProof validates leaves instead of crashing', () => {
+  assert.throws(() => consistencyProof(1, null), /invalid leaves/);
+  assert.throws(() => consistencyProof(1, [Buffer.alloc(31)]), /invalid leaves/);
+  assert.throws(() => consistencyProof(1, 'nope'), /invalid leaves/);
 });
