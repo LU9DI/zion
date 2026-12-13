@@ -256,3 +256,21 @@ test('adversarial equivocation: partial opt-in detects fork at first presentatio
   assert.equal(presentationsToDetect, 3); // 1 per witness, first presentation each
   assert.equal(verifyCosigningQuorum(fork, forkSigs, witnesses.map((w) => w.publicKey), 2), false);
 });
+
+test('adversarial: one malicious witness cannot reach quorum k=2', () => {
+  // Pre-registered FAIL if a single equivocating witness (signing the fork
+  // directly with its own key, bypassing cosign refusal) plus honest
+  // refusals verifies at k=2, or if honest witnesses cosign the fork.
+  const honest = cp(8);
+  const fork = { size: 8, root: merkleRoot([...leaves.slice(0, 7), leafHash('evil')]) };
+  const keys = [generateKeyPairSync('ed25519'), generateKeyPairSync('ed25519'), generateKeyPairSync('ed25519')];
+  const ws = keys.map((k) => new WitnessCosigner(k));
+  ws.forEach((w) => w.cosign(honest, []));
+  const maliciousSig = sign(null, checkpointBytes(fork), keys[0].privateKey);
+  const forkSigs = [maliciousSig,
+    ...ws.slice(1).map((w) => { try { return w.cosign(fork, []); } catch { return null; } })];
+  const pubs = ws.map((w) => w.publicKey);
+  assert.equal(verifyCosigningQuorum(fork, forkSigs, pubs, 2), false);
+  // Threshold assumption documented: k=1 trusts that single witness.
+  assert.equal(verifyCosigningQuorum(fork, forkSigs, pubs, 1), true);
+});
