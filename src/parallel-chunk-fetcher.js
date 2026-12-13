@@ -41,9 +41,12 @@ export async function fetchChunksParallel(args = {}) {
       typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function')) ||
     chunks.some(entry => {
       if (typeof entry === 'string') return !SHA256.test(entry);
-      if (!entry || typeof entry !== 'object' || !SHA256.test(entry.chunkId ?? '')) return true;
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry) ||
+          Reflect.ownKeys(entry).some(k => !['chunkId', 'peerIds'].includes(k)) ||
+          !SHA256.test(entry.chunkId ?? '')) return true;
       return entry.peerIds !== undefined &&
         (!Array.isArray(entry.peerIds) || entry.peerIds.length > maxPeers ||
+          new Set(entry.peerIds).size !== entry.peerIds.length ||
           entry.peerIds.some(peerId => typeof peerId !== 'string' || !SHA256.test(peerId)));
     })) throw new TypeError('Invalid parallel fetch request');
   const wantedByKey = new Map();
