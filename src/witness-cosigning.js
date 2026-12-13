@@ -187,7 +187,15 @@ import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeSync } fro
 import { dirname } from 'node:path';
 import { readBoundedFileSync } from './bounded-file-read.js';
 
+function checkCheckpointPath(path) {
+  // Direct load/save callers bypass WitnessGate's path check; a
+  // non-string/empty/NUL path must fail closed with our error, not
+  // a downstream fs TypeError (or worse, a coerced path).
+  if (typeof path !== 'string' || !path.trim() || path.includes('\0'))
+    throw new Error('checkpoint path required');
+}
 export function loadWitnessCheckpoint(path) {
+  checkCheckpointPath(path);
   let raw;
   // Bounded, no-follow read like the other persisted-state stores: a
   // checkpoint file is ~90 bytes; a symlink or oversized file planted
@@ -218,6 +226,7 @@ export function writeAllSync(fd, record, write = writeSync) {
 }
 
 export function saveWitnessCheckpoint(path, cp) {
+  checkCheckpointPath(path);
   checkCheckpoint(cp);
   const existing = loadWitnessCheckpoint(path);
   if (existing) {
