@@ -539,3 +539,14 @@ test('checkpoint getters cannot change size/root after validation', () => {
   assert.equal(w.last.size, 3);
   assert.equal(verifyCosigningQuorum(good, [sig], [w.publicKey], 1), true);
 });
+
+test('proof nodes are snapshotted before verification', () => {
+  const w = witness(); w.cosign(cp(3), []);
+  const proof = consistencyProof(3, leaves.slice(0, 8));
+  const evil = proof.map((node) => node);
+  let reads = 0;
+  Object.defineProperty(evil, '0', { get() {
+    return reads++ < 2 ? proof[0] : leafHash('evil'); } });
+  const sig = w.cosign(cp(8), evil);
+  assert.ok(sig.length > 0); assert.equal(w.last.size, 8);
+});
