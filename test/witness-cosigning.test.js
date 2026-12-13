@@ -510,3 +510,10 @@ test('mismatched witness keypair refused at construction', () => {
     { privateKey: a.privateKey, publicKey: b.publicKey }), /keypair mismatch/);
   assert.ok(new WitnessCosigner(a));
 });
+
+test('witness gate refuses non-string checkpoint path', () => {
+  const keys = generateKeyPairSync('ed25519');
+  for (const checkpointPath of [42, '', '   ', null, 'a\0b'])
+    assert.throws(() => new WitnessGate({ ...keys, checkpointPath }),
+      /checkpoint path required/);
+});
