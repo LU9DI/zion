@@ -112,3 +112,48 @@ test('gossip frontier verdict: qualified regime exists, low opt-in only near-zer
     f.map((r) => [r.contacts, r.maxMalicious.malicious,
       r.minOptInByMalicious.find((c) => c.malicious === 0.1)?.optIn]));
 });
+import { witnessSensitivity13x8, exactWitnessAbstention } from '../src/witness-policy-simulation.js';
+test('N=13,k=8 sensitivity: FRAGILE, 3/6 neighborhood cells fail (opt-in)', () => {
+  const s = witnessSensitivity13x8();
+  console.log('sensitivity cells', s.cells.map((c) => [c.optIn, c.maliciousDeltaWitnesses,
+    +c.pHonestQuorum.toFixed(4), +c.pConflictingQuorums.toFixed(4), c.fails]));
+  assert.equal(s.total, 6); assert.equal(s.failing, 3); assert.equal(s.fragile, true);
+  const base = s.cells.find((c) => c.optIn === 1 && c.maliciousDeltaWitnesses === 0);
+  assert.ok(Math.abs(base.pHonestQuorum - 0.9198) < 1e-4 && Math.abs(base.pConflictingQuorums - 0.0056) < 1e-4);
+});
+test('abstention attack: ~2% induced abstention kills quorum, conflict unchanged (opt-in)', () => {
+  const rows = [0, 0.02, 0.05, 0.1, 1].map((abstain) => exactWitnessAbstention({ abstain }));
+  console.log('abstention quorum', rows.map((r) => [r.abstain, +r.pHonestQuorum.toFixed(4)]));
+  assert.deepEqual(rows.map((r) => +r.pHonestQuorum.toFixed(4)), [0.9198, 0.898, 0.8593, 0.779, 0]);
+  for (const r of rows) assert.ok(Math.abs(r.pConflictingQuorums - 0.0056) < 1e-4);
+  assert.equal(rows[0].recommendable, true); assert.equal(rows[1].recommendable, false);
+  assert.throws(() => exactWitnessAbstention({ abstain: 1.5 }), /invalid/);
+});
+import { generateKeyPairSync } from 'node:crypto';
+import { WitnessCosigner, leafHash, merkleRoot, verifyCosigningQuorum, countCosigningQuorum }
+  from '../src/witness-cosigning.js';
+test('real code, disjoint forks N=13,k=8: at most one fork verifies (opt-in)', () => {
+  // Pre-registered: both disjoint forks verifying = total failure.
+  const leavesA = Array.from({ length: 10 }, (_, i) => leafHash(`a-${i}`));
+  const leavesB = Array.from({ length: 10 }, (_, i) => leafHash(`b-${i}`));
+  const forkA = { size: 10, root: merkleRoot(leavesA) };
+  const forkB = { size: 10, root: merkleRoot(leavesB) };
+  const ws = Array.from({ length: 13 }, () => new WitnessCosigner(generateKeyPairSync('ed25519')));
+  const pubs = ws.map((w) => w.publicKey);
+  // Disjoint split-view: 8 witnesses see only A, the other 5 only B.
+  const sigsA = ws.slice(0, 8).map((w) => w.cosign(forkA, []));
+  const sigsB = ws.slice(8).map((w) => w.cosign(forkB, []));
+  assert.equal(verifyCosigningQuorum(forkA, sigsA, pubs, 8), true);
+  assert.equal(verifyCosigningQuorum(forkB, sigsB, pubs, 8), false);
+  assert.equal(countCosigningQuorum(forkB, [...sigsB, ...sigsA], pubs), 5); // replay across forks counts 0
+  // Equivocation: A-signers refuse B and vice versa, so no witness fills both.
+  assert.throws(() => ws[0].cosign(forkB, []), /fork/);
+  assert.throws(() => ws[12].cosign(forkA, []), /fork/);
+  // Even maximal disjoint split 7/6 (fresh witnesses) verifies neither.
+  const ws2 = Array.from({ length: 13 }, () => new WitnessCosigner(generateKeyPairSync('ed25519')));
+  const pubs2 = ws2.map((w) => w.publicKey);
+  const sA = ws2.slice(0, 7).map((w) => w.cosign(forkA, []));
+  const sB = ws2.slice(7).map((w) => w.cosign(forkB, []));
+  assert.equal(verifyCosigningQuorum(forkA, sA, pubs2, 8), false);
+  assert.equal(verifyCosigningQuorum(forkB, sB, pubs2, 8), false);
+});
