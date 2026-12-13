@@ -18,7 +18,10 @@ function assertDirectory(path) {
 
 /** Durable, append-only operator decisions bound to the exact case report digest. Never executes delivery. */
 export class NotificationRecoveryApprovalWorkflow {
-  constructor({ casebook, directory, maxEntries = MAX_ENTRIES } = {}) {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !['casebook', 'directory', 'maxEntries'].includes(k))) throw new TypeError('Unknown approval option');
+    const { casebook, directory, maxEntries = MAX_ENTRIES } = options;
     if (!casebook || typeof casebook.read !== 'function') throw new TypeError('A NotificationRecoveryCasebook-compatible instance is required');
     if (typeof directory !== 'string' || !directory.trim()) throw new TypeError('Approval directory is required');
     if (!Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_ENTRIES) throw new TypeError('Approval maxEntries must be an integer from 1 to 100000');
@@ -38,7 +41,10 @@ export class NotificationRecoveryApprovalWorkflow {
     } finally { directory.closeSync(); }
   }
 
-  approve({ caseId, expectedReportSha256, action, approver, rationale, decisionId = randomUUID() } = {}) {
+  approve(args = {}) {
+    if (!args || typeof args !== 'object' || Array.isArray(args) ||
+      Reflect.ownKeys(args).some(k => !['caseId', 'expectedReportSha256', 'action', 'approver', 'rationale', 'decisionId'].includes(k))) throw new TypeError('Unknown approval request field');
+    const { caseId, expectedReportSha256, action, approver, rationale, decisionId = randomUUID() } = args;
     if (!ID_RE.test(caseId ?? '') || !ID_RE.test(decisionId ?? '')) throw new TypeError('Invalid case or decision ID');
     if (typeof expectedReportSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(expectedReportSha256)) throw new TypeError('Expected report SHA-256 is required');
     if (!ACTIONS.has(action)) throw new TypeError('Unsupported recovery decision action');

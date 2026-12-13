@@ -19,11 +19,16 @@ const validCap = value => value === undefined || (Number.isSafeInteger(value) &&
  * Resolves with an array of Buffers in the same order as `chunks`, or rejects with an AggregateError listing
  * every chunk that no peer could supply.
  */
-export async function fetchChunksParallel({ transport, storageService, peers, chunks, concurrencyPerPeer = 2, timeoutMs = 10_000, signal,
-  // Caller-input ceilings (B4): a manifest or peer list from an untrusted
-  // source must not turn into unbounded workers, queue scans or result
-  // buffers. Owners fetching larger files raise maxChunks explicitly.
-  maxChunks = 10_000, maxPeers = 256, maxWorkers = 64 } = {}) {
+export async function fetchChunksParallel(args = {}) {
+  const known = ['transport', 'storageService', 'peers', 'chunks', 'concurrencyPerPeer',
+    'timeoutMs', 'signal', 'maxChunks', 'maxPeers', 'maxWorkers'];
+  if (!args || typeof args !== 'object' || Array.isArray(args) ||
+      Reflect.ownKeys(args).some(k => !known.includes(k))) throw new TypeError('Unknown parallel fetch option');
+  const { transport, storageService, peers, chunks, concurrencyPerPeer = 2, timeoutMs = 10_000, signal,
+    // Caller-input ceilings (B4): a manifest or peer list from an untrusted
+    // source must not turn into unbounded workers, queue scans or result
+    // buffers. Owners fetching larger files raise maxChunks explicitly.
+    maxChunks = 10_000, maxPeers = 256, maxWorkers = 64 } = args;
   if (!transport || typeof transport.send !== 'function' || !storageService || typeof storageService.fetchChunk !== 'function' || !Array.isArray(peers) || !Array.isArray(chunks) ||
     !Number.isSafeInteger(maxChunks) || maxChunks < 1 || maxChunks > 100_000 ||
     !Number.isSafeInteger(maxPeers) || maxPeers < 1 || maxPeers > 4096 ||

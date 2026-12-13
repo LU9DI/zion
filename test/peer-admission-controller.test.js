@@ -18,11 +18,12 @@ function setup(options = {}) {
     createPeerIntroductionVoucher({ issuerIdentity: a, subjectNodeId: subject.nodeId }),
     createPeerIntroductionVoucher({ issuerIdentity: b, subjectNodeId: subject.nodeId }),
   ];
-  const store = options.store ?? memoryStore();
+  const { store: providedStore, ...rest } = options;
+  const store = providedStore ?? memoryStore();
   const config = {
     trustedIssuerNodeIds: [a.nodeId, b.nodeId, c.nodeId], threshold: 2,
     capacityProvider: async () => ({ activePeers: 1, maxPeers: 10, storageHeadroomRatio: 0.5 }),
-    stateStore: store, ...options,
+    stateStore: store, ...rest,
   };
   return { controller: new PeerAdmissionController(config), subject, vouchers, store, config, issuers: [a, b] };
 }
@@ -131,4 +132,18 @@ test('fails closed after uncertain persistence and requires restart to reconcile
     { ok: false, reason: 'admission-state-unavailable' },
   );
   assert.equal(saveCalls, 1);
+});
+
+test('refuses extra presented option and argument fields fail-closed', () => {
+  const x = setup();
+  assert.throws(() => new PeerAdmissionController({ ...x.config, extra: 1 }), /Unknown peer admission option/);
+  const hidden = { ...x.config };
+  Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new PeerAdmissionController(hidden), /Unknown peer admission option/);
+  assert.throws(() => new PeerAdmissionController({ ...x.config, [Symbol('x')]: 1 }), /Unknown peer admission option/);
+  assert.throws(() => x.controller.admit({ subjectNodeId: x.subject.nodeId, vouchers: x.vouchers, extra: 1 }), /Unknown peer admission argument/);
+  const hiddenArgs = { subjectNodeId: x.subject.nodeId, vouchers: x.vouchers };
+  Object.defineProperty(hiddenArgs, 'hidden', { value: 1 });
+  assert.throws(() => x.controller.admit(hiddenArgs), /Unknown peer admission argument/);
+  assert.throws(() => x.controller.admit({ subjectNodeId: x.subject.nodeId, vouchers: x.vouchers, [Symbol('x')]: 1 }), /Unknown peer admission argument/);
 });

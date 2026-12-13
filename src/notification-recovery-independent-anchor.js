@@ -8,7 +8,10 @@ const fail = (code, message) => Object.assign(new Error(message), { code });
  * authentication, durable writes, access control, and independent operational boundary.
  */
 export class NotificationRecoveryIndependentAnchor {
-  constructor({ adapter, publicKey, expectedSignerKeyId, now = () => Date.now(), maxAgeMs = Infinity } = {}) {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !['adapter', 'publicKey', 'expectedSignerKeyId', 'now', 'maxAgeMs'].includes(k))) throw new TypeError('Unknown independent anchor option');
+    const { adapter, publicKey, expectedSignerKeyId, now = () => Date.now(), maxAgeMs = Infinity } = options;
     if (!adapter || typeof adapter.publish !== 'function' || typeof adapter.getLatest !== 'function') throw new TypeError('An anchor adapter implementing publish and getLatest is required');
     if (!publicKey) throw new TypeError('Trusted anchor publicKey is required');
     if (typeof now !== 'function') throw new TypeError('now must be a function');
@@ -43,7 +46,10 @@ export class NotificationRecoveryIndependentAnchor {
     return { published: true, idempotent: false, checkpointSha256: verified.checkpointSha256 };
   }
 
-  async verifyLatest({ trustedCheckpoint } = {}) {
+  async verifyLatest(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => k !== 'trustedCheckpoint')) throw new TypeError('Unknown independent anchor verify option');
+    const { trustedCheckpoint } = options;
     let observed;
     try { observed = await this.adapter.getLatest(); }
     catch { return { valid: false, code: 'anchor-unavailable' }; }

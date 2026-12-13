@@ -83,3 +83,30 @@ test('file store rejects duplicate consumed invitation keys and duplicate admiss
     admissions: [{ subjectNodeId: subject, issuerNodeIds: [issuer] }],
   }), TypeError);
 });
+
+test('file store rejects hidden fields and extra array props instead of dropping them', t => {
+  const path = fixture(t), store = new FilePeerAdmissionStateStore(path);
+  const subject = 'c'.repeat(64), issuer = 'd'.repeat(64);
+  const base = () => ({ version: 1, consumed: [], admissions: [{ subjectNodeId: subject, issuerNodeIds: [issuer] }] });
+  for (const mutate of [
+    state => Object.defineProperty(state, 'hidden', { value: 1 }),
+    state => Object.defineProperty(state.admissions[0], Symbol('hidden'), { value: 1 }),
+    state => { state.consumed.extra = 'presented'; },
+    state => Object.defineProperty(state.admissions, 'hidden', { value: 1 }),
+    state => { state.admissions[0].issuerNodeIds.extra = 'presented'; },
+  ]) {
+    const state = base(); mutate(state);
+    assert.throws(() => store.save(state), TypeError);
+  }
+  store.save(base());
+  assert.equal(store.load().admissions[0].subjectNodeId, subject);
+});
+
+test('peer admission state store refuses extra presented option fields', () => {
+  const hidden = {};
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ bogus: 1 }, hidden, { [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new FilePeerAdmissionStateStore('/tmp/zion-x', options),
+      /Unknown peer admission state store option/);
+  }
+});

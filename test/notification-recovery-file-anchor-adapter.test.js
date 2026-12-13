@@ -305,3 +305,13 @@ test('lock timing options are bounded against overflow and busy-loop', () => {
   assert.ok(new PersistentFileNotificationAnchorAdapter({ anchorPath, lockTimeoutMs: 120_000, retryIntervalMs: 5_000 }));
   assert.ok(new PersistentFileNotificationAnchorAdapter({ anchorPath, lockTimeoutMs: 0, retryIntervalMs: 1 }));
 });
+
+test('file anchor adapter refuses extra presented option fields', () => {
+  const anchorPath = join(tmpdir(), 'zion-anchor-extra', 'checkpoint.json');
+  const hidden = { anchorPath };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ anchorPath, bogus: 1 }, hidden, { anchorPath, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new PersistentFileNotificationAnchorAdapter(options),
+      /Unknown file anchor adapter option/);
+  }
+});

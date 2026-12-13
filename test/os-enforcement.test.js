@@ -64,3 +64,13 @@ test('Linux adapter rejects invalid cgroup names and absent controllers', async 
   const adapter = new LinuxCgroupV2Adapter({ root: '/virtual', name: 'bad-worker', fs: fakeFs('cpu memory') });
   await assert.rejects(adapter.initialize(), /controllers.*unavailable/);
 });
+
+test('linux cgroup adapter refuses extra presented option fields', () => {
+  const base = { root: '/virtual', name: 'extra-worker', fs: fakeFs() };
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new LinuxCgroupV2Adapter(options),
+      /Unknown linux cgroup adapter option/);
+  }
+});

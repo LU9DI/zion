@@ -13,7 +13,13 @@ const DEFAULT_CAPS = Object.freeze({
  * This is a local policy, not a distributed/global network-wide cap.
  */
 export class AdmissionRolloutPolicy {
-  constructor({ stage = 'pilot', caps = DEFAULT_CAPS } = {}) {
+  constructor(options = {}) {
+    const known = ['stage', 'caps'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) {
+      throw new TypeError('Unknown admission rollout option');
+    }
+    const { stage = 'pilot', caps = DEFAULT_CAPS } = options;
     if (!STAGES.includes(stage) || !caps || typeof caps !== 'object') {
       throw new TypeError('Invalid admission rollout configuration');
     }
@@ -43,6 +49,8 @@ export class AdmissionRolloutPolicy {
   }
 
   evaluate(capacity) {
+    if (capacity && typeof capacity === 'object' && !Array.isArray(capacity) &&
+      Reflect.ownKeys(capacity).some(k => k !== 'activePeers')) throw new TypeError('Unknown admission rollout evaluation option');
     if (!capacity || !Number.isSafeInteger(capacity.activePeers) || capacity.activePeers < 0) {
       return Object.freeze({ allowed: false, reason: 'capacity-unavailable', stage: this.stage });
     }

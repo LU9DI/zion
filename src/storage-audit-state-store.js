@@ -54,7 +54,12 @@ const normalize = state => ({
 
 /** Atomic, fsync-backed snapshots for a single local auditor process. */
 export class FileStorageAuditStateStore {
-  constructor(path, { maxBytes = DEFAULT_MAX_BYTES } = {}) {
+  constructor(path, options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => k !== 'maxBytes')) {
+      throw new TypeError('Unknown audit state store option');
+    }
+    const { maxBytes = DEFAULT_MAX_BYTES } = options;
     if (typeof path !== 'string' || !path.trim() || !Number.isSafeInteger(maxBytes) || maxBytes < 1024 || maxBytes > 64 * 1024 * 1024) throw new TypeError('Invalid audit state store configuration');
     this.path = resolve(path);
     this.maxBytes = maxBytes;

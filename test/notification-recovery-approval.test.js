@@ -71,3 +71,16 @@ test('approval maxEntries is bounded by the list() record ceiling', () => {
       TypeError);
   }
 });
+
+test('approval workflow refuses extra presented option/request fields', () => {
+  const casebook = { read: () => null };
+  for (const extra of [{ extra: 1 }, { [Symbol('x')]: 1 }]) {
+    assert.throws(() => new NotificationRecoveryApprovalWorkflow({ casebook, directory: '/tmp/approvals', ...extra }), /Unknown approval option/);
+  }
+  const hidden = { casebook, directory: '/tmp/approvals' }; Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new NotificationRecoveryApprovalWorkflow(hidden), /Unknown approval option/);
+  const workflow = new NotificationRecoveryApprovalWorkflow({ casebook, directory: '/tmp/approvals' });
+  const args = { caseId: 'a'.repeat(8) + '-aaaa-4aaa-8aaa-aaaaaaaaaaaa', expectedReportSha256: 'b'.repeat(64), action: 'investigate', approver: 'op', rationale: 'check this case' };
+  assert.throws(() => workflow.approve({ ...args, extra: 1 }), /Unknown approval request field/);
+  assert.throws(() => workflow.approve({ ...args, [Symbol('x')]: 1 }), /Unknown approval request field/);
+});

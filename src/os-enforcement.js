@@ -18,7 +18,12 @@ const safeComponent = value => {
  * The caller must configure a delegated, writable cgroup parent for this service.
  */
 export class LinuxCgroupV2Adapter {
-  constructor({ root = '/sys/fs/cgroup/rea-cloud', name = `worker-${process.pid}`, fs = { mkdir, readFile, writeFile, rm, access } } = {}) {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !['root', 'name', 'fs'].includes(k))) {
+      throw new TypeError('Unknown linux cgroup adapter option');
+    }
+    const { root = '/sys/fs/cgroup/rea-cloud', name = `worker-${process.pid}`, fs = { mkdir, readFile, writeFile, rm, access } } = options;
     if (process.platform !== 'linux') throw new Error('Linux cgroup v2 is only available on Linux');
     if (typeof root !== 'string' || !root || root.length > 4096 || root.includes('\0')) throw new TypeError('Invalid cgroup root');
     if (!fs || ['mkdir', 'readFile', 'writeFile', 'rm', 'access'].some(name => typeof fs[name] !== 'function')) throw new TypeError('Invalid cgroup filesystem adapter');

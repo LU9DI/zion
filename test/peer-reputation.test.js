@@ -31,3 +31,12 @@ test('reputation ceilings, pre-verifier validation and duplicate indexes',async(
  assert.equal((await reputation.recordAuditOutcome({nodeId:'a'.repeat(64),outcome:'success',evidenceId:'e1',evidence:{}})).reason,'duplicate-audit-evidence');
  assert.equal(reputation.score('a'.repeat(64)),2);
 });
+
+test('reputation refuses extra presented option fields',()=>{
+  for(const extra of [{extra:1},{[Symbol('x')]:1}]){
+    assert.throws(()=>new PeerReputation(extra),/Unknown reputation option/);
+  }
+  const hidden={};Object.defineProperty(hidden,'hidden',{value:1});
+  assert.throws(()=>new PeerReputation(hidden),/Unknown reputation option/);
+  assert.ok(new PeerReputation({maxEvents:10}));
+});

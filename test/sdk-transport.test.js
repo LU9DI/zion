@@ -23,3 +23,35 @@ test('production mode refuses to invent a P2P transport',()=>{
  assert.throws(()=>initZionSDK({mode:'p2p-net'}),/TransportAdapter/);
  assert.throws(()=>assertTransportAdapter({}),/implement send/);
 });
+
+test('sandbox transport refuses extra presented option fields',()=>{
+  for(const extra of [{extra:1},{[Symbol('x')]:1}]){
+    assert.throws(()=>new LocalSandboxTransport(extra),/Unknown sandbox transport option/);
+  }
+  const hidden={};Object.defineProperty(hidden,'hidden',{value:1});
+  assert.throws(()=>new LocalSandboxTransport(hidden),/Unknown sandbox transport option/);
+  assert.ok(new LocalSandboxTransport({maxNodes:4}));
+});
+
+test('sandbox node registration refuses extra presented option fields',()=>{
+  const base={nodeId:'a',handler:()=>1};
+  const hidden={...base};Object.defineProperty(hidden,'bogus',{value:1});
+  for(const options of [{...base,bogus:1},hidden,{...base,[Symbol('bogus')]:1}]){
+    assert.throws(()=>new LocalSandboxTransport().registerNode(options),/Unknown sandbox node option/);
+  }
+});
+
+test('Zion SDK init refuses extra presented option fields',()=>{
+  const hidden={};Object.defineProperty(hidden,'bogus',{value:1});
+  for(const options of [{bogus:1},hidden,{[Symbol('bogus')]:1}]){
+    assert.throws(()=>initZionSDK(options),/Unknown Zion SDK option/);
+  }
+});
+
+test('racing requests refuse extra presented option fields',async()=>{
+  const hidden={transport:{send:async()=>'ok'},peerIds:['a'],message:1,validate:async()=>true};
+  Object.defineProperty(hidden,'bogus',{value:1});
+  for(const options of [{transport:{send:async()=>'ok'},peerIds:['a'],message:1,validate:async()=>true,bogus:1},hidden,{transport:{send:async()=>'ok'},peerIds:['a'],message:1,validate:async()=>true,[Symbol('bogus')]:1}]){
+    await assert.rejects(raceValidatedRequests(options),/Unknown racing request option/);
+  }
+});

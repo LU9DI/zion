@@ -10,7 +10,7 @@ const responsePayload = response => JSON.stringify({ schemaVersion: response.sch
 // signature of 64 bytes.
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 function decodeCanonicalSignature(value) {
   if (typeof value !== 'string' || value.length > 128) return null;
   const decoded = Buffer.from(value, 'base64');

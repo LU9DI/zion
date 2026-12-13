@@ -12,17 +12,21 @@ const payloadFor = state => JSON.stringify({ version: VERSION, state });
 const emptyState = () => ({ version: 1, consumed: [], admissions: [] });
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+// Extra props on an array are presented content normalization would
+// silently drop; refuse instead of persisting a different state.
+const exactArray = value => Array.isArray(value) &&
+  Reflect.ownKeys(value).length === value.length + 1;
 
 
 function validState(state) {
   if (!exactFields(state, ['version', 'consumed', 'admissions']) || state.version !== 1 ||
-    !Array.isArray(state.consumed) || state.consumed.length > MAX_RECORDS ||
+    !exactArray(state.consumed) || state.consumed.length > MAX_RECORDS ||
     !state.consumed.every(x => typeof x === 'string' && CONSUMED_INVITATION.test(x)) ||
     new Set(state.consumed).size !== state.consumed.length ||
-    !Array.isArray(state.admissions) || state.admissions.length > MAX_RECORDS ||
+    !exactArray(state.admissions) || state.admissions.length > MAX_RECORDS ||
     !state.admissions.every(x => exactFields(x, ['subjectNodeId', 'issuerNodeIds']) && typeof x.subjectNodeId === 'string' &&
-      /^[a-f0-9]{64}$/.test(x.subjectNodeId) && Array.isArray(x.issuerNodeIds) &&
+      /^[a-f0-9]{64}$/.test(x.subjectNodeId) && exactArray(x.issuerNodeIds) &&
       x.issuerNodeIds.length > 0 && x.issuerNodeIds.length <= 64 &&
       x.issuerNodeIds.every(id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)) &&
       new Set(x.issuerNodeIds).size === x.issuerNodeIds.length)) return false;
@@ -35,7 +39,12 @@ function validState(state) {
  * SHA-256 detects accidental corruption, not hostile edits or rollback.
  */
 export class FilePeerAdmissionStateStore {
-  constructor(path, { maxBytes = DEFAULT_MAX_BYTES } = {}) {
+  constructor(path, options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => k !== 'maxBytes')) {
+      throw new TypeError('Unknown peer admission state store option');
+    }
+    const { maxBytes = DEFAULT_MAX_BYTES } = options;
     if (typeof path !== 'string' || !path.trim() ||
       !Number.isSafeInteger(maxBytes) || maxBytes < 1024 || maxBytes > 64 * 1024 * 1024) {
       throw new TypeError('Invalid peer admission state store configuration');

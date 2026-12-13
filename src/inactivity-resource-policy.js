@@ -29,6 +29,10 @@ function validInactivityState(value) {
 }
 
 function validateOptions(options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      !Reflect.ownKeys(options).every(k => Object.hasOwn(defaults, k))) {
+    throw new TypeError('Invalid inactivity options');
+  }
   const out = { ...defaults, ...options };
   for (const key of ['warningBeforePauseMs', 'pauseAfterMs', 'reductionNoticeBeforeMs', 'reduceAfterMs']) {
     if (!Number.isSafeInteger(out[key]) || out[key] < DAY) throw new RangeError(`Invalid inactivity duration: ${key}`);
@@ -49,7 +53,12 @@ function validateOptions(options) {
  * getCapacity(), setCapacity(bytes), getUsage(), migrateReplicas({targetBytes, usedBytes}).
  */
 export class InactivityResourcePolicy {
-  constructor({ statePath, options = {}, now = () => Date.now(), notify = () => {}, pauseContribution = async () => {}, resumeContribution = async () => {}, getCapacity, setCapacity = async () => {}, getUsage, migrateReplicas = async () => false } = {}) {
+  constructor(args = {}) {
+    if (!args || typeof args !== 'object' || Array.isArray(args) ||
+        !Reflect.ownKeys(args).every(k => ['statePath', 'options', 'now', 'notify', 'pauseContribution', 'resumeContribution', 'getCapacity', 'setCapacity', 'getUsage', 'migrateReplicas'].includes(k))) {
+      throw new TypeError('Invalid inactivity policy configuration');
+    }
+    const { statePath, options = {}, now = () => Date.now(), notify = () => {}, pauseContribution = async () => {}, resumeContribution = async () => {}, getCapacity, setCapacity = async () => {}, getUsage, migrateReplicas = async () => false } = args;
     if (typeof statePath !== 'string' || !statePath.trim() || typeof now !== 'function' || typeof notify !== 'function' ||
       typeof pauseContribution !== 'function' || typeof resumeContribution !== 'function' || typeof getCapacity !== 'function' ||
       typeof setCapacity !== 'function' || typeof getUsage !== 'function' || typeof migrateReplicas !== 'function') {

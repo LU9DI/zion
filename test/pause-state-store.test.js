@@ -84,3 +84,13 @@ test('bad clock fails on pause write instead of persisting a record load rejects
   assert.deepEqual(new PauseStateStore({ filePath }).load(), { paused: true, reason: 'owner-request' });
   assert.equal(JSON.parse(readFileSync(filePath, 'utf8')).updatedAt, 1_700_000_000_000);
 });
+
+test('pause state constructor refuses extra presented option fields', async t => {
+  const { PauseStateStore } = await import('../src/pause-state-store.js');
+  const { filePath } = fixture(t);
+  assert.throws(() => new PauseStateStore({ filePath, admin: true }), /Unknown pause state option/);
+  const hidden = { filePath };
+  Object.defineProperty(hidden, 'admin', { value: true });
+  assert.throws(() => new PauseStateStore(hidden), /Unknown pause state option/);
+  assert.throws(() => new PauseStateStore({ filePath, [Symbol('admin')]: true }), /Unknown pause state option/);
+});

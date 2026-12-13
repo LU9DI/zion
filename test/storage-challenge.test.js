@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createStorageCommitment, createStorageChallenge, answerStorageChallenge, verifyStorageChallengeResponse } from '../src/storage-challenge.js';
+import { createStorageCommitment, createStorageChallenge, answerStorageChallenge, verifyStorageChallengeResponse, validStorageChallengeShape } from '../src/storage-challenge.js';
 
 test('proves sampled leaves against a Merkle commitment without transferring the full object', () => {
   const data=Buffer.alloc(19_321); for(let i=0;i<data.length;i++)data[i]=i%251;
@@ -36,5 +36,42 @@ test('rejects padded or truncated Merkle proofs at the exact tree depth', () => 
   assert.deepEqual(verifyStorageChallengeResponse({challenge,response:padded}),{ok:false,reason:'invalid-merkle-proof'});
   const truncated={...response,samples:[{...response.samples[0],proof:response.samples[0].proof.slice(1)}]};
   assert.deepEqual(verifyStorageChallengeResponse({challenge,response:truncated}),{ok:false,reason:'invalid-merkle-proof'});
+  assert.equal(verifyStorageChallengeResponse({challenge,response}).ok,true);
+});
+
+test('hidden extra fields refuse exact shape', () => {
+  const data=Buffer.alloc(1000,1), commitment=createStorageCommitment(data);
+  const challenge=createStorageChallenge({commitment});
+  assert.equal(validStorageChallengeShape(challenge),true);
+  const hidden=Object.defineProperty({...challenge},'extra',{value:1,enumerable:false});
+  assert.equal(validStorageChallengeShape(hidden),false);
+  assert.equal(validStorageChallengeShape({...challenge,[Symbol('extra')]:1}),false);
+  const hiddenCommitment=Object.defineProperty({...commitment},'extra',{value:1,enumerable:false});
+  assert.throws(()=>createStorageChallenge({commitment:hiddenCommitment}),/Invalid storage challenge/);
+});
+
+test('storage challenge refuses extra presented option fields fail-closed', () => {
+  const data=Buffer.alloc(1000,1);
+  for (const extra of [{extra:1},{[Symbol('extra')]:1}]) {
+    assert.throws(()=>createStorageCommitment(data,{leafSize:512,...extra}),/Unknown storage commitment option/);
+  }
+  const hiddenCommitmentOptions={leafSize:512};
+  Object.defineProperty(hiddenCommitmentOptions,'hidden',{value:1});
+  assert.throws(()=>createStorageCommitment(data,hiddenCommitmentOptions),/Unknown storage commitment option/);
+  const commitment=createStorageCommitment(data,{leafSize:512});
+  for (const extra of [{extra:1},{[Symbol('extra')]:1}]) {
+    assert.throws(()=>createStorageChallenge({commitment,...extra}),/Unknown storage challenge option/);
+  }
+  const hiddenChallengeOptions={commitment};
+  Object.defineProperty(hiddenChallengeOptions,'hidden',{value:1});
+  assert.throws(()=>createStorageChallenge(hiddenChallengeOptions),/Unknown storage challenge option/);
+  const challenge=createStorageChallenge({commitment});
+  const response=answerStorageChallenge(data,challenge);
+  for (const extra of [{extra:1},{[Symbol('extra')]:1}]) {
+    assert.deepEqual(verifyStorageChallengeResponse({challenge,response,...extra}),{ok:false,reason:'challenge-option-unknown'});
+  }
+  const hiddenVerifyOptions={challenge,response};
+  Object.defineProperty(hiddenVerifyOptions,'hidden',{value:1});
+  assert.deepEqual(verifyStorageChallengeResponse(hiddenVerifyOptions),{ok:false,reason:'challenge-option-unknown'});
   assert.equal(verifyStorageChallengeResponse({challenge,response}).ok,true);
 });

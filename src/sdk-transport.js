@@ -11,11 +11,18 @@ export function assertTransportAdapter(adapter) {
 
 /** Independent in-process nodes with isolated state and deterministic latency/drop injection. Not a network simulator. */
 export class LocalSandboxTransport {
-  constructor({latencyMs=0,latencyJitterMs=0,dropEvery=0,seed='zion-sandbox-v1',maxNodes=32}={}) {
+  constructor(options={}) {
+    const known=['latencyMs','latencyJitterMs','dropEvery','seed','maxNodes'];
+    if(!options||typeof options!=='object'||Array.isArray(options)||
+      Reflect.ownKeys(options).some(k=>!known.includes(k)))throw new TypeError('Unknown sandbox transport option');
+    const {latencyMs=0,latencyJitterMs=0,dropEvery=0,seed='zion-sandbox-v1',maxNodes=32}=options;
     if(![latencyMs,latencyJitterMs,dropEvery,maxNodes].every(Number.isSafeInteger)||latencyMs<0||latencyJitterMs<0||dropEvery<0||maxNodes<1||maxNodes>256||typeof seed!=='string'||seed.length>256)throw new TypeError('Invalid local sandbox configuration');
     this.latencyMs=latencyMs;this.latencyJitterMs=latencyJitterMs;this.dropEvery=dropEvery;this.seed=seed;this.maxNodes=maxNodes;this.sequence=0;this.nodes=new Map();this.closed=false;
   }
-  registerNode({nodeId,handler,state=new Map()}={}) {
+  registerNode(options={}) {
+    if(!options||typeof options!=='object'||Array.isArray(options)||
+      Reflect.ownKeys(options).some(k=>!['nodeId','handler','state'].includes(k)))throw new TypeError('Unknown sandbox node option');
+    const {nodeId,handler,state=new Map()}=options;
     if(this.closed)throw new Error('Sandbox transport is closed');
     if(typeof nodeId!=='string'||!ID.test(nodeId)||typeof handler!=='function'||!(state instanceof Map))throw new TypeError('Invalid sandbox node');
     if(this.nodes.has(nodeId)||this.nodes.size>=this.maxNodes)throw new Error('Duplicate node or sandbox node capacity reached');
@@ -40,7 +47,10 @@ export class LocalSandboxTransport {
 }
 
 /** All requests race, but only a caller-validated response can win. */
-export async function raceValidatedRequests({transport,peerIds,message,validate,signal}={}) {
+export async function raceValidatedRequests(options={}) {
+  if(!options||typeof options!=='object'||Array.isArray(options)||
+    Reflect.ownKeys(options).some(k=>!['transport','peerIds','message','validate','signal'].includes(k)))throw new TypeError('Unknown racing request option');
+  const {transport,peerIds,message,validate,signal}=options;
   assertTransportAdapter(transport);
   if(!Array.isArray(peerIds)||peerIds.length<1||peerIds.length>64||typeof validate!=='function')throw new TypeError('Invalid racing request configuration');
   const unique=[...new Set(peerIds)];
@@ -63,7 +73,10 @@ export async function raceValidatedRequests({transport,peerIds,message,validate,
 }
 
 /** No silent fallback: real P2P mode requires a real adapter supplied by the caller. */
-export function initZionSDK({mode='local-sandbox',transportAdapter,nodeCount=5,latencyMs=0,latencyJitterMs=0,dropEvery=0,seed='zion-sandbox-v1'}={}) {
+export function initZionSDK(options={}) {
+  if(!options||typeof options!=='object'||Array.isArray(options)||
+    Reflect.ownKeys(options).some(k=>!['mode','transportAdapter','nodeCount','latencyMs','latencyJitterMs','dropEvery','seed'].includes(k)))throw new TypeError('Unknown Zion SDK option');
+  const {mode='local-sandbox',transportAdapter,nodeCount=5,latencyMs=0,latencyJitterMs=0,dropEvery=0,seed='zion-sandbox-v1'}=options;
   if(mode==='p2p-net')return Object.freeze({mode,transport:assertTransportAdapter(transportAdapter),close:()=>transportAdapter.close?.()});
   if(mode!=='local-sandbox')throw new TypeError('Unsupported Zion SDK mode');
   if(!Number.isSafeInteger(nodeCount)||nodeCount<1||nodeCount>32)throw new RangeError('local-sandbox nodeCount must be 1..32');

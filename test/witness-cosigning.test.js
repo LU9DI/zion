@@ -204,3 +204,34 @@ test('quorum key with throwing getter is invalid input, not a crash', () => {
     /invalid quorum/);
   assert.equal(verifyCosigningQuorum(cp(8), [sig], [w.publicKey], 1), true);
 });
+
+test('quorum matches cosignatures within a larger verifier key set', () => {
+  // Witness rotation: verifier holds old+new keys, envelope carries
+  // only the cosignatures it collected; positional equality made
+  // such envelopes unverifiable.
+  const a = witness(), b = witness(), extra = witness();
+  const sigs = [a.cosign(cp(8), []), b.cosign(cp(8), [])];
+  const keys = [extra.publicKey, b.publicKey, a.publicKey];
+  assert.equal(verifyCosigningQuorum(cp(8), sigs, keys, 2), true);
+  assert.equal(verifyCosigningQuorum(cp(8), sigs, keys, 3), false);
+  // The same cosignature twice still counts once, extra keys or not.
+  assert.equal(
+    verifyCosigningQuorum(cp(8), [sigs[0], sigs[0]], keys, 2), false);
+});
+
+test('witness cosigner refuses extra presented option fields', () => {
+  const keys = generateKeyPairSync('ed25519');
+  const hidden = { ...keys }; Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...keys, bogus: 1 }, hidden, { ...keys, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new WitnessCosigner(options), /Unknown witness cosigner option/);
+  }
+});
+
+test('witness gate refuses extra presented option fields', () => {
+  const keys = generateKeyPairSync('ed25519');
+  const base = { ...keys, checkpointPath: '/tmp/zion-witness-gate-test-cp.json' };
+  const hidden = { ...base }; Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new WitnessGate(options), /Unknown witness gate option/);
+  }
+});

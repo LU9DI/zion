@@ -126,3 +126,16 @@ test('recovery scan is bounded and out-of-bounds envelopes fail over', async () 
   assert.equal(result.ok, true); assert.equal(result.sourceNodeId, p2.nodeId);
   assert.equal(result.attemptedPeers, 2);
 });
+
+test('replica recovery refuses extra presented option/request fields', async () => {
+  const base = { transport: {}, storageService: { identity: { nodeId: 'a'.repeat(64) } } };
+  for (const extra of [{ extra: 1 }, { [Symbol('x')]: 1 }]) {
+    assert.throws(() => new ReplicaRecoveryService({ ...base, ...extra }), /Unknown replica recovery option/);
+  }
+  const hidden = { ...base }; Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new ReplicaRecoveryService(hidden), /Unknown replica recovery option/);
+  const service = new ReplicaRecoveryService(base);
+  await assert.rejects(() => service.recover({ chunkId: 'b'.repeat(64), peers: [], extra: 1 }), /Unknown recovery request field/);
+  await assert.rejects(() => service.recover({ chunkId: 'b'.repeat(64), peers: [], [Symbol('x')]: 1 }), /Unknown recovery request field/);
+  assert.equal((await service.recover({ chunkId: 'b'.repeat(64), peers: [] })).ok, false);
+});

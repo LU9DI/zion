@@ -49,3 +49,21 @@ test('resume interval prevents immediate restart after a pause', () => {
   now += 4_000;
   assert.equal(c.evaluate(healthy()).enabled, true);
 });
+
+test('refuses extra presented option fields', () => {
+  const governor = new ResourceGovernor();
+  assert.throws(() => new AdaptiveResourceController({ governor, extra: 1 }), /Unknown adaptive controller option/);
+  const hidden = { governor }; Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new AdaptiveResourceController(hidden), /Unknown adaptive controller option/);
+  assert.throws(() => new AdaptiveResourceController({ governor, [Symbol('x')]: 1 }), /Unknown adaptive controller option/);
+});
+
+test('evaluation refuses extra presented telemetry fields even while paused', () => {
+  const c = new AdaptiveResourceController({ governor: new ResourceGovernor(), healthySamplesToResume: 1, minResumeIntervalMs: 0 });
+  assert.equal(c.evaluate(healthy()).enabled, true);
+  c.pause();
+  const hidden = healthy(); Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [healthy({ bogus: 1 }), hidden, healthy({ [Symbol('bogus')]: 1 })]) {
+    assert.throws(() => c.evaluate(options), /Unknown adaptive controller telemetry option/);
+  }
+});

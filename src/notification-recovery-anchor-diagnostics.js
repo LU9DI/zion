@@ -64,7 +64,11 @@ function inspectRegularText(path, maxBytes = MAX_DIAGNOSTIC_TEXT_BYTES) {
 }
 
 /** Read-only operational report. It never reclaims locks or deletes/rewrites evidence. */
-export function inspectPersistentAnchorState({ anchorPath, historyPath, publicKeyPath, trustPolicyPath, rotationHistoryPath, revocationHistoryPath, revocationAuthorityPublicKeyPath, freshnessWitnessPath, freshnessPublicKeyPath, freshnessQuorumManifestPath, freshnessChallengeResponsePath, freshnessChallengeNonce, expectedWitnessKeyId, minimumWitnessSequence = 1, freshnessMaxAgeMs = 300_000, requireFreshnessWitness = false, expectedSignerKeyId, now = Date.now(), maxAgeMs = Infinity } = {}) {
+export function inspectPersistentAnchorState(args = {}) {
+  const known = ['anchorPath', 'historyPath', 'publicKeyPath', 'trustPolicyPath', 'rotationHistoryPath', 'revocationHistoryPath', 'revocationAuthorityPublicKeyPath', 'freshnessWitnessPath', 'freshnessPublicKeyPath', 'freshnessQuorumManifestPath', 'freshnessChallengeResponsePath', 'freshnessChallengeNonce', 'expectedWitnessKeyId', 'minimumWitnessSequence', 'freshnessMaxAgeMs', 'requireFreshnessWitness', 'expectedSignerKeyId', 'now', 'maxAgeMs'];
+  if (!args || typeof args !== 'object' || Array.isArray(args) ||
+      Reflect.ownKeys(args).some(k => !known.includes(k))) throw new TypeError('Unknown anchor diagnostics option');
+  const { anchorPath, historyPath, publicKeyPath, trustPolicyPath, rotationHistoryPath, revocationHistoryPath, revocationAuthorityPublicKeyPath, freshnessWitnessPath, freshnessPublicKeyPath, freshnessQuorumManifestPath, freshnessChallengeResponsePath, freshnessChallengeNonce, expectedWitnessKeyId, minimumWitnessSequence = 1, freshnessMaxAgeMs = 300_000, requireFreshnessWitness = false, expectedSignerKeyId, now = Date.now(), maxAgeMs = Infinity } = args;
   if (typeof anchorPath !== 'string' || !anchorPath.trim()) throw new TypeError('anchorPath is required');
   const canonicalPath = resolve(anchorPath);
   const directory = dirname(canonicalPath);

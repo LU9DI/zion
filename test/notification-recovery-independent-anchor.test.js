@@ -56,3 +56,20 @@ test('detects modified externally stored checkpoint during verification', async 
   const verifier = new NotificationRecoveryIndependentAnchor({ adapter: tamperedAdapter, publicKey: ctx.keys.publicKey, expectedSignerKeyId: 'anchor', now: () => issuedAt });
   assert.deepEqual(await verifier.verifyLatest(), { valid: false, code: 'checkpoint-signature-invalid' });
 });
+
+test('refuses extra presented option fields fail-closed', async () => {
+  const ctx = setup();
+  const config = { adapter: ctx.adapter, publicKey: ctx.keys.publicKey, expectedSignerKeyId: 'anchor', now: () => issuedAt };
+  assert.throws(() => new NotificationRecoveryIndependentAnchor({ ...config, extra: 1 }), /Unknown independent anchor option/);
+  const hidden = { ...config };
+  Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new NotificationRecoveryIndependentAnchor(hidden), /Unknown independent anchor option/);
+  assert.throws(() => new NotificationRecoveryIndependentAnchor({ ...config, [Symbol('x')]: 1 }), /Unknown independent anchor option/);
+  const hiddenVerify = {};
+  Object.defineProperty(hiddenVerify, 'bogus', { value: 1 });
+  for (const options of [{ bogus: 1 }, hiddenVerify, { [Symbol('bogus')]: 1 }]) {
+    await assert.rejects(ctx.client.verifyLatest(options), /Unknown independent anchor verify option/);
+  }
+  assert.deepEqual(await ctx.client.verifyLatest({}), { valid: false, code: 'anchor-empty' });
+  assert.deepEqual(await ctx.client.verifyLatest(), { valid: false, code: 'anchor-empty' });
+});

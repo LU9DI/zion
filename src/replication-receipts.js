@@ -11,7 +11,7 @@ export function validateStoreRequest(request, { now = Date.now(), maxTtlMs = 10 
   expectedTargetNodeId, expectedChunkId, expectedBytes } = {}) {
   const fail = reason => ({ ok: false, reason });
   if (!request || typeof request !== 'object' || Array.isArray(request) ||
-      Object.keys(request).length !== STORE_REQUEST_KEYS.size || Object.keys(request).some(key => !STORE_REQUEST_KEYS.has(key))) return fail('invalid-request-fields');
+      Reflect.ownKeys(request).length !== STORE_REQUEST_KEYS.size || Reflect.ownKeys(request).some(key => !STORE_REQUEST_KEYS.has(key))) return fail('invalid-request-fields');
   if (request.type !== 'STORE_REQUEST' || !REQUEST_ID.test(request.requestId ?? '') || !SHA256_HEX.test(request.chunkId ?? '') ||
       !SHA256_HEX.test(request.targetNodeId ?? '')) return fail('invalid-request-identity');
   if (!Number.isSafeInteger(request.bytes) || request.bytes < 33 || request.bytes > 64 * 1024 * 1024) return fail('invalid-request-size');
@@ -58,7 +58,7 @@ export function verifyStoreReceipt(message, request) {
   const fail = reason => ({ ok: false, reason });
   const envelopeKeys = ['version', 'nodeId', 'timestamp', 'nonce', 'payload', 'publicKeyPem', 'signature'];
   if (!message || typeof message !== 'object' || Array.isArray(message) ||
-      Object.keys(message).length !== envelopeKeys.length || Object.keys(message).some(key => !envelopeKeys.includes(key))) {
+      Reflect.ownKeys(message).length !== envelopeKeys.length || Reflect.ownKeys(message).some(key => !envelopeKeys.includes(key))) {
     return fail('invalid-receipt-envelope');
   }
   // Historical receipts must remain independently verifiable after their original freshness
@@ -69,7 +69,7 @@ export function verifyStoreReceipt(message, request) {
   const payload = checked.payload;
   const keys = ['type', 'requestId', 'chunkId', 'storedBytes', 'storedAt'];
   if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
-      Object.keys(payload).length !== keys.length || Object.keys(payload).some(key => !keys.includes(key)) ||
+      Reflect.ownKeys(payload).length !== keys.length || Reflect.ownKeys(payload).some(key => !keys.includes(key)) ||
       payload.type !== 'STORE_RECEIPT' || !REQUEST_ID.test(payload.requestId ?? '') ||
       !SHA256_HEX.test(payload.chunkId ?? '') || !Number.isSafeInteger(payload.storedBytes) ||
       payload.storedBytes < 1 || !Number.isSafeInteger(payload.storedAt)) return fail('invalid-receipt');
@@ -91,7 +91,11 @@ export function verifyStoreReceipt(message, request) {
  * Callers must only issue receipts after local persistence and integrity verification.
  */
 export class ReplicaReceiptTracker {
-  constructor({ now = () => Date.now(), maxPending = 10_000, maxReceiptsPerChunk = 100, maxClockSkewMs = 120_000, maxTrackedChunks = 100_000 } = {}) {
+  constructor(options = {}) {
+    const known = ['now', 'maxPending', 'maxReceiptsPerChunk', 'maxClockSkewMs', 'maxTrackedChunks'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown receipt tracker option');
+    const { now = () => Date.now(), maxPending = 10_000, maxReceiptsPerChunk = 100, maxClockSkewMs = 120_000, maxTrackedChunks = 100_000 } = options;
     if (typeof now !== 'function' || !Number.isSafeInteger(maxPending) || maxPending < 1 || maxPending > 1_000_000 || !Number.isSafeInteger(maxReceiptsPerChunk) || maxReceiptsPerChunk < 1 || maxReceiptsPerChunk > 10_000 || !Number.isSafeInteger(maxClockSkewMs) || maxClockSkewMs < 0 || maxClockSkewMs > 24 * 60 * 60_000 || !Number.isSafeInteger(maxTrackedChunks) || maxTrackedChunks < 1 || maxTrackedChunks > 1_000_000) throw new RangeError('Invalid receipt tracker limits');
     this.now = now; this.maxPending = maxPending; this.maxReceiptsPerChunk = maxReceiptsPerChunk; this.maxClockSkewMs = maxClockSkewMs; this.maxTrackedChunks = maxTrackedChunks;
     this.pending = new Map(); this.receipts = new Map();
@@ -119,7 +123,7 @@ export class ReplicaReceiptTracker {
     // request window checks below bound storedAt instead.
     const receiptKeys = ['type', 'requestId', 'chunkId', 'storedBytes', 'storedAt'];
     if (!p || typeof p !== 'object' || Array.isArray(p) ||
-        Object.keys(p).length !== receiptKeys.length || Object.keys(p).some(key => !receiptKeys.includes(key)) ||
+        Reflect.ownKeys(p).length !== receiptKeys.length || Reflect.ownKeys(p).some(key => !receiptKeys.includes(key)) ||
         p.type !== 'STORE_RECEIPT' || !REQUEST_ID.test(p.requestId ?? '') || !SHA256_HEX.test(p.chunkId ?? '') ||
         !Number.isSafeInteger(p.storedBytes) || p.storedBytes < 33 || !Number.isSafeInteger(p.storedAt)) return { ok: false, reason: 'invalid-receipt' };
     const request = this.pending.get(p.requestId);

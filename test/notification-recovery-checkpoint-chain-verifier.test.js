@@ -69,3 +69,16 @@ test('rejects an oversized checkpoint history before verifying any signature', (
   const result = verifyNotificationRecoveryCheckpointChain({ checkpoints: Array(100_001).fill(null), publicKey: ctx.keys.publicKey, expectedSignerKeyId: 'anchor', now });
   assert.deepEqual(result, { valid: false, code: 'history-too-large', index: null, verifiedCount: 0 });
 });
+
+test('refuses extra presented checkpoint chain option fields fail-closed', () => {
+  const ctx = setup(); const first = ctx.make();
+  const base = { checkpoints: [first], publicKey: ctx.keys.publicKey, expectedSignerKeyId: 'anchor', now };
+  assert.equal(verifyNotificationRecoveryCheckpointChain(base).valid, true);
+  for (const extra of [{ extra: 1 }, { [Symbol('extra')]: 1 }]) {
+    assert.deepEqual(verifyNotificationRecoveryCheckpointChain({ ...base, ...extra }),
+      { valid: false, code: 'chain-option-unknown', index: null, verifiedCount: 0 });
+  }
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.equal(verifyNotificationRecoveryCheckpointChain(hidden).code, 'chain-option-unknown');
+});

@@ -54,3 +54,14 @@ test('validates configuration and bounds timeout', () => {
   assert.throws(() => api.create({}), /required/);
   assert.throws(() => api.create({ getAccessToken() {}, fetchImpl() {}, timeoutMs: 11000 }), /timeoutMs/);
 });
+
+test('settings client refuses extra presented option fields fail-closed', async () => {
+  const base = { getAccessToken: () => 't', fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, settings }) }) };
+  for (const extra of [{ extra: 1 }, { [Symbol('extra')]: 1 }]) {
+    assert.throws(() => loadClient().create({ ...base, ...extra }), /Unknown inactivity settings api client option/);
+  }
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => loadClient().create(hidden), /Unknown inactivity settings api client option/);
+  assert.equal((await loadClient().create(base).get()).ok, true);
+});

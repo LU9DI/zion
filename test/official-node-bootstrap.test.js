@@ -470,3 +470,16 @@ test('idle participation scheduler failure rolls back startup', async () => {
   assert.ok(events.includes('close'));
   assert.ok(events.includes('stopStorage'));
 });
+
+test('official node bootstrap refuses extra presented option fields', () => {
+  const guard = { verify() {}, checkHealthy() {}, assertHealthy() {},
+    addQuarantineListener() { return () => {}; }, status: { quarantined: false } };
+  const base = { integrityGuard: guard,
+    transport: { networkMode: 'official', listen() {}, close() {} },
+    startStorage: async () => {} };
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new OfficialNodeBootstrap(options), /Unknown official node bootstrap option/);
+  }
+});

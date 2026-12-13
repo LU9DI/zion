@@ -24,12 +24,15 @@ const emptyState = () => ({ version: 1, consumed: [], admissions: [] });
  * mechanism; multi-process deployments need a transactional shared store with uniqueness constraints.
  */
 export class PeerAdmissionController {
-  constructor({
-    trustedIssuerNodeIds, threshold = 2, maxActivePeers = 100,
-    maxAdmissionsPerIssuer = 5, minStorageHeadroomRatio = 0.1,
-    maxVouchers = 16, now = () => Date.now(), capacityProvider,
-    stateStore, maxRecords = MAX_RECORDS, rolloutPolicy = null,
-  } = {}) {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !['trustedIssuerNodeIds', 'threshold', 'maxActivePeers', 'maxAdmissionsPerIssuer', 'minStorageHeadroomRatio', 'maxVouchers', 'now', 'capacityProvider', 'stateStore', 'maxRecords', 'rolloutPolicy'].includes(k))) throw new TypeError('Unknown peer admission option');
+    const {
+      trustedIssuerNodeIds, threshold = 2, maxActivePeers = 100,
+      maxAdmissionsPerIssuer = 5, minStorageHeadroomRatio = 0.1,
+      maxVouchers = 16, now = () => Date.now(), capacityProvider,
+      stateStore, maxRecords = MAX_RECORDS, rolloutPolicy = null,
+    } = options;
     if (stateStore && stateStore.load?.constructor?.name === 'AsyncFunction') {
       throw Object.assign(new TypeError('Peer admission stateStore.load() must be synchronous'), { code: 'ZION_ADMISSION_ASYNC_STORE_UNSUPPORTED' });
     }
@@ -70,7 +73,10 @@ export class PeerAdmissionController {
     this.persistenceFailed = false;
   }
 
-  admit({ subjectNodeId, vouchers } = {}) {
+  admit(args = {}) {
+    if (!args || typeof args !== 'object' || Array.isArray(args) ||
+      Reflect.ownKeys(args).some(k => !['subjectNodeId', 'vouchers'].includes(k))) throw new TypeError('Unknown peer admission argument');
+    const { subjectNodeId, vouchers } = args;
     const operation = this.queue.then(() => this.#admit({ subjectNodeId, vouchers }));
     this.queue = operation.catch(() => {});
     return operation;
@@ -93,7 +99,7 @@ export class PeerAdmissionController {
       !Number.isSafeInteger(capacity.maxPeers) || capacity.maxPeers < 1 ||
       !Number.isFinite(capacity.storageHeadroomRatio) || capacity.storageHeadroomRatio < 0 ||
       capacity.storageHeadroomRatio > 1) return { ok: false, reason: 'capacity-unavailable' };
-    const rollout = this.rolloutPolicy?.evaluate(capacity);
+    const rollout = this.rolloutPolicy?.evaluate({ activePeers: capacity.activePeers });
     if (rollout && !rollout.allowed) return { ok: false, reason: rollout.reason };
     const rolloutCap = rollout?.stageCap ?? Number.MAX_SAFE_INTEGER;
     if (capacity.activePeers >= Math.min(capacity.maxPeers, this.maxActivePeers, rolloutCap)) {

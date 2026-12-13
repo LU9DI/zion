@@ -19,7 +19,7 @@ const HASH_RE = /^[a-f0-9]{64}$/;
 // signature of 64 bytes.
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 const MAX_REGISTRY_BYTES = 16 * 1024 * 1024;
 function readRegistryStateSync(registryPath) {
   let fd;

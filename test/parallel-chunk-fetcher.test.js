@@ -342,3 +342,12 @@ test('B4: fetchChunk bounds pending requests globally and per peer', async () =>
   await assert.rejects(second, error => error.name === 'AbortError');
   assert.equal(service.pendingGets.size, 0);
 });
+
+test('parallel fetch refuses extra presented option fields', async () => {
+  const base = { transport: { send() {} }, storageService: { fetchChunk() {} }, peers: [], chunks: [] };
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const args of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    await assert.rejects(fetchChunksParallel(args), /Unknown parallel fetch option/);
+  }
+});

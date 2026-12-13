@@ -4,7 +4,11 @@ const SHA256 = /^[a-f0-9]{64}$/;
 
 /** Attempts retrieval from known peers in order, verifying the content-addressed ciphertext each time. */
 export class ReplicaRecoveryService {
-  constructor({ transport, storageService, destinationStore = null, maxPeers = 32, requestTimeoutMs = 10_000 } = {}) {
+  constructor(options = {}) {
+    const known = ['transport', 'storageService', 'destinationStore', 'maxPeers', 'requestTimeoutMs'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown replica recovery option');
+    const { transport, storageService, destinationStore = null, maxPeers = 32, requestTimeoutMs = 10_000 } = options;
     if (!transport || !storageService || !Number.isSafeInteger(maxPeers) || maxPeers < 1 || maxPeers > 256 ||
       !Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 100 || requestTimeoutMs > 120_000) {
       throw new TypeError('Invalid replica recovery configuration');
@@ -13,7 +17,10 @@ export class ReplicaRecoveryService {
     this.maxPeers = maxPeers; this.requestTimeoutMs = requestTimeoutMs;
   }
 
-  async recover({ chunkId, peers } = {}) {
+  async recover(args = {}) {
+    if (!args || typeof args !== 'object' || Array.isArray(args) ||
+      Reflect.ownKeys(args).some(k => !['chunkId', 'peers'].includes(k))) throw new TypeError('Unknown recovery request field');
+    const { chunkId, peers } = args;
     if (!SHA256.test(chunkId ?? '') || !Array.isArray(peers)) throw new TypeError('Invalid recovery request');
     const seen = new Set(); const candidates = [];
     // Bound the scan itself: a peer list padded with invalid/duplicate

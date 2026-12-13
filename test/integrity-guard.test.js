@@ -162,3 +162,43 @@ test('strict conformance rejects signed unknown fields in manifest and entries',
   assert.equal((await guardFor(signCore({ version: 1, releaseVersion: '0.32.8', files: [{ ...entry, exec: true }] })).verify()).ok, false);
   assert.equal((await guardFor(signCore({ version: 1, releaseVersion: '0.32.8', files: [entry] })).verify()).ok, true);
 });
+
+test('integrity manifest rejects hidden extra manifest and file fields', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'zion-integrity-hidden-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bytes = Buffer.from('trusted release artifact');
+  await writeFile(path.join(root, 'main.js'), bytes);
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const pem = publicKey.export({ type: 'spki', format: 'pem' });
+  const base = signedManifest('0.32.8', [{ path: 'main.js', sha256: sha256(bytes) }], privateKey);
+  const hiddenManifest = { ...base, files: base.files.map(f => ({ ...f })) };
+  Object.defineProperty(hiddenManifest, 'hidden', { value: 1 });
+  const guard = new IntegrityGuard({ root, manifest: hiddenManifest, trustedPublicKey: pem, expectedReleaseVersion: '0.32.8', requiredPaths: ['main.js'] });
+  assert.equal((await guard.verify()).ok, false);
+  const hiddenFile = { ...base, files: base.files.map(f => ({ ...f })) };
+  Object.defineProperty(hiddenFile.files[0], Symbol('hidden'), { value: 1 });
+  const guard2 = new IntegrityGuard({ root, manifest: hiddenFile, trustedPublicKey: pem, expectedReleaseVersion: '0.32.8', requiredPaths: ['main.js'] });
+  assert.equal((await guard2.verify()).ok, false);
+  // Extra props on the files array itself are presented content the
+  // signature does not cover; enumerable, hidden, and symbol alike.
+  for (const attach of [
+    files => { files.extra = 'presented'; },
+    files => Object.defineProperty(files, 'hidden', { value: 1 }),
+    files => Object.defineProperty(files, Symbol('hidden'), { value: 1 }),
+  ]) {
+    const forged = { ...base, files: base.files.map(f => ({ ...f })) };
+    attach(forged.files);
+    const guard3 = new IntegrityGuard({ root, manifest: forged, trustedPublicKey: pem, expectedReleaseVersion: '0.32.8', requiredPaths: ['main.js'] });
+    assert.equal((await guard3.verify()).ok, false);
+  }
+});
+
+test('integrity guard refuses extra presented option fields', () => {
+  const { publicKey } = generateKeyPairSync('ed25519');
+  const base = { root: tmpdir(), manifest: {}, trustedPublicKey: publicKey.export({ type: 'spki', format: 'pem' }), expectedReleaseVersion: '0.32.8', requiredPaths: ['main.js'] };
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new IntegrityGuard(options), /Unknown integrity guard option/);
+  }
+});

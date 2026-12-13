@@ -1,6 +1,14 @@
 /** Bounded periodic refresh of local contribution evidence. No network input can trigger it. */
 export class ContributionAuditScheduler {
-  constructor({ storageService, fairSharePolicy, intervalMs = 5 * 60 * 1000, maxEntries = 10_000, batchSize = 128, checkpointPath = null, maxCheckpointBytes = null, onResult = null, adaptiveController = null, getTelemetry = null } = {}) {
+  constructor(options = {}) {
+    const known = ['storageService', 'fairSharePolicy', 'intervalMs', 'maxEntries',
+      'batchSize', 'checkpointPath', 'maxCheckpointBytes', 'onResult',
+      'adaptiveController', 'getTelemetry'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) {
+      throw new TypeError('Unknown contribution audit scheduler option');
+    }
+    const { storageService, fairSharePolicy, intervalMs = 5 * 60 * 1000, maxEntries = 10_000, batchSize = 128, checkpointPath = null, maxCheckpointBytes = null, onResult = null, adaptiveController = null, getTelemetry = null } = options;
     if (!storageService || typeof storageService.refreshVerifiedContribution !== 'function' ||
       !fairSharePolicy || typeof fairSharePolicy.revokeVerifiedContribution !== 'function' ||
       !Number.isSafeInteger(intervalMs) || intervalMs < 1_000 ||
@@ -98,7 +106,12 @@ export class ContributionAuditScheduler {
     return this.inFlight;
   }
 
-  start({ runImmediately = true } = {}) {
+  start(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => k !== 'runImmediately')) {
+      throw new TypeError('Unknown contribution audit scheduler start option');
+    }
+    const { runImmediately = true } = options;
     if (this.closed) throw new Error('Contribution audit scheduler is closed');
     if (this.timer) return false;
     this.timer = setInterval(() => { void this.runOnce(); }, this.intervalMs);

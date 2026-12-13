@@ -95,3 +95,11 @@ test('bounded read ceiling itself is capped', async () => {
   await assert.rejects(readBoundedFile('/nonexistent', Number.MAX_SAFE_INTEGER), TypeError);
   assert.throws(() => readBoundedFileSync('/nonexistent', MAX_BOUNDED_READ_BYTES + 1), TypeError);
 });
+
+test('bounded read refuses extra presented option fields', async () => {
+  const hidden = {}; Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ bogus: 1 }, hidden, { [Symbol('bogus')]: 1 }, null, []]) {
+    await assert.rejects(readBoundedFile('/nonexistent', 1, options), /Unknown bounded read option/);
+    assert.throws(() => readBoundedFileSync('/nonexistent', 1, options), /Unknown bounded read option/);
+  }
+});

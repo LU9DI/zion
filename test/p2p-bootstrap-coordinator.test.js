@@ -120,3 +120,18 @@ test('disconnects a peer when the dial adapter returns an unauthenticated connec
   assert.ok(disconnected.includes('peer-a'));
   assert.ok(disconnected.includes('peer-b'));
 });
+
+test('bootstrap coordinator refuses extra presented option fields', async () => {
+  const base = { bootstrapPeers: peers.slice(0, 2), dialPeer: async peer => ({ peerId: peer.peerId, authenticated: true }) };
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new P2PBootstrapCoordinator(options), /Unknown bootstrap coordinator option/);
+  }
+  const coordinator = new P2PBootstrapCoordinator(base);
+  await assert.rejects(coordinator.start({ bogus: 1 }), /Unknown bootstrap coordinator start option/);
+  const hiddenStart = {};
+  Object.defineProperty(hiddenStart, 'bogus', { value: 1 });
+  await assert.rejects(coordinator.start(hiddenStart), /Unknown bootstrap coordinator start option/);
+  await assert.rejects(coordinator.start({ [Symbol('bogus')]: 1 }), /Unknown bootstrap coordinator start option/);
+});

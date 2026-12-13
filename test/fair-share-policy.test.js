@@ -245,3 +245,27 @@ test('persistent peer abuse guard refuses to persist state its restart would rej
   const restarted = await new PersistentPeerAbuseGuard(root, { maxDailyBytesPerPeer: 100 }).init();
   assert.equal((await restarted.reserve(peer, 95)).reason, 'peer-daily-byte-limit');
 });
+
+test('fair-share and abuse guard constructors refuse extra presented config fields', () => {
+  const makers = [
+    options => new FairSharePolicy(options),
+    options => new PeerAbuseGuard(options),
+    options => new PersistentPeerAbuseGuard('/tmp/zion-fair-share-extra', options),
+  ];
+  for (const make of makers) {
+    assert.throws(() => make({ extra: 1 }), /configuration/);
+    const hidden = {}; Object.defineProperty(hidden, 'extra', { value: 1 });
+    assert.throws(() => make(hidden), /configuration/);
+    assert.throws(() => make({ [Symbol('extra')]: 1 }), /configuration/);
+    assert.doesNotThrow(() => make({}));
+  }
+});
+
+test('snapshot and reserve refuse extra presented option fields', () => {
+  const policy = new FairSharePolicy();
+  const hidden = {}; Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ bogus: 1 }, hidden, { [Symbol('bogus')]: 1 }, null, []]) {
+    assert.throws(() => policy.snapshot(options), /Unknown fair share snapshot option/);
+    assert.throws(() => policy.reserve(options), /Unknown fair share reserve option/);
+  }
+});

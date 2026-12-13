@@ -20,3 +20,22 @@ test('busy network reduces budgets and missing telemetry fails closed', () => {
 test('invalid policy fractions are rejected', () => {
   assert.throws(() => new AdaptiveBandwidthPolicy({ activeUploadFraction: 1.1 }), /activeUploadFraction/);
 });
+
+test('bandwidth policy constructor refuses extra presented option fields', () => {
+  assert.throws(() => new AdaptiveBandwidthPolicy({ admin: true }), /Unknown bandwidth policy option/);
+  const hidden = {};
+  Object.defineProperty(hidden, 'admin', { value: true });
+  assert.throws(() => new AdaptiveBandwidthPolicy(hidden), /Unknown bandwidth policy option/);
+  assert.throws(() => new AdaptiveBandwidthPolicy({ [Symbol('admin')]: true }), /Unknown bandwidth policy option/);
+});
+
+test('bandwidth evaluation refuses extra presented option fields', () => {
+  const policy = new AdaptiveBandwidthPolicy();
+  const base = { telemetryHealthy: true, userActive: false, networkBusy: 0, measuredUploadKiBps: 100, measuredDownloadKiBps: 100 };
+  assert.equal(policy.evaluate(base).enabled, true);
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => policy.evaluate(options), /Unknown bandwidth evaluation option/);
+  }
+});

@@ -5,7 +5,12 @@ import { readBoundedFileSync } from './bounded-file-read.js';
 
 /** Local durable owner-pause state. A corrupt/unreadable state fails closed. */
 export class PauseStateStore {
-  constructor({ filePath, now = () => Date.now() } = {}) {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => k !== 'filePath' && k !== 'now')) {
+      throw new TypeError('Unknown pause state option');
+    }
+    const { filePath, now = () => Date.now() } = options;
     if (typeof filePath !== 'string' || filePath.trim() === '') throw new TypeError('A pause state filePath is required');
     if (typeof now !== 'function') throw new TypeError('A pause state clock is required');
     this.filePath = resolve(filePath);

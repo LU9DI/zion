@@ -26,7 +26,10 @@ function validateRecords(records, label) {
  * is considered verified only when a non-empty receipt is supplied. Evidence is advisory:
  * this function reports it but never changes an outbox or triggers a resend.
  */
-export function buildNotificationRecoveryReconciliationReport({ beforeRecords, restoredRecords, providerEvidence = [] } = {}) {
+export function buildNotificationRecoveryReconciliationReport(options = {}) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+    Reflect.ownKeys(options).some(k => !['beforeRecords','restoredRecords','providerEvidence'].includes(k))) throw new TypeError('Unknown notification recovery reconciliation option');
+  const { beforeRecords, restoredRecords, providerEvidence = [] } = options;
   const before = validateRecords(beforeRecords, 'pre-recovery');
   const restored = validateRecords(restoredRecords, 'restored');
   if (!Array.isArray(providerEvidence) || providerEvidence.length > 10_000) throw new TypeError('Invalid provider evidence');

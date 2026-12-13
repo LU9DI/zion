@@ -137,3 +137,11 @@ test('serializes quota checks between actual Node.js processes', async () => {
     assert.ok(await store.sizeBytes() <= 140);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('crypto store refuses extra presented option fields', () => {
+  const hidden = {};
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ bogus: 1 }, hidden, { [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new EncryptedChunkStore('/tmp/x', randomBytes(32), options), /Unknown crypto store option/);
+  }
+});

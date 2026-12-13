@@ -18,7 +18,7 @@ const REGISTRATION_FIELDS = ['version', 'username', 'signingPublicKeyPem',
   'encryptionPublicKeyPem', 'createdAt', 'identityId', 'proof'];
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 function decodeCanonicalProof(value) {
   if (typeof value !== 'string' || value.length > MAX_PROOF_CHARS) return null;
   const decoded = Buffer.from(value, 'base64');
@@ -97,7 +97,11 @@ export class SocialIdentityDirectory {
   #loaded = false;
   #writeChain = Promise.resolve();
 
-  constructor({ filePath, now = () => Date.now(), maxProfiles = 100_000, maxFileBytes = 64 * 1024 * 1024 } = {}) {
+  constructor(options = {}) {
+    const known = ['filePath', 'now', 'maxProfiles', 'maxFileBytes'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown social identity directory option');
+    const { filePath, now = () => Date.now(), maxProfiles = 100_000, maxFileBytes = 64 * 1024 * 1024 } = options;
     if (typeof filePath !== 'string' || !filePath) throw new TypeError('filePath is required');
     if (typeof now !== 'function' || !Number.isSafeInteger(maxProfiles) || maxProfiles < 1 || maxProfiles > 1_000_000 || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1024 || maxFileBytes > 1024 * 1024 * 1024) throw new TypeError('invalid directory configuration');
     this.filePath = resolve(filePath);
@@ -154,7 +158,12 @@ export class SocialIdentityDirectory {
 
   async getById(id) { if (typeof id !== 'string' || id.length < 1 || id.length > 128) return null; await this.init(); const record = this.#records.get(id); return record ? publicProfile(record) : null; }
   async getByUsername(username) { if (typeof username !== 'string' || !USERNAME.test(username)) return null; await this.init(); const id = this.#usernames.get(username); return id ? publicProfile(this.#records.get(id)) : null; }
-  async list({ limit = 50, after = '' } = {}) {
+  async list(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => k !== 'limit' && k !== 'after')) {
+      throw new TypeError('Unknown social identity directory list option');
+    }
+    const { limit = 50, after = '' } = options;
     await this.init();
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new RangeError('limit must be between 1 and 100');
     if (typeof after !== 'string' || after.length > 128) throw new RangeError('after cursor must be a string of at most 128 characters');

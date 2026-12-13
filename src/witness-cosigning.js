@@ -91,7 +91,10 @@ export const checkpointBytes = (cp) => {
 
 export class WitnessCosigner {
   // last: previously persisted checkpoint {size, root} or null.
-  constructor({ privateKey, publicKey, last = null }) {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !['privateKey','publicKey','last'].includes(k))) throw new TypeError('Unknown witness cosigner option');
+    const { privateKey, publicKey, last = null } = options;
     if (!privateKey || !publicKey) throw new Error('witness keys required');
     this.privateKey = privateKey;
     this.publicKey = publicKey;
@@ -112,11 +115,10 @@ export class WitnessCosigner {
   }
 }
 
-export function verifyCosigningQuorum(cp, cosignatures, publicKeys, k) {
+export function countCosigningQuorum(cp, cosignatures, publicKeys) {
   checkCheckpoint(cp);
   if (!Array.isArray(cosignatures) || !Array.isArray(publicKeys) ||
-      cosignatures.length !== publicKeys.length ||
-      !Number.isSafeInteger(k) || k < 1 || k > publicKeys.length ||
+      cosignatures.length > 64 || publicKeys.length > 64 ||
       // A throwing type/export getter is invalid input, not a crash
       // with the attacker's error escaping the fail-closed check.
       publicKeys.some((key) => {
@@ -129,31 +131,45 @@ export function verifyCosigningQuorum(cp, cosignatures, publicKeys, k) {
   // Distinct keys only: one witness must not fill the quorum alone.
   const seen = new Set();
   let ok = 0;
-  cosignatures.forEach((sig, i) => {
-    // A key object whose export() throws is a non-counting
-    // cosignature, not a crash on attacker input.
-    // Only a real KeyObject counts, and its identity comes from the
-    // prototype export: an own-property export() returning fresh
-    // bytes per call let one witness fill the quorum alone.
-    if (!(publicKeys[i] instanceof KeyObject)) return;
-    let id;
-    try {
-      id = Object.getPrototypeOf(publicKeys[i]).export.call(
-        publicKeys[i], { type: 'spki', format: 'der' }).toString('hex');
-    } catch { return; }
-    if (seen.has(id)) return;
-    // A public key of the wrong type makes verify() throw; that is a
-    // non-counting cosignature, not a crash on attacker input.
-    // Mark the key seen only once it counts: an invalid first entry
-    // for a key must not shadow a valid later cosignature from it.
-    try {
-      if (sig && verify(null, checkpointBytes(cp), publicKeys[i], sig)) {
-        seen.add(id);
-        ok++;
-      }
-    } catch { /* invalid key/signature pair: does not count */ }
-  });
-  return ok >= k;
+  // The verifier's key set may be larger than the envelope: a
+  // deployment rotating witnesses holds old+new keys while an
+  // envelope carries only the cosignatures it collected. Match each
+  // cosignature to a distinct key instead of requiring positional
+  // equality, which made such envelopes unverifiable.
+  for (const sig of cosignatures) {
+    if (!sig) continue;
+    for (const key of publicKeys) {
+      // Only a real KeyObject counts, and its identity comes from
+      // the prototype export: an own-property export() returning
+      // fresh bytes per call let one witness fill the quorum alone.
+      if (!(key instanceof KeyObject)) continue;
+      let id;
+      try {
+        id = Object.getPrototypeOf(key).export.call(
+          key, { type: 'spki', format: 'der' }).toString('hex');
+      } catch { continue; }
+      if (seen.has(id)) continue;
+      // A public key of the wrong type makes verify() throw; that
+      // is a non-counting pair, not a crash on attacker input.
+      // Mark the key seen only once it counts: an invalid first
+      // entry for a key must not shadow a valid later cosignature.
+      try {
+        if (verify(null, checkpointBytes(cp), key, sig)) {
+          seen.add(id);
+          ok++;
+          break;
+        }
+      } catch { /* invalid key/signature pair: does not count */ }
+    }
+  }
+  return ok;
+}
+
+export function verifyCosigningQuorum(cp, cosignatures, publicKeys, k) {
+  if (!Number.isSafeInteger(k) || k < 1 ||
+      !Array.isArray(publicKeys) || k > publicKeys.length)
+    throw new Error('invalid quorum inputs');
+  return countCosigningQuorum(cp, cosignatures, publicKeys) >= k;
 }
 
 // Durable last-checkpoint persistence (opt-in). The witness anti-rollback
@@ -232,7 +248,10 @@ export function saveWitnessCheckpoint(path, cp) {
 // order: persist the new checkpoint BEFORE returning the cosignature,
 // so a crash cannot leave a cosigned checkpoint the witness forgot.
 export class WitnessGate {
-  constructor({ privateKey, publicKey, checkpointPath }) {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !['privateKey','publicKey','checkpointPath'].includes(k))) throw new TypeError('Unknown witness gate option');
+    const { privateKey, publicKey, checkpointPath } = options;
     if (!checkpointPath) throw new Error('checkpoint path required');
     this.checkpointPath = checkpointPath;
     this.cosigner = new WitnessCosigner({

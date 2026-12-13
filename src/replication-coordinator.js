@@ -6,8 +6,12 @@ const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
 
 /** Coordinates one bounded replication round. A receipt is an authenticated claim, not proof of continued availability. */
 export class ReplicationCoordinator {
-  constructor({ identity, transport, storageService, tracker = new ReplicaReceiptTracker(), requestTimeoutMs = 15_000,
-    maxChunkBytes = MAX_CHUNK_BYTES, fairSharePolicy = null, catalog = null, now = () => Date.now() } = {}) {
+  constructor(options = {}) {
+    const known = ['identity', 'transport', 'storageService', 'tracker', 'requestTimeoutMs', 'maxChunkBytes', 'fairSharePolicy', 'catalog', 'now'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown replication coordinator option');
+    const { identity, transport, storageService, tracker = new ReplicaReceiptTracker(), requestTimeoutMs = 15_000,
+      maxChunkBytes = MAX_CHUNK_BYTES, fairSharePolicy = null, catalog = null, now = () => Date.now() } = options;
     if (!identity?.nodeId || !transport || !storageService || !tracker || typeof now !== 'function' ||
       !Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 100 || requestTimeoutMs > 120_000 ||
       !Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 33) throw new TypeError('Invalid replication coordinator configuration');
@@ -41,7 +45,10 @@ export class ReplicationCoordinator {
     return { ok: false, reason: 'unsupported-coordinator-message' };
   }
 
-  async replicate({ envelope, peers, replicaCount = 3, excludedNodeIds = [], personalStoredBytes = 0 } = {}) {
+  async replicate(args = {}) {
+    if (!args || typeof args !== 'object' || Array.isArray(args) ||
+      Reflect.ownKeys(args).some(k => !['envelope', 'peers', 'replicaCount', 'excludedNodeIds', 'personalStoredBytes'].includes(k))) throw new TypeError('Unknown replication request field');
+    const { envelope, peers, replicaCount = 3, excludedNodeIds = [], personalStoredBytes = 0 } = args;
     if (!Buffer.isBuffer(envelope) || envelope.length < 33 || envelope.length > this.maxChunkBytes) throw new RangeError('Invalid encrypted chunk envelope');
     if (!Array.isArray(peers) || peers.length > 10_000 || !Array.isArray(excludedNodeIds) || excludedNodeIds.length > 10_000 ||
       !Number.isSafeInteger(replicaCount) || replicaCount < 1 || replicaCount > 100) throw new TypeError('Invalid replication request');
@@ -62,7 +69,8 @@ export class ReplicationCoordinator {
     if (this.catalog) {
       try {
         const catalogRecord = await this.catalog.recordReplication({
-          chunkId: result.chunkId, bytes: envelope.length, desiredReplicas: replicaCount, receipts: result.receipts
+          chunkId: result.chunkId, bytes: envelope.length, desiredReplicas: replicaCount,
+          receipts: result.receipts.map(r => ({ chunkId: r.chunkId, nodeId: r.nodeId, storedBytes: r.storedBytes, storedAt: r.storedAt, requestId: r.requestId }))
         });
         return Object.freeze({ ...result, catalogPersisted: true, catalogRecord });
       } catch (cause) {

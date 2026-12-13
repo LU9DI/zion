@@ -64,3 +64,15 @@ test('rejects malformed service settings without replacing active policy options
 test('rejects invalid bridge configuration', () => {
   assert.throws(() => new InactivityPolicySettingsBridge({}), /Invalid inactivity policy settings bridge/);
 });
+
+test('refuses extra presented option fields fail-closed', () => {
+  const p = policy();
+  const config = { ownerIdentityId: 'owner-1', getAccessToken: () => 'token',
+    settingsService: { getSettings: async () => ({ identityId: 'owner-1', settings }) }, policy: p.instance };
+  assert.throws(() => new InactivityPolicySettingsBridge({ ...config, extra: 1 }), /Unknown inactivity policy settings bridge option/);
+  const hidden = { ...config };
+  Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new InactivityPolicySettingsBridge(hidden), /Unknown inactivity policy settings bridge option/);
+  assert.throws(() => new InactivityPolicySettingsBridge({ ...config, [Symbol('x')]: 1 }), /Unknown inactivity policy settings bridge option/);
+  p.cleanup();
+});

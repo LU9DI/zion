@@ -160,3 +160,32 @@ test('inbox limits have ceilings and opaque envelope extras are bounded before s
   const ok = await f.inbox.enqueue({ ...envelope('ok', 'bob', 'alice', 20_000), salt: 'c2FsdA==', nonce: 'bm9uY2U=', tag: 'dGFn' });
   assert.equal(ok.accepted, true);
 });
+
+test('envelope hidden or symbol fields are refused, not silently dropped', async t => {
+  const f = await fixture({ now: () => 1_000, ttlMs: 10_000 });
+  t.after(() => rm(f.dir, { recursive: true, force: true }));
+  const hidden = envelope('hidden');
+  Object.defineProperty(hidden, 'extra', { value: 'x', enumerable: false });
+  await assert.rejects(f.inbox.enqueue(hidden), /hidden extra fields/);
+  const symbol = envelope('symbol');
+  symbol[Symbol('extra')] = 'x';
+  await assert.rejects(f.inbox.enqueue(symbol), /hidden extra fields/);
+  const nested = envelope('nested');
+  nested.meta = {};
+  Object.defineProperty(nested.meta, 'extra', { value: 'x', enumerable: false });
+  await assert.rejects(f.inbox.enqueue(nested), /hidden extra fields/);
+  const arrayExtra = envelope('array');
+  arrayExtra.tags = ['a'];
+  arrayExtra.tags.extra = 'x';
+  await assert.rejects(f.inbox.enqueue(arrayExtra), /hidden extra fields/);
+  assert.equal((await f.inbox.enqueue(envelope('clean'))).accepted, true);
+});
+
+test('social message inbox refuses extra presented option fields', () => {
+  const base = { filePath: '/tmp/inbox.json' };
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new SocialMessageInbox(options), /Unknown social message inbox option/);
+  }
+});

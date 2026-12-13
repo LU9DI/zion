@@ -100,3 +100,32 @@ test('rejects a checkpoint ceiling outside the audit inventory bounds', () => {
     }), /Invalid contribution audit scheduler configuration/);
   }
 });
+
+test('refuses extra presented option fields instead of silently dropping them', () => {
+  const base = () => ({
+    storageService: { refreshVerifiedContribution() {} },
+    fairSharePolicy: policy(), intervalMs: 1000,
+  });
+  assert.throws(() => new ContributionAuditScheduler({ ...base(), bogus: 1 }),
+    /Unknown contribution audit scheduler option/);
+  const hidden = base();
+  Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new ContributionAuditScheduler(hidden),
+    /Unknown contribution audit scheduler option/);
+  assert.throws(() => new ContributionAuditScheduler({ ...base(), [Symbol('s')]: 1 }),
+    /Unknown contribution audit scheduler option/);
+});
+
+test('start refuses extra presented option fields', () => {
+  const scheduler = new ContributionAuditScheduler({
+    storageService: { refreshVerifiedContribution() {} },
+    fairSharePolicy: policy(), intervalMs: 1000,
+  });
+  const hidden = { runImmediately: false };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ bogus: 1 }, hidden, { [Symbol('bogus')]: 1 }, null, []]) {
+    assert.throws(() => scheduler.start(options),
+      /Unknown contribution audit scheduler start option/);
+  }
+  scheduler.close();
+});

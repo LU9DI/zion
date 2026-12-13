@@ -17,6 +17,10 @@ export const DEFAULT_HARD_LIMITS = Object.freeze({
 });
 
 export function validateLimits(limits = {}) {
+  if (!limits || typeof limits !== 'object' || Array.isArray(limits) ||
+    Reflect.ownKeys(limits).some(k => !Object.hasOwn(DEFAULT_HARD_LIMITS, k))) {
+    throw new TypeError('Unknown hard limit');
+  }
   const merged = { ...DEFAULT_HARD_LIMITS, ...limits };
   const ranges = {
     maxCpuPercent: [0, 100], maxMemoryMiB: [0, 1_048_576],
@@ -36,7 +40,11 @@ export function validateLimits(limits = {}) {
 }
 
 export class ResourceGovernor {
-  constructor({ limits = {}, production = false, enforcementAdapter = null } = {}) {
+  constructor(options = {}) {
+    const known = ['limits', 'production', 'enforcementAdapter'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown resource governor option');
+    const { limits = {}, production = false, enforcementAdapter = null } = options;
     this.limits = validateLimits(limits);
     this.production = production;
     this.enforcementAdapter = enforcementAdapter;
@@ -49,6 +57,8 @@ export class ResourceGovernor {
    * Unknown/unhealthy telemetry fails closed.
    */
   evaluate(t = {}) {
+    if (!t || typeof t !== 'object' || Array.isArray(t) ||
+      Reflect.ownKeys(t).some(k => !['cpuPercent','memoryPressure','diskBusy','networkBusy','temperatureC','onBattery','userActive','telemetryHealthy'].includes(k))) throw new TypeError('Unknown resource governor telemetry option');
     const healthy = t.telemetryHealthy === true &&
       ['cpuPercent', 'memoryPressure', 'diskBusy', 'networkBusy', 'temperatureC']
         .every(k => Number.isFinite(t[k])) &&

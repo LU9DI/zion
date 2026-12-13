@@ -97,6 +97,13 @@ test('strict conformance rejects signed unknown fields and non-canonical encodin
   const extra = resign({ ...envelope, admin: true });
   assert.equal(verifySocialEnvelopeSignature(extra), false);
   assert.throws(() => decrypt(extra), /Invalid Zion social message envelope/);
+  const hidden = { ...envelope };
+  Object.defineProperty(hidden, 'admin', { value: true, enumerable: false });
+  assert.equal(verifySocialEnvelopeSignature(hidden), false);
+  assert.throws(() => decrypt(hidden), /Invalid Zion social message envelope/);
+  const symbol = { ...envelope, [Symbol('admin')]: true };
+  assert.equal(verifySocialEnvelopeSignature(symbol), false);
+  assert.throws(() => decrypt(symbol), /Invalid Zion social message envelope/);
   // Non-canonical base64 signature encodings of the same bytes.
   for (const signature of [
     `${envelope.signature.slice(0, 8)} \n${envelope.signature.slice(8)}`,
@@ -142,6 +149,12 @@ test('strict conformance rejects signed unknown fields and non-canonical encodin
   const ackExtra = { ...ackPayload, admin: true };
   ackExtra.signature = sign(null, Buffer.from(canonical(ackExtra)), recipient.signingPrivateKeyPem).toString('base64');
   assert.equal(verifySocialMessageAcknowledgement(ackExtra, ackOptions), false);
+  const ackHidden = { ...ack };
+  Object.defineProperty(ackHidden, 'admin', { value: true, enumerable: false });
+  assert.equal(verifySocialMessageAcknowledgement(ackHidden, ackOptions), false);
+  assert.equal(verifySocialMessageAcknowledgement(
+    { ...ack, [Symbol('admin')]: true }, ackOptions,
+  ), false);
   assert.equal(verifySocialMessageAcknowledgement(
     { ...ack, signature: `${ack.signature.slice(0, 8)} ${ack.signature.slice(8)}` }, ackOptions,
   ), false);
@@ -223,4 +236,35 @@ test('replay guard restore fails closed on malformed snapshots', () => {
   const used = make();
   used.accept({ senderId: 'alice', id: '1' });
   assert.throws(() => used.restore({ version: 1, entries: [] }), /empty guard/);
+});
+
+test('acknowledgement queueIds array with extra props is refused', () => {
+  const { recipient } = pair();
+  const ack = createSocialMessageAcknowledgement({
+    recipientId: 'bob', queueIds: ['a'.repeat(32)],
+    recipientSigningPrivateKeyPem: recipient.signingPrivateKeyPem,
+  });
+  const opts = { trustedRecipientSigningPublicKeyPem: recipient.signingPublicKeyPem };
+  assert.equal(verifySocialMessageAcknowledgement(ack, opts), true);
+  for (const mutate of [
+    q => { q.extra = 'x'; },
+    q => Object.defineProperty(q, 'hidden', { value: 1 }),
+    q => { q[Symbol('s')] = 1; },
+  ]) {
+    const queueIds = [...ack.queueIds]; mutate(queueIds);
+    assert.equal(verifySocialMessageAcknowledgement({ ...ack, queueIds }, opts), false);
+    assert.throws(() => createSocialMessageAcknowledgement({
+      recipientId: 'bob', queueIds,
+      recipientSigningPrivateKeyPem: recipient.signingPrivateKeyPem,
+    }), /queueIds/);
+  }
+});
+
+test('social replay guard refuses extra presented option fields', () => {
+  for (const extra of [{ extra: 1 }, { [Symbol('x')]: 1 }]) {
+    assert.throws(() => new SocialMessageReplayGuard(extra), /Unknown social replay guard option/);
+  }
+  const hidden = {}; Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new SocialMessageReplayGuard(hidden), /Unknown social replay guard option/);
+  assert.ok(new SocialMessageReplayGuard({ maxEntries: 5 }));
 });

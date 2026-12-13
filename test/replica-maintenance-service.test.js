@@ -110,3 +110,15 @@ test('official maintenance refuses operations if guard is already quarantined, w
   assert.equal(catalogReads, 0);
   assert.equal(peerCalls, 0);
 });
+
+test('replica maintenance refuses extra presented option/request fields', async () => {
+  const base = { catalog: {}, recoveryService: {}, coordinator: {} };
+  for (const extra of [{ extra: 1 }, { [Symbol('x')]: 1 }]) {
+    assert.throws(() => new ReplicaMaintenanceService({ ...base, ...extra }), /Unknown replica maintenance option/);
+  }
+  const hidden = { ...base }; Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new ReplicaMaintenanceService(hidden), /Unknown replica maintenance option/);
+  const service = new ReplicaMaintenanceService(base);
+  await assert.rejects(() => service.repairChunk({ chunkId: 'a'.repeat(64), peers: [], extra: 1 }), /Unknown repair request field/);
+  await assert.rejects(() => service.repairChunk({ chunkId: 'a'.repeat(64), peers: [], [Symbol('x')]: 1 }), /Unknown repair request field/);
+});

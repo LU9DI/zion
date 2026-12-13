@@ -42,6 +42,15 @@ async function readJson(req) {
   }
 }
 
+
+function exactOptions(options, known, label) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) {
+    throw new TypeError(`Unknown ${label} option`);
+  }
+  return options;
+}
+
 /**
  * HTTP transport for InactivitySettingsService. It binds to loopback by default.
  * Remote binding must only be enabled behind a TLS-terminating, trusted ingress.
@@ -49,8 +58,10 @@ async function readJson(req) {
  * request bodies are never used to select the settings owner.
  */
 export class InactivitySettingsHttpApi {
-  constructor({ service, host = '127.0.0.1', port = 0, allowRemoteBinding = false,
-    maxRequestsPerMinute = 60, now = () => Date.now() } = {}) {
+  constructor(options = {}) {
+    const { service, host = '127.0.0.1', port = 0, allowRemoteBinding = false,
+      maxRequestsPerMinute = 60, now = () => Date.now() } =
+      exactOptions(options, ['service', 'host', 'port', 'allowRemoteBinding', 'maxRequestsPerMinute', 'now'], 'inactivity settings http api');
     if (!service || typeof service.getSettings !== 'function' || typeof service.updateSettings !== 'function' || typeof service.resetSettings !== 'function') {
       throw new TypeError('service must implement getSettings, updateSettings, and resetSettings');
     }

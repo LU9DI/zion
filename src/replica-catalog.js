@@ -18,11 +18,21 @@ const MAX_FILE_BYTES = 64 * 1024 * 1024;
 // into every rewrite.
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+const subsetFields = (value, fields, required) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+  Reflect.ownKeys(value).every(k => fields.includes(k)) && required.every(f => Object.hasOwn(value, f));
+const exactArray = value => Array.isArray(value) &&
+  Reflect.ownKeys(value).every(k => k === 'length' || (typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k) && Number(k) < value.length));
 
 /** Durable local metadata catalog. Stored receipts are historical claims, not proof of current availability. */
 export class ReplicaCatalog {
-  constructor(root, { maxEntries = 100_000, lockTimeoutMs = 2_000, now = () => Date.now(), maxFileBytes = MAX_FILE_BYTES } = {}) {
+  constructor(root, options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !['maxEntries', 'lockTimeoutMs', 'now', 'maxFileBytes'].includes(k))) {
+      throw new TypeError('Unknown replica catalog option');
+    }
+    const { maxEntries = 100_000, lockTimeoutMs = 2_000, now = () => Date.now(), maxFileBytes = MAX_FILE_BYTES } = options;
     if (typeof root !== 'string' || !root || !Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 1_000_000 ||
       !Number.isSafeInteger(lockTimeoutMs) || lockTimeoutMs < 50 || lockTimeoutMs > 30_000 || typeof now !== 'function' ||
       !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1024 || maxFileBytes > MAX_FILE_BYTES) throw new TypeError('Invalid replica catalog configuration');
@@ -45,18 +55,25 @@ export class ReplicaCatalog {
     return item ? structuredClone(item) : null;
   }
 
-  async list({ limit = 1000 } = {}) {
+  async list(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => k !== 'limit')) {
+      throw new TypeError('Unknown replica catalog list option');
+    }
+    const { limit = 1000 } = options;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000) throw new RangeError('Invalid catalog list limit');
     const state = await this.#read();
     return Object.values(state.entries).slice(0, limit).map(item => structuredClone(item));
   }
 
-  async recordReplication({ chunkId, bytes, desiredReplicas = 3, receipts = [] } = {}) {
+  async recordReplication(args = {}) {
+    if (!subsetFields(args, ['chunkId', 'bytes', 'desiredReplicas', 'receipts'], ['chunkId', 'bytes'])) throw new TypeError('Invalid replication metadata');
+    const { chunkId, bytes, desiredReplicas = 3, receipts = [] } = args;
     this.#assertHash(chunkId);
-    if (!Number.isSafeInteger(bytes) || bytes < 33 || bytes > 64 * 1024 * 1024 || !Number.isSafeInteger(desiredReplicas) || desiredReplicas < 1 || desiredReplicas > 100 || !Array.isArray(receipts) || receipts.length > 100) throw new TypeError('Invalid replication metadata');
+    if (!Number.isSafeInteger(bytes) || bytes < 33 || bytes > 64 * 1024 * 1024 || !Number.isSafeInteger(desiredReplicas) || desiredReplicas < 1 || desiredReplicas > 100 || !exactArray(receipts) || receipts.length > 100) throw new TypeError('Invalid replication metadata');
     const unique = new Map();
     for (const receipt of receipts) {
-      if (!receipt || !NODE.test(receipt.nodeId ?? '') || receipt.chunkId !== chunkId || receipt.storedBytes !== bytes || !Number.isSafeInteger(receipt.storedAt) || receipt.storedAt < 0 || !(receipt.requestId === undefined || REQUEST_ID.test(receipt.requestId ?? ''))) throw new TypeError('Invalid replication receipt metadata');
+      if (!subsetFields(receipt, ['chunkId', 'nodeId', 'storedBytes', 'storedAt', 'requestId'], ['chunkId', 'nodeId', 'storedBytes', 'storedAt']) || !NODE.test(receipt.nodeId ?? '') || receipt.chunkId !== chunkId || receipt.storedBytes !== bytes || !Number.isSafeInteger(receipt.storedAt) || receipt.storedAt < 0 || !(receipt.requestId === undefined || REQUEST_ID.test(receipt.requestId ?? ''))) throw new TypeError('Invalid replication receipt metadata');
       if (unique.has(receipt.nodeId)) throw new Error('Duplicate node receipt');
       unique.set(receipt.nodeId, { nodeId: receipt.nodeId, storedBytes: receipt.storedBytes, storedAt: receipt.storedAt, requestId: receipt.requestId });
     }
@@ -76,12 +93,14 @@ export class ReplicaCatalog {
   }
 
   /** Store fresh availability observations separately from historical signed receipts. */
-  async recordAvailability({ chunkId, observations } = {}) {
+  async recordAvailability(args = {}) {
+    if (!exactFields(args, ['chunkId', 'observations'])) throw new TypeError('Invalid availability observations');
+    const { chunkId, observations } = args;
     this.#assertHash(chunkId);
-    if (!Array.isArray(observations) || observations.length > 100) throw new TypeError('Invalid availability observations');
+    if (!exactArray(observations) || observations.length > 100) throw new TypeError('Invalid availability observations');
     const unique = new Map();
     for (const item of observations) {
-      if (!item || !NODE.test(item.nodeId ?? '') || typeof item.available !== 'boolean' || !Number.isSafeInteger(item.checkedAt) ||
+      if (!exactFields(item, ['nodeId', 'available', 'checkedAt', 'reason']) || !NODE.test(item.nodeId ?? '') || typeof item.available !== 'boolean' || !Number.isSafeInteger(item.checkedAt) ||
         item.checkedAt < 0 || !['verified', 'unavailable-or-invalid', 'timeout', 'not-connected'].includes(item.reason)) throw new TypeError('Invalid availability observation');
       if (unique.has(item.nodeId)) throw new Error('Duplicate availability observation');
       unique.set(item.nodeId, { nodeId: item.nodeId, available: item.available, checkedAt: item.checkedAt, reason: item.reason });

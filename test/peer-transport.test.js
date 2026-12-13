@@ -1689,3 +1689,12 @@ test('allowlist revocation during an in-flight handshake fences authentication',
   assert.equal(socket.__zionSession?.authenticated ?? false, false);
   assert.equal(server.replayGuard.seen.size, 0, 'fenced handshake must not consume replay-cache capacity');
 });
+
+test('transport refuses extra presented option fields', () => {
+  const hidden = { identity: createNodeIdentity() };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ identity: createNodeIdentity(), bogus: 1 }, hidden,
+      { identity: createNodeIdentity(), [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new PeerTransport(options), /Unknown peer transport option/);
+  }
+});

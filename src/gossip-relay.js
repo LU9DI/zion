@@ -5,6 +5,15 @@ const DEFAULT_MAX_EVENTS = 10_000;
 const DEFAULT_MAX_TTL_MS = 10 * 60_000;
 const ALLOWED_TYPES = new Set(['peer-seen', 'peer-expired', 'chunk-available', 'chunk-unavailable']);
 const EVENT_FIELDS = new Set(['originId', 'type', 'createdAt', 'ttlMs', 'chunkId', 'peerId']);
+const KNOWN_OPTIONS = ['maxEvents', 'maxTtlMs', 'now'];
+const KNOWN_CREATE = ['identity', 'type', 'chunkId', 'peerId', 'ttlMs', 'hopsRemaining'];
+function exactSubset(value, known, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Reflect.ownKeys(value).some(k => !known.includes(k))) {
+    throw new TypeError(`Unknown ${label} option`);
+  }
+  return value;
+}
 // Strict v1 wire conformance (docs/PROTOCOL_IMMUTABILITY.md section 4:
 // Ed25519 origin signature, unknown fields rejected; section 6 vectors):
 // bounded origin PEM and canonical base64 signature, matching the peer
@@ -64,7 +73,7 @@ function validEvent(event) {
       (event.chunkId !== undefined && (typeof event.chunkId !== 'string' || !HASH.test(event.chunkId))) ||
       (event.peerId !== undefined && (typeof event.peerId !== 'string' || !HASH.test(event.peerId)))) return false;
   const expectedKeys = new Set([...EVENT_FIELDS, 'eventId', 'hopsRemaining', 'originPublicKeyPem', 'originSignature']);
-  if (Object.keys(event).some(key => !expectedKeys.has(key))) return false;
+  if (Reflect.ownKeys(event).some(key => !expectedKeys.has(key))) return false;
   const body = stableBody(event);
   return calculateEventId(body) === event.eventId && validateOriginSignature(event);
 }
@@ -76,7 +85,9 @@ function validEvent(event) {
  * and the referenced content.
  */
 export class GossipRelay {
-  constructor({ maxEvents = DEFAULT_MAX_EVENTS, maxTtlMs = DEFAULT_MAX_TTL_MS, now = () => Date.now() } = {}) {
+  constructor(options = {}) {
+    exactSubset(options, KNOWN_OPTIONS, 'gossip relay');
+    const { maxEvents = DEFAULT_MAX_EVENTS, maxTtlMs = DEFAULT_MAX_TTL_MS, now = () => Date.now() } = options;
     if (!Number.isSafeInteger(maxEvents) || maxEvents < 1 || maxEvents > 1_000_000) throw new RangeError('Invalid maxEvents');
     if (!Number.isSafeInteger(maxTtlMs) || maxTtlMs < 1 || maxTtlMs > DEFAULT_MAX_TTL_MS) throw new RangeError('Invalid maxTtlMs');
     if (typeof now !== 'function') throw new TypeError('now must be a function');
@@ -86,7 +97,9 @@ export class GossipRelay {
     this.seen = new Map();
   }
 
-  create({ identity, type, chunkId, peerId, ttlMs = 60_000, hopsRemaining = 8 } = {}) {
+  create(args = {}) {
+    exactSubset(args, KNOWN_CREATE, 'gossip create');
+    const { identity, type, chunkId, peerId, ttlMs = 60_000, hopsRemaining = 8 } = args;
     if (!identity?.privateKey || typeof identity.publicKeyPem !== 'string' || typeof identity.nodeId !== 'string' || !HASH.test(identity.nodeId)) {
       throw new TypeError('A valid origin node identity is required');
     }

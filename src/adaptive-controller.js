@@ -6,7 +6,13 @@ import { PauseStateStore } from './pause-state-store.js';
  * consecutive healthy samples. This reduces oscillation without delaying stops.
  */
 export class AdaptiveResourceController {
-  constructor({ governor, healthySamplesToResume = 3, minResumeIntervalMs = 5_000, now = () => Date.now(), pauseStatePath = null } = {}) {
+  constructor(options = {}) {
+    const known = ['governor', 'healthySamplesToResume', 'minResumeIntervalMs', 'now', 'pauseStatePath'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) {
+      throw new TypeError('Unknown adaptive controller option');
+    }
+    const { governor, healthySamplesToResume = 3, minResumeIntervalMs = 5_000, now = () => Date.now(), pauseStatePath = null } = options;
     if (!governor || typeof governor.evaluate !== 'function') throw new TypeError('A resource governor is required');
     if (!Number.isSafeInteger(healthySamplesToResume) || healthySamplesToResume < 1 || healthySamplesToResume > 100) {
       throw new RangeError('healthySamplesToResume must be an integer from 1 to 100');
@@ -39,6 +45,8 @@ export class AdaptiveResourceController {
   }
 
   evaluate(telemetry) {
+    if (telemetry !== undefined && (!telemetry || typeof telemetry !== 'object' || Array.isArray(telemetry) ||
+      Reflect.ownKeys(telemetry).some(k => !['cpuPercent','memoryPressure','diskBusy','networkBusy','temperatureC','onBattery','userActive','telemetryHealthy'].includes(k)))) throw new TypeError('Unknown adaptive controller telemetry option');
     if (this.operatorPaused) {
       this.healthyStreak = 0;
       this.current = Object.freeze({ enabled: false, factor: 0, cpuPercentBudget: 0,

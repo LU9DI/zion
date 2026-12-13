@@ -37,3 +37,35 @@ test('rejects malformed receipts and non-Ed25519 keys', () => {
   const { publicKey: rsaKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   assert.equal(verifyIt(receipt, rsaKey).code, 'authority-public-key-invalid');
 });
+
+test('rejects hidden extra receipt fields', () => {
+  const { publicKey, receipt } = setup();
+  const hidden = { ...receipt }; Object.defineProperty(hidden, 'extra', { value: 1, enumerable: false });
+  const symbol = { ...receipt, [Symbol('extra')]: 1 };
+  for (const r of [hidden, symbol]) {
+    const result = verifyIt(r, publicKey);
+    assert.equal(result.valid, false); assert.equal(result.code, 'receipt-malformed');
+  }
+});
+
+test('receipt creation refuses extra presented option fields', () => {
+  const { privateKey } = generateKeyPairSync('ed25519');
+  const base = { authorityId: 'a', sequence: 1, revision: 0, checkpointSha256: 'a'.repeat(64), issuedAt: 1000, privateKey };
+  assert.equal(typeof createExternalTrustAnchorReceipt(base).signature, 'string');
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => createExternalTrustAnchorReceipt(options), /Unknown external trust receipt option/);
+  }
+});
+
+test('receipt verification refuses extra presented option fields', () => {
+  const { publicKey, receipt } = setup();
+  const base = { receipt, publicKey, now: 15_000 };
+  assert.equal(verifyExternalTrustAnchorReceipt(base).valid, true);
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => verifyExternalTrustAnchorReceipt(options), /Unknown external trust receipt verification option/);
+  }
+});

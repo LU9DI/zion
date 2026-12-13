@@ -298,7 +298,12 @@ function recoverWitnessTemporariesUnlocked({ root, stagingDir, quarantineDir, au
 
 
 /** Cross-process serialized recovery. The lock is exclusive; a live lock fails closed. */
+const RECOVERY_OPTION_FIELDS = ['root', 'stagingDir', 'quarantineDir', 'auditPath', 'publisherKeys', 'isSessionValid', 'now', 'maxSessionAgeMs', 'replayLedgerPath', 'maxLedgerBytes'];
 export function recoverWitnessTemporaries(options = {}) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(key => !RECOVERY_OPTION_FIELDS.includes(key))) {
+    throw new Error('unknown witness recovery option');
+  }
   const { root } = options;
   if (!root) throw new Error('root is required');
   const dataRoot = resolve(root);

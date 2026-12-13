@@ -39,6 +39,9 @@ test('rejects invalid thresholds, unknown fields, and unsafe reduction percentag
   try {
     await assert.rejects(service.updateSettings('token-user-a', { ...custom, pauseWarningAtDays: 12 }), /outside allowed limits/);
     await assert.rejects(service.updateSettings('token-user-a', { ...custom, extra: true }), /Unknown inactivity setting/);
+    const hidden = { ...custom }; Object.defineProperty(hidden, 'extra', { value: true, enumerable: false });
+    await assert.rejects(service.updateSettings('token-user-a', hidden), /Unknown inactivity setting/);
+    await assert.rejects(service.updateSettings('token-user-a', { ...custom, [Symbol('extra')]: true }), /Unknown inactivity setting/);
     await assert.rejects(service.updateSettings('token-user-a', { ...custom, reductionPercent: 99 }), /outside allowed limits/);
     await assert.rejects(service.updateSettings('token-user-a', { ...custom, reduceAfterDays: 20 }), /outside allowed limits/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -86,4 +89,13 @@ test('refuses to persist state its restart would reject as corrupt', async () =>
     const updated = await restarted.updateSettings('token-user-a', { ...custom, reductionPercent: 25 });
     assert.equal(updated.settings.reductionPercent, 25);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('settings service refuses extra presented option fields', () => {
+  const base = { sessionAuthority: { authenticateToken: () => null }, statePath: join(tmpdir(), 'zion-settings-extra', 'settings.json') };
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new InactivitySettingsService(options), /Unknown inactivity settings service option/);
+  }
 });

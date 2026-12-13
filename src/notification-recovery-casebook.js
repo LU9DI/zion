@@ -23,7 +23,10 @@ function validateReport(report) {
 
 /** Local, append-only casebook for integrity-checked reconciliation reports. It does not retry delivery. */
 export class NotificationRecoveryCasebook {
-  constructor({ directory, maxEntries = MAX_ENTRIES } = {}) {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !['directory', 'maxEntries'].includes(k))) throw new TypeError('Unknown casebook option');
+    const { directory, maxEntries = MAX_ENTRIES } = options;
     if (typeof directory !== 'string' || !directory.trim()) throw new TypeError('Casebook directory is required');
     if (!Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_ENTRIES) throw new TypeError('Casebook maxEntries must be an integer from 1 to 100000');
     this.directory = resolve(directory);
@@ -41,7 +44,10 @@ export class NotificationRecoveryCasebook {
     } finally { directory.closeSync(); }
   }
 
-  save(report, { caseId = randomUUID() } = {}) {
+  save(report, options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => k !== 'caseId')) throw new TypeError('Unknown casebook save option');
+    const { caseId = randomUUID() } = options;
     if (typeof caseId !== 'string' || !/^[a-f0-9-]{36}$/i.test(caseId)) throw new TypeError('Invalid case ID');
     const reportJson = validateReport(report);
     const reportSha256 = digest(reportJson);

@@ -20,7 +20,7 @@ const RECORD_FIELDS = ['schemaVersion', 'decisionId', 'caseId', 'reportSha256', 
   'signature', 'decisionSha256'];
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 function decodeCanonicalSignature(value) {
   if (typeof value !== 'string' || value.length > 128) return null;
   const decoded = Buffer.from(value, 'base64');
@@ -41,7 +41,12 @@ function canonicalBody(record) {
 
 /** Ed25519-signed, append-only recovery decisions. Signatures authorize review decisions only; this class never executes delivery. */
 export class NotificationRecoverySignedDecisionStore {
-  constructor({ casebook, directory, trustedPublicKeys = {}, revokedKeyIds = [], trustRegistry = null, maxEntries = MAX_ENTRIES } = {}) {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !['casebook', 'directory', 'trustedPublicKeys', 'revokedKeyIds', 'trustRegistry', 'maxEntries'].includes(k))) {
+      throw new TypeError('Unknown signed decision store option');
+    }
+    const { casebook, directory, trustedPublicKeys = {}, revokedKeyIds = [], trustRegistry = null, maxEntries = MAX_ENTRIES } = options;
     if (!casebook || typeof casebook.read !== 'function') throw new TypeError('A casebook with read(caseId) is required');
     if (typeof directory !== 'string' || !directory.trim()) throw new TypeError('Decision directory is required');
     if (!Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_ENTRIES) throw new TypeError('Signed decision maxEntries must be an integer from 1 to 100000');

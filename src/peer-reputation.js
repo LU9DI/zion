@@ -6,7 +6,11 @@ const ID=/^[a-f0-9]{64}$/;
  * externally authenticated audit outcomes. It is a ranking signal, never proof of identity uniqueness.
  */
 export class PeerReputation {
-  constructor({ now=()=>Date.now(), maxEvents=100_000, receiptWeight=1, successWeight=2, failurePenalty=5, verifyAuditEvidence=async()=>false }={}) {
+  constructor(options={}) {
+    const known=['now','maxEvents','receiptWeight','successWeight','failurePenalty','verifyAuditEvidence'];
+    if(!options||typeof options!=='object'||Array.isArray(options)||
+      Reflect.ownKeys(options).some(k=>!known.includes(k)))throw new TypeError('Unknown reputation option');
+    const { now=()=>Date.now(), maxEvents=100_000, receiptWeight=1, successWeight=2, failurePenalty=5, verifyAuditEvidence=async()=>false }=options;
     if(typeof now!=='function'||typeof verifyAuditEvidence!=='function'||![maxEvents].every(n=>Number.isSafeInteger(n)&&n>0&&n<=1_000_000)||
       ![receiptWeight,successWeight,failurePenalty].every(n=>Number.isFinite(n)&&n>=0&&n<=100))throw new TypeError('Invalid reputation configuration');
     this.now=now;this.maxEvents=maxEvents;this.verifyAuditEvidence=verifyAuditEvidence;this.weights={receiptWeight,successWeight,failurePenalty};this.events=[];this.receiptEvidence=new Set();this.auditEvidence=new Set();

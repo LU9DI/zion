@@ -2,6 +2,14 @@ const HASH = /^[a-f0-9]{64}$/;
 const DEFAULT_MAX_PROVIDERS = 32;
 const DEFAULT_TIMEOUT_MS = 8_000;
 
+function exactOptions(options, known, label) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) {
+    throw new TypeError(`Unknown ${label} option`);
+  }
+  return options;
+}
+
 async function runWithTimeout(operation, timeoutMs, message, onTimeout = () => {}) {
   const controller = new AbortController();
   let timer;
@@ -25,7 +33,8 @@ async function runWithTimeout(operation, timeoutMs, message, onTimeout = () => {
  * construction injected avoids silently inventing a CID codec for chunk IDs.
  */
 export class Libp2pContentRoutingAdapter {
-  constructor({ contentRouting, cidForChunk } = {}) {
+  constructor(options = {}) {
+    const { contentRouting, cidForChunk } = exactOptions(options, ['contentRouting', 'cidForChunk'], 'DHT adapter');
     if (!contentRouting || typeof contentRouting.provide !== 'function' || typeof contentRouting.findProviders !== 'function') {
       throw new TypeError('contentRouting must implement provide() and findProviders()');
     }
@@ -35,6 +44,7 @@ export class Libp2pContentRoutingAdapter {
   }
 
   async provideChunk(chunkId, options = {}) {
+    exactOptions(options, ['signal'], 'DHT adapter call');
     this.#assertChunkId(chunkId);
     const cid = await this.cidForChunk(chunkId);
     if (!cid) throw new TypeError('cidForChunk returned no CID');
@@ -42,6 +52,7 @@ export class Libp2pContentRoutingAdapter {
   }
 
   findChunkProviders(chunkId, options = {}) {
+    exactOptions(options, ['signal'], 'DHT adapter call');
     this.#assertChunkId(chunkId);
     // Resolve the CID before returning the async iterator, so errors are
     // surfaced to the caller and are not hidden in an iterator implementation.
@@ -63,7 +74,8 @@ export class Libp2pContentRoutingAdapter {
  * must authenticate peers and verify downloaded ciphertext against chunkId.
  */
 export class DhtProviderDiscovery {
-  constructor({ routing, hasChunk, maxProviders = DEFAULT_MAX_PROVIDERS, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  constructor(options = {}) {
+    const { routing, hasChunk, maxProviders = DEFAULT_MAX_PROVIDERS, timeoutMs = DEFAULT_TIMEOUT_MS } = exactOptions(options, ['routing', 'hasChunk', 'maxProviders', 'timeoutMs'], 'DHT discovery');
     if (!routing || typeof routing.provideChunk !== 'function' || typeof routing.findChunkProviders !== 'function') {
       throw new TypeError('routing must implement provideChunk() and findChunkProviders()');
     }

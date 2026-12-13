@@ -11,14 +11,19 @@ const MAX_CHECKPOINTS = 100_000;
  * A single latest checkpoint cannot prove the omitted history; callers must supply the history
  * or a previously trusted checkpoint to establish the starting point.
  */
-export function verifyNotificationRecoveryCheckpointChain({
-  checkpoints,
-  publicKey,
-  expectedSignerKeyId,
-  now = Date.now(),
-  maxAgeMs = Infinity,
-  trustedCheckpoint,
-} = {}) {
+export function verifyNotificationRecoveryCheckpointChain(options = {}) {
+  const {
+    checkpoints,
+    publicKey,
+    expectedSignerKeyId,
+    now = Date.now(),
+    maxAgeMs = Infinity,
+    trustedCheckpoint,
+  } = options ?? {};
+  if (!options || typeof options !== 'object' ||
+      Reflect.ownKeys(options).some(k => !['checkpoints', 'publicKey', 'expectedSignerKeyId', 'now', 'maxAgeMs', 'trustedCheckpoint'].includes(k))) {
+    return { valid: false, code: 'chain-option-unknown', index: null, verifiedCount: 0 };
+  }
   if (!Array.isArray(checkpoints)) throw new TypeError('checkpoints must be an array');
   if (checkpoints.length > MAX_CHECKPOINTS) return { valid: false, code: 'history-too-large', index: null, verifiedCount: 0 };
   if (!publicKey) throw new TypeError('publicKey is required');

@@ -55,3 +55,12 @@ test('save rejects state that load or restart would reject as corrupt', t => {
   for (const state of invalid) assert.throws(() => store.save(state), TypeError);
   assert.deepEqual(store.load(), good);
 });
+
+test('audit state store refuses extra presented option fields', () => {
+  const hidden = {};
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ bogus: 1 }, hidden, { [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new FileStorageAuditStateStore('/tmp/zion-x', options),
+      /Unknown audit state store option/);
+  }
+});

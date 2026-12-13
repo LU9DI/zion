@@ -25,7 +25,7 @@ function validId(value) { return typeof value === 'string' && ID.test(value); }
 // canonical base64 signature of 64 bytes.
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 function decodeCanonicalSignature(value) {
   if (typeof value !== 'string' || value.length > 128) return null;
   const decoded = Buffer.from(value, 'base64');
@@ -88,8 +88,13 @@ export function signStorageAuditResponse({ response, peerIdentity } = {}) {
  * production deployments must persist/coordinate consumed IDs across restarts or replicas.
  */
 export class StorageAuditSessions {
-  constructor({ auditorIdentity, now = () => Date.now(), ttlMs = 60_000, maxPending = 10_000,
-    isTrustedPeer = () => true, stateStore = null } = {}) {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !['auditorIdentity', 'now', 'ttlMs', 'maxPending', 'isTrustedPeer', 'stateStore'].includes(k))) {
+      throw new TypeError('Unknown storage audit sessions option');
+    }
+    const { auditorIdentity, now = () => Date.now(), ttlMs = 60_000, maxPending = 10_000,
+      isTrustedPeer = () => true, stateStore = null } = options;
     if (!auditorIdentity?.privateKey || !validId(auditorIdentity.nodeId) ||
         nodeIdFromPublicKey(auditorIdentity.publicKeyPem) !== auditorIdentity.nodeId ||
         typeof now !== 'function' || !Number.isSafeInteger(ttlMs) || ttlMs < 1000 || ttlMs > 24*60*60_000 ||

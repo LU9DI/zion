@@ -32,3 +32,22 @@ test('rollout caps have ceilings, paused is zero, and stages are non-decreasing'
   assert.equal(equal.evaluate({ activePeers: 49 }).allowed, true);
   assert.equal(equal.evaluate({ activePeers: 50 }).allowed, false);
 });
+
+test('refuses extra presented constructor option fields', () => {
+  assert.throws(() => new AdmissionRolloutPolicy({ extra: 1 }), /Unknown admission rollout option/);
+  const hidden = {};
+  Object.defineProperty(hidden, 'extra', { value: 1 });
+  assert.throws(() => new AdmissionRolloutPolicy(hidden), /Unknown admission rollout option/);
+  assert.throws(() => new AdmissionRolloutPolicy({ [Symbol('x')]: 1 }), /Unknown admission rollout option/);
+});
+
+test('rollout evaluation refuses extra presented option fields', () => {
+  const policy = new AdmissionRolloutPolicy();
+  const base = { activePeers: 1 };
+  assert.equal(policy.evaluate(base).allowed, true);
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => policy.evaluate(options), /Unknown admission rollout evaluation option/);
+  }
+});

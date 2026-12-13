@@ -3,8 +3,14 @@
  * The host application must wire verified activity signals and real storage callbacks.
  */
 export class InactivityPolicyScheduler {
-  constructor({ policy, intervalMs = 60 * 60 * 1000, setIntervalFn = setInterval,
-    clearIntervalFn = clearInterval, onError = () => {} } = {}) {
+  constructor(options = {}) {
+    const known = ['policy', 'intervalMs', 'setIntervalFn', 'clearIntervalFn', 'onError'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) {
+      throw new TypeError('Unknown inactivity scheduler option');
+    }
+    const { policy, intervalMs = 60 * 60 * 1000, setIntervalFn = setInterval,
+      clearIntervalFn = clearInterval, onError = () => {} } = options;
     if (!policy || typeof policy.evaluate !== 'function' || typeof policy.markActivity !== 'function' ||
       !Number.isSafeInteger(intervalMs) || intervalMs < 1 || typeof setIntervalFn !== 'function' ||
       typeof clearIntervalFn !== 'function' || typeof onError !== 'function') {
@@ -21,7 +27,12 @@ export class InactivityPolicyScheduler {
     this.lastResult = null;
   }
 
-  start({ runImmediately = true } = {}) {
+  start(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => k !== 'runImmediately')) {
+      throw new TypeError('Unknown inactivity scheduler option');
+    }
+    const { runImmediately = true } = options;
     if (this.closed) throw new Error('Inactivity scheduler is stopped permanently');
     if (this.timer !== null) return false;
     this.timer = this.setIntervalFn(() => { void this.runOnce(); }, this.intervalMs);

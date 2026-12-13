@@ -14,9 +14,16 @@ function assertHash(value, name = 'sha256') {
 // Strict v1 wire conformance (docs/WHITEPAPER.md section 12;
 // AUDIT_CURRENT_ZION P2-17): closed field sets even when signed, Ed25519
 // keys only, bounded PEM, canonical base64 signature of 64 bytes.
+function exactSubset(value, known, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Reflect.ownKeys(value).some(k => !known.includes(k))) {
+    throw new TypeError(`Unknown ${label} option`);
+  }
+  return value;
+}
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 function ed25519PublicKey(pem) {
   if (typeof pem !== 'string' || pem.length > 512) return null;
   try {
@@ -51,7 +58,9 @@ function verifyObject(payload, signature, publicKeyPem) {
 }
 
 /** Local pre-encryption exact-hash screening. Never transmits the digest or content. This is NOT a ZKP. */
-export function screenContentHashLocally(content, { blacklistSha256 = [], maxBytes = 64 * 1024 * 1024 } = {}) {
+export function screenContentHashLocally(content, options = {}) {
+  exactSubset(options, ['blacklistSha256', 'maxBytes'], 'content screening');
+  const { blacklistSha256 = [], maxBytes = 64 * 1024 * 1024 } = options;
   if (!Array.isArray(blacklistSha256) || blacklistSha256.length > 100_000) {
     throw new TypeError('blacklistSha256 must be an array of at most 100000 SHA-256 digests');
   }
@@ -63,7 +72,9 @@ export function screenContentHashLocally(content, { blacklistSha256 = [], maxByt
   return { accepted: !blocked.has(digest), reason: blocked.has(digest) ? 'blacklisted-hash' : 'clear', sha256: digest, bytes: bytes.length, privacy: 'local-only-no-network-disclosure' };
 }
 
-export function createUploaderAttributionManifest({ cid, contentSha256, uploaderPublicKeyPem, createdAt = Date.now(), nonce, privateKeyPem }) {
+export function createUploaderAttributionManifest(args = {}) {
+  exactSubset(args, ['cid', 'contentSha256', 'uploaderPublicKeyPem', 'createdAt', 'nonce', 'privateKeyPem'], 'uploader manifest creation');
+  const { cid, contentSha256, uploaderPublicKeyPem, createdAt = Date.now(), nonce, privateKeyPem } = args;
   if (typeof cid !== 'string' || !cid.trim() || cid.length > 512) throw new TypeError('cid must be a non-empty string of at most 512 characters');
   assertHash(contentSha256, 'contentSha256');
   if (!ed25519PublicKey(uploaderPublicKeyPem)) throw new TypeError('uploaderPublicKeyPem must be an Ed25519 PEM public key');
@@ -73,7 +84,9 @@ export function createUploaderAttributionManifest({ cid, contentSha256, uploader
   return { ...payload, signature: signObject(payload, privateKeyPem, uploaderPublicKeyPem) };
 }
 
-export function verifyUploaderAttributionManifest(manifest, { expectedCid, now = Date.now(), maxAgeMs = 30 * 24 * 60 * 60_000 } = {}) {
+export function verifyUploaderAttributionManifest(manifest, options = {}) {
+  exactSubset(options, ['expectedCid', 'now', 'maxAgeMs'], 'uploader manifest verification');
+  const { expectedCid, now = Date.now(), maxAgeMs = 30 * 24 * 60 * 60_000 } = options;
   const fail = (reason) => ({ valid: false, reason });
   if (!exactFields(manifest, ['schemaVersion', 'cid', 'contentSha256', 'uploaderPublicKeyPem', 'createdAt', 'nonce', 'signature']) ||
       manifest.schemaVersion !== 1 || typeof manifest.cid !== 'string' || !manifest.cid.trim() || manifest.cid.length > 512) return fail('invalid-manifest');
@@ -94,7 +107,9 @@ export function verifyUploaderAttributionManifest(manifest, { expectedCid, now =
   return { valid: true, cid: manifest.cid, contentSha256: manifest.contentSha256, uploaderPublicKeyFingerprint: fingerprint, createdAt: manifest.createdAt };
 }
 
-export function createGatewayModerationDecision({ cid, action, caseId, authorityId, issuedAt = Date.now(), expiresAt, privateKeyPem }) {
+export function createGatewayModerationDecision(args = {}) {
+  exactSubset(args, ['cid', 'action', 'caseId', 'authorityId', 'issuedAt', 'expiresAt', 'privateKeyPem'], 'moderation decision creation');
+  const { cid, action, caseId, authorityId, issuedAt = Date.now(), expiresAt, privateKeyPem } = args;
   if (typeof cid !== 'string' || !cid.trim() || cid.length > 512) throw new TypeError('invalid cid');
   if (!['block', 'unblock'].includes(action)) throw new TypeError('action must be block or unblock');
   if (typeof caseId !== 'string' || !caseId.trim() || caseId.length > 256) throw new TypeError('invalid caseId');
@@ -104,7 +119,9 @@ export function createGatewayModerationDecision({ cid, action, caseId, authority
   return { ...payload, signature: signObject(payload, privateKeyPem) };
 }
 
-export function verifyGatewayModerationDecision(decision, { authorityPublicKeyPem, expectedAuthorityId, now = Date.now() } = {}) {
+export function verifyGatewayModerationDecision(decision, options = {}) {
+  exactSubset(options, ['authorityPublicKeyPem', 'expectedAuthorityId', 'now'], 'moderation decision verification');
+  const { authorityPublicKeyPem, expectedAuthorityId, now = Date.now() } = options;
   const fail = (reason) => ({ valid: false, reason });
   if (!exactFields(decision, ['schemaVersion', 'cid', 'action', 'caseId', 'authorityId', 'issuedAt', 'expiresAt', 'signature']) ||
       decision.schemaVersion !== 1 || !['block', 'unblock'].includes(decision.action) ||
@@ -124,7 +141,9 @@ export function verifyGatewayModerationDecision(decision, { authorityPublicKeyPe
 /** In-memory gateway pointer filter. Persistence/replication must be supplied by the host application. */
 export class GatewayModerationRegistry {
   #blocked = new Map();
-  constructor({ authorityPublicKeyPem, authorityId, now = () => Date.now() }) {
+  constructor(options = {}) {
+    exactSubset(options, ['authorityPublicKeyPem', 'authorityId', 'now'], 'gateway moderation registry');
+    const { authorityPublicKeyPem, authorityId, now = () => Date.now() } = options;
     if (!authorityPublicKeyPem || !authorityId || typeof now !== 'function') throw new TypeError('authority key, id and clock are required');
     this.authorityPublicKeyPem = authorityPublicKeyPem; this.authorityId = authorityId; this.now = now;
   }
@@ -147,7 +166,9 @@ export class GatewayModerationRegistry {
 export class UploadStakeLedger {
   #records = new Map();
   #bannedKeys = new Set();
-  hold({ uploadId, uploaderKeyFingerprint, amount }) {
+  hold(args = {}) {
+    exactSubset(args, ['uploadId', 'uploaderKeyFingerprint', 'amount'], 'stake hold');
+    const { uploadId, uploaderKeyFingerprint, amount } = args;
     if (typeof uploadId !== 'string' || !uploadId || typeof uploaderKeyFingerprint !== 'string' || !uploaderKeyFingerprint) throw new TypeError('uploadId and uploader fingerprint are required');
     if (!Number.isSafeInteger(amount) || amount <= 0) throw new TypeError('amount must be a positive integer in smallest accounting units');
     if (this.#records.has(uploadId)) throw new Error('duplicate-upload-id');
@@ -155,7 +176,9 @@ export class UploadStakeLedger {
     this.#records.set(uploadId, { uploadId, uploaderKeyFingerprint, amount, status: 'held', adjudicationId: null });
     return { ...this.#records.get(uploadId) };
   }
-  adjudicate({ uploadId, adjudicationId, outcome, authorized }) {
+  adjudicate(args = {}) {
+    exactSubset(args, ['uploadId', 'adjudicationId', 'outcome', 'authorized'], 'stake adjudicate');
+    const { uploadId, adjudicationId, outcome, authorized } = args;
     if (authorized !== true) throw new Error('authorized governance adjudication required');
     if (typeof adjudicationId !== 'string' || !adjudicationId) throw new TypeError('adjudicationId is required');
     if (!['release', 'slash-and-ban'].includes(outcome)) throw new TypeError('invalid outcome');

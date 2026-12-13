@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ResourceGovernor } from '../src/resource-governor.js';
+import { ResourceGovernor, validateLimits } from '../src/resource-governor.js';
 const healthy = extra => ({ telemetryHealthy: true, cpuPercent: 10, memoryPressure: 0.2, diskBusy: 0.1, networkBusy: 0.1, temperatureC: 40, onBattery: false, userActive: false, ...extra });
 
 test('healthy idle host receives no more than owner hard limits', () => {
@@ -70,4 +70,26 @@ test('resource pressure disables contribution when scaled memory or disk budget 
   assert.equal(decision.memoryMiBBudget, 0);
   assert.equal(decision.diskMiBBudget, 0);
   assert.equal(decision.enabled, false);
+});
+
+test('resource governor refuses extra presented option/limit fields', () => {
+  for (const extra of [{ extra: 1 }, { [Symbol('x')]: 1 }]) {
+    assert.throws(() => new ResourceGovernor(extra), /Unknown resource governor option/);
+    assert.throws(() => validateLimits(extra), /Unknown hard limit/);
+  }
+  const hidden = {}; Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new ResourceGovernor(hidden), /Unknown resource governor option/);
+  assert.throws(() => validateLimits(hidden), /Unknown hard limit/);
+  assert.ok(new ResourceGovernor({ limits: { maxCpuPercent: 2 } }));
+});
+
+test('resource governor evaluation refuses extra presented telemetry fields', () => {
+  const governor = new ResourceGovernor();
+  const base = healthy({});
+  assert.equal(governor.evaluate(base).enabled, true);
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => governor.evaluate(options), /Unknown resource governor telemetry option/);
+  }
 });

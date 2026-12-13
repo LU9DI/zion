@@ -24,6 +24,9 @@ test('registration proves control of signing key and derives stable identity fin
   assert.equal(verifySocialIdentityRegistration(profile), true);
   assert.equal(verifySocialIdentityRegistration({ ...profile, username: 'mallory' }), false);
   assert.equal(verifySocialIdentityRegistration({ ...profile, identityId: 'zion:00' }), false);
+  const hidden = { ...profile }; Object.defineProperty(hidden, 'extra', { value: true, enumerable: false });
+  assert.equal(verifySocialIdentityRegistration(hidden), false);
+  assert.equal(verifySocialIdentityRegistration({ ...profile, [Symbol('extra')]: true }), false);
 });
 
 test('directory registers profile, resolves by id and username, and omits private keys', async t => {
@@ -142,4 +145,21 @@ test('directory ceilings and oversized lookup inputs fail closed', async t => {
   assert.equal((await directory.getById(registration.identityId)).username, 'ceiling_user');
   assert.equal((await directory.getByUsername('ceiling_user')).identityId, registration.identityId);
   assert.equal((await directory.list({ after: '' })).length, 1);
+});
+
+test('social identity directory refuses extra presented option fields', async t => {
+  const base = { filePath: '/tmp/profiles.json' };
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new SocialIdentityDirectory(options), /Unknown social identity directory option/);
+  }
+  const { directory } = await fixture(t);
+  const hiddenList = { limit: 5 };
+  Object.defineProperty(hiddenList, 'bogus', { value: 1 });
+  for (const options of [{ limit: 5, bogus: 1 }, hiddenList, { limit: 5, [Symbol('bogus')]: 1 }]) {
+    await assert.rejects(directory.list(options), /Unknown social identity directory list option/);
+  }
+  assert.deepEqual(await directory.list({ limit: 5, after: '' }), []);
+  assert.deepEqual(await directory.list(), []);
 });

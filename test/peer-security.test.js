@@ -303,3 +303,35 @@ test('peer canonicalisation fails closed on deep, cyclic and oversized payloads'
   let ok = { v: 1 }; for (let i = 0; i < 32; i++) ok = { next: ok };
   assert.equal(verifyPeerMessage(signPeerMessage(id, ok, { now: 1000 }), { now: 1000 }).ok, true);
 });
+
+test('peer canonicalisation refuses hidden extra fields the signature would not cover', () => {
+  const id = createNodeIdentity();
+  const hidden = { a: 1 };
+  Object.defineProperty(hidden, 'extra', { value: 'x', enumerable: false });
+  assert.throws(() => signPeerMessage(id, hidden, { now: 1000 }), /Hidden extra fields/);
+  const sym = { a: 1, [Symbol('s')]: 'y' };
+  assert.throws(() => signPeerMessage(id, sym, { now: 1000 }), /Hidden extra fields/);
+  const arr = [1, 2]; arr.extra = 'z';
+  assert.throws(() => signPeerMessage(id, arr, { now: 1000 }), /Hidden extra fields/);
+  const nested = { inner: hidden };
+  assert.throws(() => signPeerMessage(id, nested, { now: 1000 }), /Hidden extra fields/);
+  // A forged message carrying a hidden field is a clean rejection.
+  const msg = signPeerMessage(id, { ok: true }, { now: 1000 });
+  const forgedPayload = { ok: true };
+  Object.defineProperty(forgedPayload, 'extra', { value: 1, enumerable: false });
+  assert.equal(verifyPeerMessage({ ...msg, payload: forgedPayload }, { now: 1000 }).ok, false);
+  // Plain payloads still sign and verify.
+  assert.equal(verifyPeerMessage(signPeerMessage(id, { a: [1, { b: 2 }] }, { now: 1000 }), { now: 1000 }).ok, true);
+});
+
+test('replay guard and rate limiter refuse extra presented option fields', () => {
+  for (const extra of [{ extra: 1 }, { [Symbol('x')]: 1 }]) {
+    assert.throws(() => new ReplayGuard(extra), /Unknown replay guard option/);
+    assert.throws(() => new PeerRateLimiter(extra), /Unknown rate limiter option/);
+  }
+  const hidden = {}; Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new ReplayGuard(hidden), /Unknown replay guard option/);
+  assert.throws(() => new PeerRateLimiter(hidden), /Unknown rate limiter option/);
+  assert.ok(new ReplayGuard({ ttlMs: 1000 }));
+  assert.ok(new PeerRateLimiter({ capacity: 5 }));
+});

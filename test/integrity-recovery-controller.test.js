@@ -70,3 +70,27 @@ test('rejects mismatched release metadata from provider', async () => {
   await assert.rejects(f.controller.stage({ releaseVersion, expectedDigest: digest }), /unexpected candidate/);
   assert.equal(f.controller.status.state, 'FAILED');
 });
+
+test('refuses extra presented option fields fail-closed', () => {
+  assert.throws(() => fixture({ extra: 1 }), /Unknown integrity recovery controller option/);
+  const guard = { status: { quarantined: true }, assertHealthy() {} };
+  const config = { integrityGuard: guard,
+    releaseProvider: { async fetchApprovedRelease() {} },
+    releaseVerifier: { async verifyStagedRelease() {} },
+    releaseInstaller: { async installVerifiedRelease() {} },
+    operatorAuthorizer: { async authorizeRecovery() {} },
+    nodeController: { async stopNetworkOperations() {}, async requireRestart() {} } };
+  const hidden = { ...config };
+  Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new IntegrityRecoveryController(hidden), /Unknown integrity recovery controller option/);
+  assert.throws(() => new IntegrityRecoveryController({ ...config, [Symbol('x')]: 1 }), /Unknown integrity recovery controller option/);
+});
+
+test('stage and approve refuse extra presented option fields', async () => {
+  const { controller } = fixture();
+  const hidden = {}; Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ bogus: 1 }, hidden, { [Symbol('bogus')]: 1 }, null, []]) {
+    await assert.rejects(controller.stage(options), /Unknown integrity recovery stage option/);
+    await assert.rejects(controller.approve(options), /Unknown integrity recovery approve option/);
+  }
+});

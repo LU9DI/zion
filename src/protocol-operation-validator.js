@@ -10,7 +10,7 @@ function canonicalBase64(value) {
 }
 const exactKeys = (value, keys) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+  Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 function validRequest(r, now, limits) {
   return exactKeys(r, ['type', 'requestId', 'chunkId', 'targetNodeId', 'bytes', 'createdAt', 'expiresAt']) &&
     r.type === 'STORE_REQUEST' && HEX32.test(r.requestId ?? '') && HEX64.test(r.chunkId ?? '') &&

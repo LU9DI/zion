@@ -172,3 +172,11 @@ test('social message node rejects non-JSON bodies and ambiguous query parameters
   });
   assert.equal(queryOnPost.status, 400);
 });
+
+test('social message node refuses extra presented option fields', () => {
+  const base = { filePath: '/tmp/zion-social-node-unused.json', bearerToken: token };
+  const hidden = { ...base }; Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new SocialMessageNode(options), /Unknown social message node option/);
+  }
+});

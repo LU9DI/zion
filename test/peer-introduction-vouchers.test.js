@@ -22,3 +22,14 @@ test('rejects tampering, wrong subject, expired vouchers, and untrusted issuer',
   assert.equal(check({ trustedIssuerNodeIds:[other.nodeId] }).ok,false);
   assert.equal(check({ vouchers:[{...v, expiresAt:1999}] }).ok,false);
 });
+
+test('rejects hidden extra voucher fields outside the signed shape', () => {
+  const issuer = createNodeIdentity(), subject = createNodeIdentity();
+  const base = createPeerIntroductionVoucher({ issuerIdentity:issuer, subjectNodeId:subject.nodeId, issuedAt:1000, expiresAt:5000, nonce:'d'.repeat(32) });
+  const check = v => verifyPeerIntroductionVouchers({ subjectNodeId:subject.nodeId, vouchers:[v], trustedIssuerNodeIds:[issuer.nodeId], threshold:1, now:2000 }).ok;
+  assert.equal(check({...base}), true);
+  const hidden = {...base}; Object.defineProperty(hidden, 'extra', { value:1, enumerable:false });
+  assert.equal(check(hidden), false);
+  const sym = {...base}; sym[Symbol('extra')] = 1;
+  assert.equal(check(sym), false);
+});

@@ -37,3 +37,12 @@ test('scheduler rejects queue overflow and closed sockets', async () => {
     await assert.rejects(scheduler.enqueue(socket, Buffer.from('x')), /not writable/);
   } finally { scheduler.close(); }
 });
+
+test('refuses extra presented constructor option fields', () => {
+  const base = { policy: new AdaptiveBandwidthPolicy(), getTelemetry: () => healthy };
+  assert.throws(() => new AdaptiveTransferScheduler({ ...base, extra: 1 }), /Unknown adaptive transfer scheduler option/);
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'extra', { value: 1 });
+  assert.throws(() => new AdaptiveTransferScheduler(hidden), /Unknown adaptive transfer scheduler option/);
+  assert.throws(() => new AdaptiveTransferScheduler({ ...base, [Symbol('x')]: 1 }), /Unknown adaptive transfer scheduler option/);
+});

@@ -215,5 +215,34 @@ test('session capacity ceilings and oversized identity ids fail closed', async (
     /invalid authentication challenge/);
   // The genuine challenge still proves and logs in.
   const proof = createSocialAuthenticationProof(challenge, f.aliceKeys.signingPrivateKeyPem);
-  assert.equal((await f.authority.createSession(proof)).identityId, f.alice.identityId);
+  assert.equal((await login(f.authority, f.alice, f.aliceKeys)).identityId, f.alice.identityId);
+});
+
+test('hidden or symbol extra fields on challenge and proof fail closed', async t => {
+  const f = await fixture(t);
+  const challenge = await f.authority.issueChallenge(f.alice.identityId);
+  const hiddenChallenge = { ...challenge };
+  Object.defineProperty(hiddenChallenge, 'evil', { value: 1, enumerable: false });
+  assert.throws(() => createSocialAuthenticationProof(hiddenChallenge, f.aliceKeys.signingPrivateKeyPem),
+    /invalid authentication challenge/);
+  const symbolChallenge = { ...challenge, [Symbol('evil')]: 1 };
+  assert.throws(() => createSocialAuthenticationProof(symbolChallenge, f.aliceKeys.signingPrivateKeyPem),
+    /invalid authentication challenge/);
+  const proof = createSocialAuthenticationProof(challenge, f.aliceKeys.signingPrivateKeyPem);
+  const hiddenProof = { ...proof };
+  Object.defineProperty(hiddenProof, 'evil', { value: 1, enumerable: false });
+  await assert.rejects(f.authority.createSession(hiddenProof), /invalid_or_expired_challenge/);
+  const symbolProof = { ...proof, [Symbol('evil')]: 1 };
+  await assert.rejects(f.authority.createSession(symbolProof), /invalid_or_expired_challenge/);
+  assert.equal((await login(f.authority, f.alice, f.aliceKeys)).identityId, f.alice.identityId);
+});
+
+test('social session authority refuses extra presented option fields', () => {
+  const base = { identityDirectory: { getById: async () => null } };
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new SocialSessionAuthority(options),
+      /Unknown social session authority option/);
+  }
 });

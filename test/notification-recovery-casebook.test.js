@@ -88,3 +88,14 @@ test('casebook refuses on write the entry that would cross the list record ceili
   assert.throws(() => new NotificationRecoveryCasebook({ directory, maxEntries: 0 }), TypeError);
   assert.throws(() => new NotificationRecoveryCasebook({ directory, maxEntries: 100_001 }), TypeError);
 });
+
+test('casebook refuses extra presented option/save fields', () => {
+  for (const extra of [{ extra: 1 }, { [Symbol('x')]: 1 }]) {
+    assert.throws(() => new NotificationRecoveryCasebook({ directory: '/tmp/casebook', ...extra }), /Unknown casebook option/);
+  }
+  const hidden = { directory: '/tmp/casebook' }; Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new NotificationRecoveryCasebook(hidden), /Unknown casebook option/);
+  const book = new NotificationRecoveryCasebook({ directory: '/tmp/casebook' });
+  assert.throws(() => book.save(report(), { extra: 1 }), /Unknown casebook save option/);
+  assert.throws(() => book.save(report(), { [Symbol('x')]: 1 }), /Unknown casebook save option/);
+});

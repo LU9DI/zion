@@ -3,7 +3,12 @@
   'use strict';
   const ROUTE = '/api/v1/settings/inactivity';
   const MAX_TIMEOUT_MS = 10000;
-  function create({ getAccessToken, fetchImpl, baseUrl = '', timeoutMs = 5000 } = {}) {
+  function create(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !['getAccessToken', 'fetchImpl', 'baseUrl', 'timeoutMs'].includes(k))) {
+      throw new TypeError('Unknown inactivity settings api client option');
+    }
+    const { getAccessToken, fetchImpl, baseUrl = '', timeoutMs = 5000 } = options;
     if (typeof getAccessToken !== 'function' || typeof fetchImpl !== 'function') throw new TypeError('getAccessToken and fetchImpl are required');
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > MAX_TIMEOUT_MS) throw new RangeError('timeoutMs must be between 100 and 10000');
     if (typeof baseUrl !== 'string' || baseUrl.length > 2048) throw new TypeError('baseUrl is invalid');

@@ -29,7 +29,11 @@ function validateInput(input) {
  * It is not a DHT consensus mechanism. The schema migration must be applied first.
  */
 export class PostgresPeerAdmissionStore {
-  constructor({ pool, maxTransactionRetries = 3 } = {}) {
+  constructor(options = {}) {
+    const known = ['pool', 'maxTransactionRetries'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown postgres peer admission store option');
+    const { pool, maxTransactionRetries = 3 } = options;
     if (!pool || typeof pool.connect !== 'function' ||
       !Number.isSafeInteger(maxTransactionRetries) ||
       maxTransactionRetries < 0 || maxTransactionRetries > 10) {

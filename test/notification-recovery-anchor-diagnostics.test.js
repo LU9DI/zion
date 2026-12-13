@@ -370,3 +370,14 @@ test('diagnostics refuses oversized checkpoint and lock files before parsing', (
   assert.equal(report.lock.state, 'malformed');
   assert.equal(report.lock.issue.code, 'FILE_TOO_LARGE');
 });
+
+test('diagnostics refuses extra presented option fields', () => {
+  const ctx = fixture();
+  const hidden = { anchorPath: ctx.anchorPath };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const args of [
+    { anchorPath: ctx.anchorPath, bogus: 1 },
+    hidden,
+    { anchorPath: ctx.anchorPath, [Symbol('bogus')]: 1 },
+  ]) assert.throws(() => inspectPersistentAnchorState(args), /Unknown anchor diagnostics option/);
+});

@@ -33,6 +33,11 @@ test('gossip rejects payload tampering, origin substitution and invalid hop meta
   assert.equal(relay.accept({ ...event, originId: otherIdentity.nodeId }).reason, 'invalid-event');
   assert.equal(relay.accept({ ...event, hopsRemaining: 99 }).reason, 'invalid-event');
   assert.equal(relay.accept({ ...event, unknown: true }).reason, 'invalid-event');
+  const hidden = { ...event };
+  Object.defineProperty(hidden, 'unknown', { value: true, enumerable: false });
+  assert.equal(relay.accept(hidden).reason, 'invalid-event');
+  const symbol = { ...event, [Symbol('unknown')]: true };
+  assert.equal(relay.accept(symbol).reason, 'invalid-event');
   assert.equal(relay.accept({ ...event, originSignature: Buffer.from('forged').toString('base64') }).reason, 'invalid-event');
 });
 
@@ -49,7 +54,23 @@ test('gossip fails closed on malformed fields and bounded-cache overflow', () =>
 
 test('gossip rejects invalid identity and malformed event creation arguments', () => {
   const relay = new GossipRelay({ now: () => 1000 });
-  assert.throws(() => relay.create({ originId: 'a'.repeat(64), type: 'peer-seen' }), /identity/);
+  assert.throws(() => relay.create({ originId: 'a'.repeat(64), type: 'peer-seen' }), /Unknown gossip create option/);
   assert.throws(() => relay.create({ identity: createNodeIdentity(), type: 'not-allowed' }), /Unsupported/);
   assert.throws(() => relay.create({ identity: createNodeIdentity(), type: 'peer-seen', hopsRemaining: 99 }), /TTL or hop/);
+});
+
+test('gossip refuses extra presented option fields', () => {
+  const hidden = { now: () => 1000 };
+  Object.defineProperty(hidden, 'bogus', { value: 1, enumerable: false });
+  for (const options of [{ bogus: 1 }, hidden, { [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new GossipRelay(options), /Unknown gossip relay option/);
+  }
+  const relay = new GossipRelay({ now: () => 1000 });
+  const identity = createNodeIdentity();
+  const hiddenArgs = { identity, type: 'peer-seen' };
+  Object.defineProperty(hiddenArgs, 'bogus', { value: 1, enumerable: false });
+  for (const args of [{ identity, type: 'peer-seen', bogus: 1 }, hiddenArgs,
+      { identity, type: 'peer-seen', [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => relay.create(args), /Unknown gossip create option/);
+  }
 });

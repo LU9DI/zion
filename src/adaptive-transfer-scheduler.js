@@ -4,7 +4,13 @@
  * processes or inbound traffic. Missing telemetry fails closed.
  */
 export class AdaptiveTransferScheduler {
-  constructor({ policy, getTelemetry, now = () => Date.now(), maxQueuedBytes = 4 * 1024 * 1024, minTickMs = 10 } = {}) {
+  constructor(options = {}) {
+    const known = ['policy', 'getTelemetry', 'now', 'maxQueuedBytes', 'minTickMs'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) {
+      throw new TypeError('Unknown adaptive transfer scheduler option');
+    }
+    const { policy, getTelemetry, now = () => Date.now(), maxQueuedBytes = 4 * 1024 * 1024, minTickMs = 10 } = options;
     if (!policy || typeof policy.evaluate !== 'function') throw new TypeError('A bandwidth policy is required');
     if (typeof getTelemetry !== 'function') throw new TypeError('getTelemetry must be a function');
     if (typeof now !== 'function') throw new TypeError('now must be a function');

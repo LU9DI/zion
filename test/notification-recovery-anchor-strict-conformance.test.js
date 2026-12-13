@@ -56,4 +56,7 @@ test('anchor family rejects unknown fields and non-canonical signatures', () => 
   const policy = createNotificationRecoveryAnchorTrustPolicy({ signerKeyId: 'k1', publicKey });
   assert.equal(validateNotificationRecoveryAnchorTrustPolicy(policy).valid, true);
   assert.equal(validateNotificationRecoveryAnchorTrustPolicy({ ...policy, admin: true }).valid, false);
+  const hidden = Object.defineProperty({ ...policy }, 'extra', { value: 1, enumerable: false });
+  assert.equal(validateNotificationRecoveryAnchorTrustPolicy(hidden).valid, false);
+  assert.equal(validateNotificationRecoveryAnchorTrustPolicy({ ...policy, [Symbol('extra')]: 1 }).valid, false);
 });

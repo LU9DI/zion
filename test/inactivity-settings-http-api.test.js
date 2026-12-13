@@ -85,3 +85,14 @@ test('rejects query parameters on the settings route', async () => {
     assert.equal((await request(ctx.base, '/api/v1/settings/inactivity?identityId=bob', { headers: auth('token-a') })).status, 400);
   } finally { await ctx.api.close(); rmSync(ctx.dir, { recursive: true, force: true }); }
 });
+
+test('refuses extra presented option fields', () => {
+  const base = () => ({ service: { getSettings() {}, updateSettings() {}, resetSettings() {} } });
+  const hidden = base();
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base(), bogus: 1 }, hidden,
+      { ...base(), [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new InactivitySettingsHttpApi(options),
+      /Unknown inactivity settings http api option/);
+  }
+});

@@ -32,9 +32,15 @@ function assertBoundedEnvelopeValue(value, depth = 0, budget = { nodes: 0, chars
     if (budget.chars > MAX_ENVELOPE_BYTES) throw new RangeError('encrypted envelope exceeds the maximum size');
     return;
   }
-  if (Array.isArray(value)) { for (const item of value) assertBoundedEnvelopeValue(item, depth + 1, budget); return; }
+  if (Array.isArray(value)) {
+    // Hidden/symbol fields would be silently dropped by JSON persistence:
+    // presented content must equal stored content, so refuse fail-closed.
+    if (Reflect.ownKeys(value).length !== value.length + 1) throw new TypeError('envelope hidden extra fields are forbidden');
+    for (const item of value) assertBoundedEnvelopeValue(item, depth + 1, budget); return;
+  }
   if (value && typeof value === 'object') {
     const keys = Object.keys(value);
+    if (Reflect.ownKeys(value).length !== keys.length) throw new TypeError('envelope hidden extra fields are forbidden');
     if (keys.length > 1024) throw new TypeError('envelope exceeds maximum field count');
     for (const key of keys) { budget.chars += key.length; assertBoundedEnvelopeValue(value[key], depth + 1, budget); }
   }
@@ -79,7 +85,11 @@ export class SocialMessageInbox {
   #recipientCounts = new Map();
   #envelopeKeys = new Set();
 
-  constructor({ filePath, now = () => Date.now(), ttlMs = DEFAULT_TTL_MS, maxMessages = 10_000, maxPerRecipient = 500, maxBytes = 64 * 1024 * 1024 } = {}) {
+  constructor(options = {}) {
+    const known = ['filePath', 'now', 'ttlMs', 'maxMessages', 'maxPerRecipient', 'maxBytes'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown social message inbox option');
+    const { filePath, now = () => Date.now(), ttlMs = DEFAULT_TTL_MS, maxMessages = 10_000, maxPerRecipient = 500, maxBytes = 64 * 1024 * 1024 } = options;
     if (typeof filePath !== 'string' || filePath.length === 0) throw new TypeError('filePath is required');
     if (typeof now !== 'function' || !Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 90 * 24 * 60 * 60 * 1000 || !Number.isSafeInteger(maxMessages) || maxMessages < 1 || maxMessages > 1_000_000 || !Number.isSafeInteger(maxPerRecipient) || maxPerRecipient < 1 || maxPerRecipient > 1_000_000 || !Number.isSafeInteger(maxBytes) || maxBytes < MAX_ENVELOPE_BYTES || maxBytes > 1024 * 1024 * 1024) throw new RangeError('invalid inbox limits');
     this.filePath = resolve(filePath);

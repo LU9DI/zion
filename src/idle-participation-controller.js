@@ -3,13 +3,25 @@
  * It never deletes storage. Hooks must stop new work and drain in-flight work
  * before disconnecting transports; actual runtime wiring remains the caller's job.
  */
+const KNOWN_OPTIONS = ['idleAfterMs', 'now', 'pauseParticipation', 'resumeParticipation'];
+const KNOWN_EVALUATE = ['telemetryHealthy', 'lastActivityAt', 'pendingOperations'];
+function exactSubset(value, known, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Reflect.ownKeys(value).some(k => !known.includes(k))) {
+    throw new TypeError(`Unknown ${label} option`);
+  }
+  return value;
+}
+
 export class IdleParticipationController {
-  constructor({
-    idleAfterMs = 30 * 60 * 1000,
-    now = () => Date.now(),
-    pauseParticipation,
-    resumeParticipation,
-  } = {}) {
+  constructor(options = {}) {
+    exactSubset(options, KNOWN_OPTIONS, 'idle participation');
+    const {
+      idleAfterMs = 30 * 60 * 1000,
+      now = () => Date.now(),
+      pauseParticipation,
+      resumeParticipation,
+    } = options;
     if (!Number.isSafeInteger(idleAfterMs) || idleAfterMs < 60_000 || idleAfterMs > 30 * 24 * 60 * 60 * 1000) {
       throw new RangeError('idleAfterMs must be between one minute and thirty days');
     }
@@ -30,7 +42,9 @@ export class IdleParticipationController {
     return Object.freeze({ state: this.state, reason: this.reason, idleAfterMs: this.idleAfterMs });
   }
 
-  evaluate({ telemetryHealthy, lastActivityAt, pendingOperations = 0 } = {}) {
+  evaluate(input = {}) {
+    exactSubset(input, KNOWN_EVALUATE, 'idle participation evaluate');
+    const { telemetryHealthy, lastActivityAt, pendingOperations = 0 } = input;
     const task = this.transition.then(async () => {
       const timestamp = this.now();
       const valid = telemetryHealthy === true && Number.isFinite(lastActivityAt) &&

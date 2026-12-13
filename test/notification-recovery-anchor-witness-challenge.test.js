@@ -40,3 +40,15 @@ test('challenge creation rejects excessive TTL and malformed head hash', () => {
   assert.throws(() => createNotificationRecoveryAnchorWitnessChallenge({ expectedHistoryHeadSha256: head, now: 1, ttlMs: 300_001 }), /Invalid witness challenge options/);
   assert.throws(() => createNotificationRecoveryAnchorWitnessChallenge({ expectedHistoryHeadSha256: 'bad', now: 1 }), /Invalid witness challenge options/);
 });
+
+test('rejects hidden extra challenge and response fields', () => {
+  const { keys, challenge, response } = fixture();
+  for (const key of ['smuggled', Symbol('smuggled')]) {
+    const badChallenge = { ...challenge };
+    Object.defineProperty(badChallenge, key, { value: 'x', enumerable: false });
+    assert.throws(() => createNotificationRecoveryAnchorWitnessChallengeResponse({ challenge: badChallenge, witnessId: 'remote-witness-1', witnessKeyId: 'remote-key-1', sequence: 19, issuedAt: 10_100, privateKey: keys.privateKey }), /Invalid witness challenge response fields/);
+    const badResponse = { ...response };
+    Object.defineProperty(badResponse, key, { value: 'x', enumerable: false });
+    assert.equal(verifyNotificationRecoveryAnchorWitnessChallengeResponse({ response: badResponse, publicKey: keys.publicKey, expectedNonce: challenge.nonce, expectedHistoryHeadSha256: head, now: 10_200 }).code, 'challenge-response-malformed');
+  }
+});

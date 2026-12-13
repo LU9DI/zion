@@ -146,3 +146,12 @@ test('Rust adapter rejects oversized stderr and kills the child', async () => {
   await assert.rejects(() => config(spawn).init(), error => error.code === 'SIDECAR_OUTPUT_LIMIT');
   assert.equal(killed, true);
 });
+
+test('Rust adapter refuses extra presented option fields', () => {
+  const base = { binaryPath: '/tmp/x', root: '/tmp/x', maxChunkBytes: 100, maxStorageBytes: 100 };
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new RustStorageAdapter(options), /Unknown rust storage adapter option/);
+  }
+});
