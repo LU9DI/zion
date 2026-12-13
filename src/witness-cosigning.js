@@ -14,8 +14,17 @@ const largestPow2Less = (n) => 1 << (31 - Math.clz32(n - 1));
 export const MAX_CHECKPOINT_SIZE = 2 ** 31 - 1;
 export const MAX_PROOF_NODES = 64;
 
-export const leafHash = (data) =>
-  H(Buffer.concat([Buffer.from([0]), Buffer.from(data)]));
+export const MAX_LEAF_BYTES = 1024 * 1024;
+export const leafHash = (data) => {
+  // Fail closed on coercible junk (number/array/object): Buffer.from
+  // would silently wrap/truncate it into a leaf nobody declared.
+  // Bounded too: an unbounded leaf is a hashing/memory DoS.
+  if (!(typeof data === 'string' || data instanceof Uint8Array) ||
+      data.length > MAX_LEAF_BYTES) throw new Error('invalid leaf data');
+  const bytes = typeof data === 'string' ? Buffer.from(data) : Buffer.from(data);
+  if (bytes.length > MAX_LEAF_BYTES) throw new Error('invalid leaf data');
+  return H(Buffer.concat([Buffer.from([0]), bytes]));
+};
 
 function checkCheckpoint(cp) {
   // Unknown fields reject: an extra key (e.g. a second root/size

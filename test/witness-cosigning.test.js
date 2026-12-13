@@ -566,3 +566,10 @@ test('quorum array getters cannot swap signatures after validation', () => {
     return reads++ < 1 ? sig : Buffer.alloc(64); } });
   assert.equal(verifyCosigningQuorum(cp(3), evil, [w.publicKey], 1), true);
 });
+
+test('leafHash rejects coercible junk and oversized leaves (opt-in)', () => {
+  for (const bad of [123, [256], {}, null, 'x'.repeat(1024 * 1024 + 1)])
+    assert.throws(() => leafHash(bad), /invalid leaf data/);
+  assert.equal(leafHash('leaf').length, 32);
+  assert.deepEqual(leafHash(Buffer.from('leaf')), leafHash('leaf'));
+});
