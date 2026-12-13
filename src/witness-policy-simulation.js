@@ -289,3 +289,29 @@ export function exactWitnessAbstention({ n = 13, k = 8, optIn = 1, malicious = 0
            pConflictingQuorums: pConflict,
            recommendable: pConflict < 0.01 && pQuorum > 0.90 };
 }
+
+// Operator-signed gossip (thresholds fixed BEFORE running, same as above:
+// conflict < 0.01, quorum > 0.90 at N=13,k=8,optIn=1,malicious=0.25).
+// Only a log-operator-signed checkpoint announcement can trigger
+// abstention (CT signed-tree-head model): a witness/outsider-signed fake
+// fork is uncorroborated and ignored, so the abstention attack of
+// exactWitnessAbstention no longer applies to witness attackers --
+// quorum under witness attack = honest quorum, conflict under operator
+// equivocation (both forks operator-signed, perfect gossip) still needs
+// malicious >= k. An operator-signed fake fork still abstains everyone
+// (quorum 0), but the pair of operator signatures is attributable
+// equivocation evidence; the operator could equally withhold the log.
+// Measured: quorum 0.9198 / conflict 0.0056 (pass); no-gossip conflict
+// at same point 0.3272, so operator-signed gossip is doing the work.
+export function exactWitnessOperatorGossip({ n = 13, k = 8, optIn = 1, malicious = 0.25,
+    attacker = 'witness' } = {}) {
+  if (!Number.isSafeInteger(n) || n < 2 || n > 64 || !Number.isSafeInteger(k) || k < 1 || k > n ||
+      !['witness', 'operator'].includes(attacker))
+    throw new Error('invalid simulation inputs');
+  checkRegime(optIn, malicious);
+  const pHonestQuorum = attacker === 'operator' ? 0
+    : binomTail(n, optIn * (1 - malicious), k);
+  const pConflictingQuorums = binomTail(n, optIn * malicious, k);
+  return { n, k, optIn, malicious, attacker, pHonestQuorum, pConflictingQuorums,
+           recommendable: pConflictingQuorums < 0.01 && pHonestQuorum > 0.90 };
+}

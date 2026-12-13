@@ -29,11 +29,15 @@ export function evaluateWitnessGossipConfig({ n, k, optIn = 1, malicious = 0.25,
            status: qualified ? 'qualified' : fragile ? 'fragile' : 'unqualified' };
 }
 
-// Signed fork announcement (domain-separated from cosignatures):
-// a witness gossips the checkpoint it was shown before cosigning.
+// Signed fork announcement (domain-separated from cosignatures).
+// Only the log OPERATOR's signature counts (CT signed-tree-head model):
+// witness/outsider-signed announcements are uncorroborated and never
+// trigger abstention, closing the 1-announcement abstention DoS measured
+// in PR #167/#168. Two conflicting operator announcements are
+// attributable equivocation evidence (verifyEquivocationEvidence).
 const announceBytes = (cp) => Buffer.from(
   `zion-witness-gossip-v1\n${cp.size}\n${Buffer.from(cp.root).toString('base64')}\n`);
-export function createForkAnnouncement(cosigner, checkpoint) {
+export function createForkAnnouncement(cosigner, checkpoint) { // signer = operator keypair holder
   if (!cosigner?.privateKey || !cosigner?.publicKey) throw new Error('witness keys required');
   return Object.freeze({ size: checkpoint.size, root: Buffer.from(checkpoint.root),
     publicKey: cosigner.publicKey,
@@ -47,21 +51,34 @@ function validAnnouncement(a) {
   } catch { return false; }
 }
 
+const keyId = (key) => { try {
+  return key.export({ type: 'spki', format: 'der' }).toString('base64'); } catch { return null; } };
+// Attributable proof the operator equivocated: two valid operator-signed
+// announcements, same size, different roots. Witness-signed pairs: false.
+export function verifyEquivocationEvidence(a, b, operatorPublicKey) {
+  const op = keyId(operatorPublicKey);
+  return !!op && validAnnouncement(a) && validAnnouncement(b) &&
+    keyId(a.publicKey) === op && keyId(b.publicKey) === op &&
+    a.size === b.size && !a.root.equals(b.root);
+}
+
 // One quorum round. witnesses: [{cosigner, optedIn}] (opt-outs never
 // cosign); announcements: gossip received before cosigning. A witness
 // abstains if any valid announcement conflicts (same size, other root,
 // or larger size it cannot extend); invalid announcements are ignored
 // (counted, never trusted). Returns measured counts, not a claim.
 export function runWitnessQuorumRound({ checkpoint, proof = [], witnesses, announcements = [],
-    config, allowFragile = false } = {}) {
+    config, allowFragile = false, operatorPublicKey } = {}) {
   if (!Array.isArray(witnesses) || !witnesses.length || witnesses.length > 64 ||
-      !Array.isArray(announcements) || announcements.length > 4096)
+      !Array.isArray(announcements) || announcements.length > 4096 || !keyId(operatorPublicKey))
     throw new Error('invalid round inputs');
   const guard = evaluateWitnessGossipConfig({ n: witnesses.length, ...config });
   if (!guard.qualified && !allowFragile)
     return { status: 'refused-by-guard', guard, cosignatures: [], abstentions: 0, optedOut: 0, invalidAnnouncements: 0 };
   const valid = announcements.filter(validAnnouncement);
-  const conflict = valid.some((a) => a.size === checkpoint.size && !a.root.equals(checkpoint.root));
+  const op = keyId(operatorPublicKey);
+  const operatorSigned = valid.filter((a) => keyId(a.publicKey) === op);
+  const conflict = operatorSigned.some((a) => a.size === checkpoint.size && !a.root.equals(checkpoint.root));
   const cosignatures = []; let abstentions = 0, optedOut = 0;
   for (const w of witnesses) {
     if (!w.optedIn) { optedOut++; continue; }
@@ -73,5 +90,6 @@ export function runWitnessQuorumRound({ checkpoint, proof = [], witnesses, annou
     witnesses.filter((w) => w.optedIn).map((w) => w.cosigner.publicKey));
   return { status: count >= guard.k ? 'quorum' : conflict ? 'abstained-split' : 'no-quorum',
            guard, cosignatures, count, abstentions, optedOut,
-           invalidAnnouncements: announcements.length - valid.length };
+           invalidAnnouncements: announcements.length - valid.length,
+           uncorroboratedAnnouncements: valid.length - operatorSigned.length };
 }
