@@ -29,12 +29,14 @@ function readHistory(path) {
 
 const historyPath = process.argv[2];
 let ttlMs = 30_000;
+let ttlSeen = false;
 if (!historyPath) {
   console.error('Usage: node scripts/create-witness-challenge.js <history.json> [--ttl-ms <1..300000>]');
   process.exitCode = 2;
 } else {
   for (let i = 3; i < process.argv.length; i += 1) {
-    if (process.argv[i] !== '--ttl-ms' || !/^\d+$/.test(process.argv[i + 1] || '')) { console.error(`Unknown or invalid option: ${process.argv[i]}`); process.exitCode = 2; break; }
+    if (ttlSeen || process.argv[i] !== '--ttl-ms' || !/^\d+$/.test(process.argv[i + 1] || '')) { console.error(`Unknown or invalid option: ${process.argv[i]}`); process.exitCode = 2; break; }
+    ttlSeen = true;
     ttlMs = Number(process.argv[++i]);
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 300_000) { console.error('ttl-ms must be an integer from 1 to 300000'); process.exitCode = 2; break; }
   }
