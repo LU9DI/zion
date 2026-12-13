@@ -13,6 +13,7 @@ const nodeHash = (l, r) => H(Buffer.concat([Buffer.from([1]), l, r]));
 const largestPow2Less = (n) => 1 << (31 - Math.clz32(n - 1));
 export const MAX_CHECKPOINT_SIZE = 2 ** 31 - 1;
 export const MAX_PROOF_NODES = 64;
+export const MAX_LEAVES = 2 ** 20;
 
 export const MAX_LEAF_BYTES = 1024 * 1024;
 export const leafHash = (data) => {
@@ -53,7 +54,9 @@ function checkProof(proof) {
 }
 
 function checkLeaves(leaves) {
-  if (!Array.isArray(leaves) || leaves.length > MAX_CHECKPOINT_SIZE)
+  // Tree building is O(n) memory/recursion: cap leaves well below the
+  // checkpoint-size ceiling so a huge array cannot DoS the witness.
+  if (!Array.isArray(leaves) || leaves.length > MAX_LEAVES)
     throw new Error('invalid leaves');
   // Snapshot each element exactly once: a getter swapping a leaf
   // after validation must not change the tree that was checked.

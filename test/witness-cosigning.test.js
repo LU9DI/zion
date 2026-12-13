@@ -573,3 +573,10 @@ test('leafHash rejects coercible junk and oversized leaves (opt-in)', () => {
   assert.equal(leafHash('leaf').length, 32);
   assert.deepEqual(leafHash(Buffer.from('leaf')), leafHash('leaf'));
 });
+
+test('merkleRoot/consistencyProof reject oversized leaf arrays (opt-in)', () => {
+  const huge = new Array(2 ** 20 + 1);
+  assert.throws(() => merkleRoot(huge), /invalid leaves/);
+  assert.throws(() => consistencyProof(1, huge), /invalid leaves/);
+  assert.equal(merkleRoot(leaves.slice(0, 4)).length, 32);
+});
