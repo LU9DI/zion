@@ -36,3 +36,91 @@ export function witnessPolicyTable(regimes = [
   return regimes.flatMap((r) => [2, 3, 5, 9].filter((k) => k <= r.n)
     .map((k) => simulateWitnessPolicy({ ...r, k })));
 }
+
+// Exact frontier (pre-registered: same thresholds as above, conflict < 0.01
+// and honest quorum > 0.90; witness stays opt-in, quorum policy is Lucas's
+// decision, no default change). Closed form replaces Monte Carlo noise near
+// the thresholds: H ~ Bin(n, optIn*(1-malicious)); conflict needs
+// bad + min(honestA, honestB) >= k, summed exactly over (bad, honest).
+// Impossibility for malicious >= 1/3, all n/k/optIn: each fork's certifier
+// count is Bin(n, optIn*(1+malicious)/2), which stochastically dominates H
+// exactly when (1+malicious)/2 >= 1-malicious, i.e. malicious >= 1/3. So
+// P(quorum) > 0.90 forces each fork > 0.90, hence P(conflict) > 0.80 by
+// union bound -- never < 0.01. For malicious < 1/3 the interval
+// optIn*(1+malicious)/2 < k/n < optIn*(1-malicious) is nonempty and LLN
+// gives qualification for large n; the scan finds the exact minimal n
+// (only the largest k with quorum > 0.90 can minimize conflict at fixed n).
+// Numbers (malicious=0.25): optIn=1 -> n=57,k=39 (0.9008/0.0080);
+// optIn=0.5 -> n=422,k=146 (0.9006/0.0090); optIn=0.25 -> n=1160,k=201.
+function binomPmf(n, p) {
+  const w = new Float64Array(n + 1);
+  if (p === 0) { w[0] = 1; return w; }
+  if (p === 1) { w[n] = 1; return w; }
+  const mode = Math.min(n, Math.floor((n + 1) * p));
+  w[mode] = 1;
+  for (let i = mode; i < n; i++) w[i + 1] = w[i] * (n - i) / (i + 1) * p / (1 - p);
+  for (let i = mode; i > 0; i--) w[i - 1] = w[i] * i / (n - i + 1) * (1 - p) / p;
+  let sum = 0; for (const x of w) sum += x;
+  for (let i = 0; i <= n; i++) w[i] /= sum;
+  return w;
+}
+// minTail[h][t] = P(min(A, h-A) >= t) for A ~ Bin(h, 0.5), t = 0..maxT.
+function minTailTable(maxH, maxT) {
+  const table = [];
+  for (let h = 0; h <= maxH; h++) {
+    const row = new Float64Array(maxT + 1); row[0] = 1;
+    const pmf = binomPmf(h, 0.5); let cdf = 0; const cdfs = new Float64Array(h + 1);
+    for (let i = 0; i <= h; i++) { cdf += pmf[i]; cdfs[i] = cdf; }
+    for (let t = 1; t <= Math.min(maxT, Math.floor(h / 2)); t++) row[t] = cdfs[h - t] - cdfs[t - 1];
+    table.push(row);
+  }
+  return table;
+}
+function conflictProb(n, k, optIn, malicious, minTail) {
+  const q = optIn * (1 - malicious), pm = optIn * malicious, pb = binomPmf(n, pm);
+  let total = 0;
+  for (let b = 0; b <= n; b++) {
+    if (pb[b] === 0) continue;
+    const ph = binomPmf(n - b, pm < 1 ? q / (1 - pm) : 0);
+    let s = 0;
+    for (let h = 0; h <= n - b; h++) s += ph[h] * minTail[h][Math.max(0, k - b)];
+    total += pb[b] * s;
+  }
+  return total;
+}
+function checkRegime(optIn, malicious) {
+  if (!(optIn > 0 && optIn <= 1) || !(malicious >= 0 && malicious < 1))
+    throw new Error('invalid simulation inputs');
+}
+export function exactWitnessPolicy({ n = 16, k = 2, optIn = 0.5, malicious = 0.25 } = {}) {
+  if (!Number.isSafeInteger(n) || n < 1 || n > 2048 || !Number.isSafeInteger(k) || k < 1 || k > n)
+    throw new Error('invalid simulation inputs');
+  checkRegime(optIn, malicious);
+  const ph = binomPmf(n, optIn * (1 - malicious));
+  let pQuorum = 0; for (let h = k; h <= n; h++) pQuorum += ph[h];
+  const pConflict = conflictProb(n, k, optIn, malicious, minTailTable(n, k));
+  return { n, k, optIn, malicious, meanOptedIn: n * optIn,
+           pHonestQuorum: pQuorum, pConflictingQuorums: pConflict,
+           recommendable: pConflict < 0.01 && pQuorum > 0.90 };
+}
+export function witnessPolicyFrontier({ optIn = 0.5, malicious = 0.25, maxN = 512 } = {}) {
+  checkRegime(optIn, malicious);
+  if (!Number.isSafeInteger(maxN) || maxN < 1 || maxN > 1280)
+    throw new Error('invalid simulation inputs');
+  if (malicious >= 1 / 3) return { optIn, malicious, maxN, impossible: true, qualifying: null };
+  const minTail = minTailTable(maxN, maxN);
+  for (let n = 1; n <= maxN; n++) {
+    const ph = binomPmf(n, optIn * (1 - malicious));
+    let tail = 0, kMax = 0;
+    for (let h = n; h >= 1; h--) { tail += ph[h]; if (tail > 0.90) { kMax = h; break; } }
+    if (!kMax || conflictProb(n, kMax, optIn, malicious, minTail) >= 0.01) continue;
+    const ks = [];
+    for (let k = kMax; k >= 1; k--) {
+      const r = exactWitnessPolicy({ n, k, optIn, malicious });
+      if (!r.recommendable) break;
+      ks.unshift(r);
+    }
+    return { optIn, malicious, maxN, impossible: false, qualifying: ks };
+  }
+  return { optIn, malicious, maxN, impossible: false, qualifying: null };
+}
