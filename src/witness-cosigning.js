@@ -18,7 +18,12 @@ export const leafHash = (data) =>
   H(Buffer.concat([Buffer.from([0]), Buffer.from(data)]));
 
 function checkCheckpoint(cp) {
-  if (!cp || !Number.isSafeInteger(cp.size) || cp.size < 0 ||
+  // Unknown fields reject: an extra key (e.g. a second root/size
+  // spelling) must not ride along silently in a signed checkpoint.
+  if (!cp || typeof cp !== 'object' || Array.isArray(cp) ||
+      Reflect.ownKeys(cp).some((k) => !['size', 'root'].includes(k)))
+    throw new Error('invalid checkpoint');
+  if (!Number.isSafeInteger(cp.size) || cp.size < 0 ||
       cp.size > MAX_CHECKPOINT_SIZE) throw new Error('invalid checkpoint size');
   if (!Buffer.isBuffer(cp.root) || cp.root.length !== 32)
     throw new Error('invalid checkpoint root');
