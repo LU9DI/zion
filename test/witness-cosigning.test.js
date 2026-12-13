@@ -517,3 +517,10 @@ test('witness gate refuses non-string checkpoint path', () => {
     assert.throws(() => new WitnessGate({ ...keys, checkpointPath }),
       /checkpoint path required/);
 });
+
+test('load/save checkpoint refuse non-string or empty path', () => {
+  for (const bad of [null, undefined, 42, '', '   ', 'a\0b', Buffer.from('x')]) {
+    assert.throws(() => loadWitnessCheckpoint(bad), /checkpoint path required/);
+    assert.throws(() => saveWitnessCheckpoint(bad, cp(1)), /checkpoint path required/);
+  }
+});
