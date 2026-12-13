@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import {
-  WitnessCosigner, consistencyProof, leafHash, merkleRoot, verifyConsistency,
+  WitnessCosigner, checkpointBytes, consistencyProof, leafHash, merkleRoot,
+  verifyConsistency,
   verifyCosigningQuorum,
 } from '../src/witness-cosigning.js';
 
@@ -167,4 +168,19 @@ test('invalid first entry does not shadow a valid cosignature', () => {
   assert.equal(
     verifyCosigningQuorum(cp(8), [Buffer.alloc(64), sig, sig],
       [w.publicKey, w.publicKey, w.publicKey], 2), false);
+});
+
+test('patched export cannot let one witness fill the quorum', () => {
+  // ECDSA signatures differ per signing; with an own-property
+  // export() returning fresh bytes, the same key counted twice.
+  const ec = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const s1 = sign('sha256', checkpointBytes(cp(8)), ec.privateKey);
+  const s2 = sign('sha256', checkpointBytes(cp(8)), ec.privateKey);
+  let n = 0;
+  ec.publicKey.export = () => Buffer.from([n++]);
+  assert.equal(
+    verifyCosigningQuorum(cp(8), [s1, s2], [ec.publicKey, ec.publicKey], 2),
+    false);
+  assert.equal(
+    verifyCosigningQuorum(cp(8), [s1], [ec.publicKey], 1), true);
 });
