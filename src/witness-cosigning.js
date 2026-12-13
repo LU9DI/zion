@@ -259,7 +259,9 @@ export class WitnessGate {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !['privateKey','publicKey','checkpointPath'].includes(k))) throw new TypeError('Unknown witness gate option');
     const { privateKey, publicKey, checkpointPath } = options;
-    if (!checkpointPath) throw new Error('checkpoint path required');
+    if (typeof checkpointPath !== 'string' || !checkpointPath.trim() ||
+        checkpointPath.includes('\0'))
+      throw new Error('checkpoint path required');
     this.checkpointPath = checkpointPath;
     this.cosigner = new WitnessCosigner({
       privateKey, publicKey, last: loadWitnessCheckpoint(checkpointPath),
