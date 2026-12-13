@@ -104,8 +104,11 @@ export class WitnessCosigner {
       if (!verifyConsistency(this.last.size, this.last.root, cp.size, cp.root, proof))
         throw new Error('fork/inconsistent checkpoint refused');
     }
+    // Sign before advancing state: a signing failure (bad key) must
+    // not leave `last` pointing at a checkpoint never cosigned.
+    const signature = sign(null, checkpointBytes(cp), this.privateKey);
     this.last = { size: cp.size, root: Buffer.from(cp.root) };
-    return sign(null, checkpointBytes(cp), this.privateKey);
+    return signature;
   }
 }
 
