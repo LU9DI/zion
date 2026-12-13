@@ -38,7 +38,9 @@ function checkProof(proof) {
   if (!Array.isArray(proof) || proof.length > MAX_PROOF_NODES ||
       proof.some((p) => !Buffer.isBuffer(p) || p.length !== 32))
     throw new Error('invalid consistency proof');
-  return proof;
+  // Snapshot copies: getters/mutation after validation must not swap
+  // proof nodes mid-verification (same TOCTOU class as checkpoints).
+  return proof.map((p) => Buffer.from(p));
 }
 
 export function merkleRoot(leaves) {
@@ -69,10 +71,10 @@ export const consistencyProof = (oldSize, leaves) => {
   return oldSize === 0 ? [] : subproof(oldSize, leaves, true);
 };
 
-export function verifyConsistency(m, oldRoot, n, newRoot, proof) {
-  checkCheckpoint({ size: m, root: oldRoot });
-  checkCheckpoint({ size: n, root: newRoot });
-  checkProof(proof);
+export function verifyConsistency(m, rawOldRoot, n, rawNewRoot, rawProof) {
+  const oldRoot = checkCheckpoint({ size: m, root: rawOldRoot }).root;
+  const newRoot = checkCheckpoint({ size: n, root: rawNewRoot }).root;
+  let proof = checkProof(rawProof);
   if (m > n) return false;
   if (m === n) return proof.length === 0 && oldRoot.equals(newRoot);
   if (m === 0) return proof.length === 0;
@@ -118,7 +120,7 @@ export class WitnessCosigner {
     this.last = last ? checkCheckpoint(last) : null;
   }
   cosign(rawCp, proof) {
-    const cp = checkCheckpoint(rawCp); checkProof(proof);
+    const cp = checkCheckpoint(rawCp); proof = checkProof(proof);
     if (this.last) {
       if (cp.size < this.last.size) throw new Error('rollback refused');
       if (!verifyConsistency(this.last.size, this.last.root, cp.size, cp.root, proof))
