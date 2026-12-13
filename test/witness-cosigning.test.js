@@ -235,3 +235,24 @@ test('witness gate refuses extra presented option fields', () => {
     assert.throws(() => new WitnessGate(options), /Unknown witness gate option/);
   }
 });
+
+test('adversarial equivocation: partial opt-in detects fork at first presentation', () => {
+  // Pre-registered failure criterion: FAIL if any honest witness cosigns
+  // the fork, if detection takes >1 presentation to a witness that saw
+  // the honest checkpoint, or if fork signatures reach quorum k=2.
+  // Logical steps (presentations), not wall-clock, keep this deterministic.
+  const honest = cp(8);
+  const forkLeaves = [...leaves.slice(0, 7), leafHash('evil')];
+  const fork = { size: 8, root: merkleRoot(forkLeaves) };
+  const witnesses = [witness(), witness(), witness()]; // opt-in subset
+  const honestSigs = witnesses.map((w) => w.cosign(honest, []));
+  assert.equal(verifyCosigningQuorum(honest, honestSigs, witnesses.map((w) => w.publicKey), 2), true);
+  let presentationsToDetect = 0;
+  const forkSigs = witnesses.map((w) => {
+    presentationsToDetect += 1;
+    try { return w.cosign(fork, []); } catch { return null; }
+  });
+  assert.deepEqual(forkSigs, [null, null, null]);
+  assert.equal(presentationsToDetect, 3); // 1 per witness, first presentation each
+  assert.equal(verifyCosigningQuorum(fork, forkSigs, witnesses.map((w) => w.publicKey), 2), false);
+});
