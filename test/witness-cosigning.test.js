@@ -593,3 +593,11 @@ test('oversized checkpoint path refused (opt-in)', () => {
   assert.throws(() => loadWitnessCheckpoint(bad), /checkpoint path required/);
   assert.throws(() => saveWitnessCheckpoint(bad, cp(1)), /checkpoint path required/);
 });
+
+test('oversized quorum arrays refused before element getters run (opt-in)', () => {
+  const w = witness(); let reads = 0;
+  const evil = new Array(65);
+  Object.defineProperty(evil, '0', { get() { reads++; return null; } });
+  assert.throws(() => verifyCosigningQuorum(cp(3), evil, [w.publicKey], 1), /invalid quorum/);
+  assert.equal(reads, 0);
+});
