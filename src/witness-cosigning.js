@@ -226,7 +226,7 @@ function checkCheckpointPath(path) {
   // Direct load/save callers bypass WitnessGate's path check; a
   // non-string/empty/NUL path must fail closed with our error, not
   // a downstream fs TypeError (or worse, a coerced path).
-  if (typeof path !== 'string' || !path.trim() || path.includes('\0'))
+  if (typeof path !== 'string' || !path.trim() || path.length > 4096 || path.includes('\0'))
     throw new Error('checkpoint path required');
 }
 export function loadWitnessCheckpoint(path) {

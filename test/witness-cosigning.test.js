@@ -587,3 +587,9 @@ test('oversized/coercible signatures never count toward quorum (opt-in)', () => 
   assert.equal(verifyCosigningQuorum(cp(3), ['junk', 123], [w.publicKey], 1), false);
   assert.equal(verifyCosigningQuorum(cp(3), [Buffer.alloc(1025), sig], [w.publicKey], 1), true);
 });
+
+test('oversized checkpoint path refused (opt-in)', () => {
+  const bad = 'x'.repeat(4097);
+  assert.throws(() => loadWitnessCheckpoint(bad), /checkpoint path required/);
+  assert.throws(() => saveWitnessCheckpoint(bad, cp(1)), /checkpoint path required/);
+});
