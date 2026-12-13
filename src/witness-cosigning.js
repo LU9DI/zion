@@ -156,6 +156,11 @@ export function countCosigningQuorum(rawCp, rawCosignatures, rawPublicKeys) {
   // mid-count must not change what was validated/counted.
   // Snapshot signature bytes too, bounded: an oversized/coercible
   // signature is a verify() DoS and never counts (fail closed).
+  // Bound before snapshotting: mapping a huge attacker array first
+  // would run every element getter/copy before the length check.
+  if ((Array.isArray(rawCosignatures) && rawCosignatures.length > 64) ||
+      (Array.isArray(rawPublicKeys) && rawPublicKeys.length > 64))
+    throw new Error('invalid quorum inputs');
   const cosignatures = Array.isArray(rawCosignatures) ? rawCosignatures.map((s) => s instanceof Uint8Array && s.length <= 1024 ? Buffer.from(s) : null) : rawCosignatures;
   const publicKeys = Array.isArray(rawPublicKeys) ? rawPublicKeys.map((k) => k) : rawPublicKeys;
   if (!Array.isArray(cosignatures) || !Array.isArray(publicKeys) ||
