@@ -8,7 +8,14 @@ import { createNotificationRecoveryAnchorWitnessChallengeResponse } from '../src
 import { isLoopbackHostLiteral } from '../src/loopback-host.js';
 
 const env = process.env;
-const port = Number(env.ZION_WITNESS_PORT ?? 8787);
+// Strict ASCII decimal: Number() would also accept "0x22b8", "1e3",
+// "+60" and " 60 " as operator config.
+const envInt = (name, fallback) => {
+  const raw = env[name];
+  if (raw === undefined) return fallback;
+  return /^(0|[1-9]\d*)$/.test(raw) ? Number(raw) : Number.NaN;
+};
+const port = envInt('ZION_WITNESS_PORT', 8787);
 const host = env.ZION_WITNESS_HOST ?? '127.0.0.1';
 const witnessId = env.ZION_WITNESS_ID;
 const witnessKeyId = env.ZION_WITNESS_KEY_ID;
@@ -24,11 +31,11 @@ const maxBodyBytes = 16 * 1024;
 const maxConsumedNonces = 10_000;
 const lockAttempts = 80;
 const rateWindowMs = 60_000;
-const rateLimit = Number(env.ZION_WITNESS_RATE_LIMIT_PER_MINUTE ?? 60);
+const rateLimit = envInt('ZION_WITNESS_RATE_LIMIT_PER_MINUTE', 60);
 const maxRateLimitKeys = 1_000;
 const maxClients = 1_000;
-const preAuthRateLimit = Number(env.ZION_WITNESS_PREAUTH_RATE_LIMIT_PER_MINUTE ?? 120);
-const maxConnections = Number(env.ZION_WITNESS_MAX_CONNECTIONS ?? 64);
+const preAuthRateLimit = envInt('ZION_WITNESS_PREAUTH_RATE_LIMIT_PER_MINUTE', 120);
+const maxConnections = envInt('ZION_WITNESS_MAX_CONNECTIONS', 64);
 if ((tlsCertPath && !tlsKeyPath) || (!tlsCertPath && tlsKeyPath)) throw new Error('TLS requires both ZION_WITNESS_TLS_CERT and ZION_WITNESS_TLS_KEY');
 if (!isLoopbackHostLiteral(host) && !tlsCertPath) throw new Error('Non-loopback bind requires TLS; configure ZION_WITNESS_TLS_CERT and ZION_WITNESS_TLS_KEY');
 if (!Number.isInteger(rateLimit) || rateLimit < 1 || rateLimit > 100_000 || !Number.isInteger(preAuthRateLimit) || preAuthRateLimit < 1 || preAuthRateLimit > 100_000 || !Number.isInteger(maxConnections) || maxConnections < 1 || maxConnections > 10_000 || !Number.isInteger(port) || port < 1 || port > 65535 || !witnessId || !witnessKeyId || !privateKeyPath || !clientTokenPath || !env.ZION_WITNESS_STATE) {
