@@ -96,6 +96,13 @@ export class WitnessCosigner {
       Reflect.ownKeys(options).some(k => !['privateKey','publicKey','last'].includes(k))) throw new TypeError('Unknown witness cosigner option');
     const { privateKey, publicKey, last = null } = options;
     if (!privateKey || !publicKey) throw new Error('witness keys required');
+    // A mismatched pair cosigns signatures no quorum can ever verify;
+    // prove the pair matches at construction, fail closed otherwise.
+    try {
+      const probe = Buffer.from('zion-witness-keypair-check');
+      if (!verify(null, probe, publicKey, sign(null, probe, privateKey)))
+        throw new Error('mismatch');
+    } catch { throw new Error('witness keypair mismatch'); }
     this.privateKey = privateKey;
     this.publicKey = publicKey;
     this.last = last ? { size: last.size, root: Buffer.from(checkCheckpoint(last).root) } : null;
