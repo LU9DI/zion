@@ -49,6 +49,11 @@ function subproof(m, leaves, b) {
   return [...subproof(m - k, leaves.slice(k), false), merkleRoot(leaves.slice(0, k))];
 }
 export const consistencyProof = (oldSize, leaves) => {
+  // Validate leaves like merkleRoot: null/non-buffer input crashed
+  // with TypeError instead of refusing cleanly (fail closed).
+  if (!Array.isArray(leaves) || leaves.length > MAX_CHECKPOINT_SIZE ||
+      leaves.some((l) => !Buffer.isBuffer(l) || l.length !== 32))
+    throw new Error('invalid leaves');
   if (!Number.isSafeInteger(oldSize) || oldSize < 0 || oldSize > leaves.length)
     throw new Error('invalid old size');
   return oldSize === 0 ? [] : subproof(oldSize, leaves, true);
@@ -61,6 +66,9 @@ export function verifyConsistency(m, oldRoot, n, newRoot, proof) {
   if (m > n) return false;
   if (m === n) return proof.length === 0 && oldRoot.equals(newRoot);
   if (m === 0) return proof.length === 0;
+  // An empty proof for a non-trivial extension is a refusal, not a
+  // crash on proof[0] (fail closed, never throw on attacker input).
+  if (proof.length === 0 && (m & (m - 1)) !== 0) return false;
   if ((m & (m - 1)) === 0) proof = [oldRoot, ...proof];
   let fn = m - 1, sn = n - 1;
   while (fn & 1) { fn >>= 1; sn >>= 1; }
