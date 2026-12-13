@@ -8,7 +8,11 @@ const MAX_REPAIR_PEERS = 256;
  * Catalog receipts remain historical claims unless an operator/monitor marks a node unavailable.
  */
 export class ReplicaMaintenanceService {
-  constructor({ catalog, recoveryService, coordinator, sourceStore = null, maxPeers = 64, networkMode = 'legacy', integrityGuard = null } = {}) {
+  constructor(options = {}) {
+    const known = ['catalog', 'recoveryService', 'coordinator', 'sourceStore', 'maxPeers', 'networkMode', 'integrityGuard'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown replica maintenance option');
+    const { catalog, recoveryService, coordinator, sourceStore = null, maxPeers = 64, networkMode = 'legacy', integrityGuard = null } = options;
     if (!catalog || !recoveryService || !coordinator || !Number.isSafeInteger(maxPeers) || maxPeers < 1 || maxPeers > MAX_REPAIR_PEERS ||
       !['legacy', 'official'].includes(networkMode) ||
       (integrityGuard !== null && typeof integrityGuard.checkHealthy !== 'function' && typeof integrityGuard.assertHealthy !== 'function')) {
@@ -32,7 +36,10 @@ export class ReplicaMaintenanceService {
    * Repair a catalog entry already known to be under-replicated.
    * The caller must mark known-dead nodes unavailable before invoking this method.
    */
-  async repairChunk({ chunkId, peers } = {}) {
+  async repairChunk(args = {}) {
+    if (!args || typeof args !== 'object' || Array.isArray(args) ||
+      Reflect.ownKeys(args).some(k => !['chunkId', 'peers'].includes(k))) throw new TypeError('Unknown repair request field');
+    const { chunkId, peers } = args;
     if (!SHA256.test(chunkId ?? '') || !Array.isArray(peers)) throw new TypeError('Invalid repair request');
     // Re-check the local release integrity at the maintenance boundary, before
     // reading catalog state, contacting peers, or writing additional receipts.

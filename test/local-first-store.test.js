@@ -86,3 +86,32 @@ test('resolveConflict rejects oversized keepHashes before scanning',async()=>{
    /Resolution must explicitly reference known branches/);
  assert.ok(store.getConflict('doc'),'conflict must remain unresolved after rejected resolution');
 });
+
+test('hidden extra record fields are refused fail-closed instead of hashed as absent',async()=>{
+ const hidden={version:1,key:'doc',value:{v:1}};
+ Object.defineProperty(hidden,'evil',{value:1});
+ assert.throws(()=>hashLocalFirstRecord(hidden),/Hidden extra fields are forbidden/);
+ const symbol={version:1,key:'doc',value:{v:1}}; symbol[Symbol('x')]=1;
+ assert.throws(()=>hashLocalFirstRecord(symbol),/Hidden extra fields are forbidden/);
+ const nested={version:1,key:'doc',value:{v:1}};
+ Object.defineProperty(nested.value,'evil',{value:1});
+ assert.throws(()=>hashLocalFirstRecord(nested),/Hidden extra fields are forbidden/);
+ const arr={version:1,key:'doc',value:{v:[1,2]}}; arr.value.v.extra=9;
+ assert.throws(()=>hashLocalFirstRecord(arr),/Hidden extra fields are forbidden/);
+ const store=new LocalFirstStore({verifyRemoteRecord:async()=>true});
+ const forged={version:1,key:'doc',parentHash:null,deviceId:'phone',createdAt:2,recordId:'r1',value:{v:2}};
+ forged.hash=hashLocalFirstRecord(forged);
+ Object.defineProperty(forged,'evil',{value:1});
+ const result=await store.ingestRemote(forged);
+ assert.equal(result.ok,false);
+ assert.equal(store.get('doc'),null);
+});
+
+test('local-first store refuses extra presented option fields', () => {
+  for (const extra of [{ extra: 1 }, { [Symbol('x')]: 1 }]) {
+    assert.throws(() => new LocalFirstStore(extra), /Unknown local-first store option/);
+  }
+  const hidden = {}; Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new LocalFirstStore(hidden), /Unknown local-first store option/);
+  assert.ok(new LocalFirstStore({ maxRecords: 5 }));
+});

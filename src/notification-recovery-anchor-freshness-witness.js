@@ -9,7 +9,7 @@ const payload = witness => JSON.stringify({ schemaVersion: witness.schemaVersion
 // signature of 64 bytes.
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 function decodeCanonicalSignature(value) {
   if (typeof value !== 'string' || value.length > 128) return null;
   const decoded = Buffer.from(value, 'base64');
@@ -23,7 +23,10 @@ export function notificationRecoveryAnchorFreshnessWitnessSha256(witness) {
 }
 
 /** Create a signed freshness statement. The signing key must belong to an independently trusted witness. */
-export function createNotificationRecoveryAnchorFreshnessWitness({ witnessId, sequence, issuedAt = Date.now(), historyHeadSha256, witnessKeyId, privateKey } = {}) {
+export function createNotificationRecoveryAnchorFreshnessWitness(options = {}) {
+  const { witnessId, sequence, issuedAt = Date.now(), historyHeadSha256, witnessKeyId, privateKey } = options ?? {};
+  if (!options || typeof options !== 'object' ||
+      Reflect.ownKeys(options).some(k => !['witnessId', 'sequence', 'issuedAt', 'historyHeadSha256', 'witnessKeyId', 'privateKey'].includes(k))) throw new TypeError('Unknown freshness witness creation option');
   if (!ID.test(witnessId ?? '') || !ID.test(witnessKeyId ?? '') || !Number.isSafeInteger(sequence) || sequence < 1 || !Number.isSafeInteger(issuedAt) || issuedAt < 0 || !HASH.test(historyHeadSha256 ?? '')) throw new TypeError('Invalid freshness witness fields');
   const key = privateKey?.type === 'private' ? privateKey : createPrivateKey(privateKey);
   if (key.asymmetricKeyType !== 'ed25519') throw new TypeError('Freshness witness key must use Ed25519');
@@ -32,8 +35,11 @@ export function createNotificationRecoveryAnchorFreshnessWitness({ witnessId, se
 }
 
 /** Verify independent freshness evidence and bind it to the exact head of the supplied history. */
-export function verifyNotificationRecoveryAnchorFreshnessWitness({ witness, publicKey, expectedWitnessKeyId, expectedHistoryHeadSha256, now = Date.now(), maxAgeMs = 300_000, minimumSequence = 1 } = {}) {
+export function verifyNotificationRecoveryAnchorFreshnessWitness(options = {}) {
+  const { witness, publicKey, expectedWitnessKeyId, expectedHistoryHeadSha256, now = Date.now(), maxAgeMs = 300_000, minimumSequence = 1 } = options ?? {};
   const invalid = code => ({ valid: false, code });
+  if (!options || typeof options !== 'object' ||
+      Reflect.ownKeys(options).some(k => !['witness', 'publicKey', 'expectedWitnessKeyId', 'expectedHistoryHeadSha256', 'now', 'maxAgeMs', 'minimumSequence'].includes(k))) return invalid('witness-option-unknown');
   if (!exactFields(witness, ['schemaVersion','witnessId','sequence','issuedAt','historyHeadSha256','witnessKeyId','signature']) || witness.schemaVersion !== 1 || !ID.test(witness.witnessId ?? '') || !ID.test(witness.witnessKeyId ?? '') || !Number.isSafeInteger(witness.sequence) || witness.sequence < 1 || !Number.isSafeInteger(witness.issuedAt) || !HASH.test(witness.historyHeadSha256 ?? '') || witness.issuedAt < 0 || !decodeCanonicalSignature(witness.signature)) return invalid('witness-malformed');
   if (!Number.isSafeInteger(now) || now < 0 || !(maxAgeMs === Infinity || (Number.isSafeInteger(maxAgeMs) && maxAgeMs >= 0)) || !Number.isSafeInteger(minimumSequence) || minimumSequence < 1) throw new TypeError('Invalid freshness verification options');
   if (expectedWitnessKeyId && witness.witnessKeyId !== expectedWitnessKeyId) return invalid('witness-key-id-mismatch');

@@ -62,3 +62,15 @@ test('oversized ids are ineligible and oversized domains fall back to the node i
   assert.deepEqual(p.placements, [{ nodeId: 'ok', failureDomain: 'ok' }]);
   assert.equal(p.underReplicated, true);
 });
+
+test('refuses extra presented plan fields fail-closed', () => {
+  assert.throws(() => planReplicas({ chunkId: id, nodes, extra: 1 }), /Unknown replica plan option/);
+  const hidden = { chunkId: id, nodes };
+  Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => planReplicas(hidden), /Unknown replica plan option/);
+  assert.throws(() => planReplicas({ chunkId: id, nodes, [Symbol('x')]: 1 }), /Unknown replica plan option/);
+  const withProp = [...nodes]; withProp.extra = 1;
+  assert.throws(() => planReplicas({ chunkId: id, nodes: withProp }), /nodes must be an array/);
+  const excluded = ['n1']; excluded.extra = 1;
+  assert.throws(() => planReplicas({ chunkId: id, nodes, excludedNodeIds: excluded }), /excludedNodeIds must be an array/);
+});

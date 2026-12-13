@@ -13,7 +13,7 @@ const VOUCHER_FIELDS = ['version', 'subjectNodeId', 'issuerNodeId', 'issuedAt',
   'expiresAt', 'nonce', 'issuerPublicKeyPem', 'signature'];
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 function decodeCanonicalSignature(value) {
   if (typeof value !== 'string' || value.length > MAX_SIGNATURE_CHARS) return null;
   const decoded = Buffer.from(value, 'base64');

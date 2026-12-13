@@ -4,7 +4,14 @@
  * scheduler/transport and treat missing telemetry as zero contribution.
  */
 export class AdaptiveBandwidthPolicy {
-  constructor({ maxUploadKiBps = 128, maxDownloadKiBps = 512, activeUploadFraction = 0.10, activeDownloadFraction = 0.50, idleUploadFraction = 1, idleDownloadFraction = 1 } = {}) {
+  constructor(options = {}) {
+    const known = ['maxUploadKiBps', 'maxDownloadKiBps', 'activeUploadFraction',
+      'activeDownloadFraction', 'idleUploadFraction', 'idleDownloadFraction'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) {
+      throw new TypeError('Unknown bandwidth policy option');
+    }
+    const { maxUploadKiBps = 128, maxDownloadKiBps = 512, activeUploadFraction = 0.10, activeDownloadFraction = 0.50, idleUploadFraction = 1, idleDownloadFraction = 1 } = options;
     for (const [key, value] of Object.entries({ maxUploadKiBps, maxDownloadKiBps })) {
       if (!Number.isFinite(value) || value < 0 || value > 10_485_760) throw new RangeError(`Invalid ${key}`);
     }
@@ -15,7 +22,10 @@ export class AdaptiveBandwidthPolicy {
     this.limits = Object.freeze({ maxUploadKiBps, maxDownloadKiBps, activeUploadFraction, activeDownloadFraction, idleUploadFraction, idleDownloadFraction });
   }
 
-  evaluate({ telemetryHealthy, userActive, networkBusy, measuredUploadKiBps, measuredDownloadKiBps } = {}) {
+  evaluate(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !['telemetryHealthy','userActive','networkBusy','measuredUploadKiBps','measuredDownloadKiBps'].includes(k))) throw new TypeError('Unknown bandwidth evaluation option');
+    const { telemetryHealthy, userActive, networkBusy, measuredUploadKiBps, measuredDownloadKiBps } = options;
     const base = { enabled: false, uploadKiBps: 0, downloadKiBps: 0, reason: 'telemetry-unavailable' };
     if (telemetryHealthy !== true || typeof userActive !== 'boolean' ||
         !Number.isFinite(networkBusy) || networkBusy < 0 || networkBusy > 1 ||

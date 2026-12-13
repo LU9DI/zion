@@ -22,10 +22,17 @@ const canonical = (value, depth = 0, budget = { nodes: 0 }) => {
     if (!Number.isFinite(value)) throw new TypeError('Non-finite numbers are forbidden');
     return JSON.stringify(value);
   }
-  if (Array.isArray(value)) return `[${value.map(item => canonical(item, depth + 1, budget)).join(',')}]`;
+  if (Array.isArray(value)) {
+    // Hidden extra fields (non-enumerable/symbol/array props) are presented
+    // content the signature would not cover; refuse instead of dropping.
+    if (Reflect.ownKeys(value).length !== value.length + 1) throw new TypeError('Hidden extra fields are forbidden');
+    return `[${value.map(item => canonical(item, depth + 1, budget)).join(',')}]`;
+  }
   if (typeof value === 'object') {
     if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) throw new TypeError('Only plain objects are allowed');
-    return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${canonical(value[k], depth + 1, budget)}`).join(',')}}`;
+    const keys = Object.keys(value);
+    if (Reflect.ownKeys(value).length !== keys.length) throw new TypeError('Hidden extra fields are forbidden');
+    return `{${keys.sort().map(k => `${JSON.stringify(k)}:${canonical(value[k], depth + 1, budget)}`).join(',')}}`;
   }
   throw new TypeError('Unsupported protocol value');
 };
@@ -108,7 +115,11 @@ export function verifyPeerMessage(message, { now = Date.now(), maxClockSkewMs = 
 
 /** Bounded replay cache. Expired entries are pruned on every acceptance. */
 export class ReplayGuard {
-  constructor({ ttlMs = 120_000, maxEntries = 100_000 } = {}) {
+  constructor(options = {}) {
+    const known = ['ttlMs', 'maxEntries'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown replay guard option');
+    const { ttlMs = 120_000, maxEntries = 100_000 } = options;
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 86_400_000 || !Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 1_000_000) throw new RangeError('Invalid replay guard limits');
     this.ttlMs = ttlMs; this.maxEntries = maxEntries; this.seen = new Map(); this.expiryHeap = [];
   }
@@ -211,7 +222,11 @@ export class ReplayGuard {
 
 /** Per-peer token bucket for admission control; not a substitute for network-wide DDoS protection. */
 export class PeerRateLimiter {
-  constructor({ capacity = 20, refillPerSecond = 5, now = () => Date.now(), maxPeers = 10_000, idleTtlMs = 300_000 } = {}) {
+  constructor(options = {}) {
+    const known = ['capacity', 'refillPerSecond', 'now', 'maxPeers', 'idleTtlMs'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown rate limiter option');
+    const { capacity = 20, refillPerSecond = 5, now = () => Date.now(), maxPeers = 10_000, idleTtlMs = 300_000 } = options;
     if (!Number.isFinite(capacity) || capacity < 1 || capacity > 1_000_000 || !Number.isFinite(refillPerSecond) || refillPerSecond < 0 || refillPerSecond > 1_000_000 || !Number.isSafeInteger(maxPeers) || maxPeers < 1 || maxPeers > 1_000_000 || !Number.isSafeInteger(idleTtlMs) || idleTtlMs < 1 || idleTtlMs > 7 * 86_400_000) throw new RangeError('Invalid rate limits');
     this.capacity = capacity; this.refillPerMs = refillPerSecond / 1000; this.now = now; this.maxPeers = maxPeers; this.idleTtlMs = idleTtlMs; this.buckets = new Map();
   }

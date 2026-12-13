@@ -42,3 +42,13 @@ test('rejects an oversized transition history before verifying any signature', (
   const result = verifyNotificationRecoveryAnchorKeyRotation({ trustPolicy: policy, transitions: Array(10_001).fill(null), now: 100 });
   assert.deepEqual(result, { valid: false, code: 'transition-history-too-large', verifiedCount: 0 });
 });
+
+test('rejects hidden extra policy and transition fields', () => {
+  const a = pair(); const b = pair(); const policy = createNotificationRecoveryAnchorTrustPolicy({ signerKeyId: 'key-a', publicKey: a.publicKey });
+  const t = createNotificationRecoveryAnchorKeyTransition({ previousSignerKeyId: 'key-a', signerKeyId: 'key-b', publicKey: b.publicKey, previousPrivateKey: a.privateKey, issuedAt: 100 });
+  const hiddenPolicy = Object.defineProperty({ ...policy }, 'extra', { value: 1, enumerable: false });
+  const hiddenTransition = Object.defineProperty({ ...t }, 'extra', { value: 1, enumerable: false });
+  assert.equal(verifyNotificationRecoveryAnchorKeyRotation({ trustPolicy: hiddenPolicy, transitions: [t], now: 100 }).valid, false);
+  assert.equal(verifyNotificationRecoveryAnchorKeyRotation({ trustPolicy: policy, transitions: [hiddenTransition], now: 100 }).valid, false);
+  assert.equal(verifyNotificationRecoveryAnchorKeyRotation({ trustPolicy: policy, transitions: [{ ...t, [Symbol('extra')]: 1 }], now: 100 }).valid, false);
+});

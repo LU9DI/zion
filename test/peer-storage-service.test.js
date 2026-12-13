@@ -459,3 +459,22 @@ test('refresh forwards the checkpoint ceiling instead of silently dropping it', 
   const report = await service.refreshVerifiedContribution(policy, { checkpointPath, maxCheckpointBytes: 4096 });
   assert.equal(report.chunkCount, 20);
 });
+
+test('opaque replica store refuses extra presented option fields', () => {
+  const hidden = {};
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ bogus: 1 }, hidden, { [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new OpaqueReplicaStore('/tmp/zion-x', options),
+      /Unknown opaque replica store option/);
+  }
+});
+
+test('peer storage service refuses extra presented option fields', () => {
+  const base = { identity: createNodeIdentity(), store: {} };
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new PeerStorageService(options),
+      /Unknown peer storage service option/);
+  }
+});

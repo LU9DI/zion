@@ -7,7 +7,7 @@ const HASH = /^[a-f0-9]{64}$/;
 // commitment geometry, and canonical base64 sample bytes.
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 const COMMITMENT_FIELDS = ['version', 'root', 'byteLength', 'leafSize', 'leafCount'];
 const CHALLENGE_FIELDS = ['version', 'challengeId', 'root', 'byteLength', 'leafSize', 'leafCount', 'indices'];
 function validGeometry({ byteLength, leafSize, leafCount }) {
@@ -42,11 +42,21 @@ function treeFor(data, leafSize) {
   }
   return { leaves, levels, root:hex(levels.at(-1)[0]) };
 }
-export function createStorageCommitment(data, { leafSize = 4096 } = {}) {
+export function createStorageCommitment(data, options = {}) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !['leafSize'].includes(k))) {
+    throw new TypeError('Unknown storage commitment option');
+  }
+  const { leafSize = 4096 } = options;
   const tree=treeFor(data,leafSize);
   return Object.freeze({ version:1, root:tree.root, byteLength:data.length, leafSize, leafCount:tree.leaves.length });
 }
-export function createStorageChallenge({ commitment, sampleCount = 3, challengeId = randomBytes(16).toString('hex') } = {}) {
+export function createStorageChallenge(options = {}) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !['commitment', 'sampleCount', 'challengeId'].includes(k))) {
+    throw new TypeError('Unknown storage challenge option');
+  }
+  const { commitment, sampleCount = 3, challengeId = randomBytes(16).toString('hex') } = options;
   if (!exactFields(commitment, COMMITMENT_FIELDS) || commitment.version!==1 || !HASH.test(commitment.root ?? '') ||
       !validGeometry(commitment) ||
       !Number.isSafeInteger(sampleCount) || sampleCount<1 || sampleCount>16 ||
@@ -79,8 +89,13 @@ export function answerStorageChallenge(data, challenge) {
   });
   return Object.freeze({ version:1, challengeId:challenge.challengeId, root:challenge.root, samples:Object.freeze(samples) });
 }
-export function verifyStorageChallengeResponse({ challenge, response, maxResponseBytes = 1_100_000 } = {}) {
+export function verifyStorageChallengeResponse(options = {}) {
   const fail=reason=>({ok:false,reason});
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !['challenge', 'response', 'maxResponseBytes'].includes(k))) {
+    return fail('challenge-option-unknown');
+  }
+  const { challenge, response, maxResponseBytes = 1_100_000 } = options;
   if(!validChallengeShape(challenge)||!exactFields(response,['version','challengeId','root','samples'])||
     response.version!==1||response.challengeId!==challenge.challengeId||
     response.root!==challenge.root||!Array.isArray(response.samples)||

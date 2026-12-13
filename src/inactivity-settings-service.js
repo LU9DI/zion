@@ -19,7 +19,7 @@ function validateSettings(input) {
     if (!Object.hasOwn(input, key) || !Number.isSafeInteger(input[key])) throw new TypeError(`Invalid setting: ${key}`);
     settings[key] = input[key];
   }
-  if (Object.keys(input).some(key => !Object.hasOwn(DEFAULT_INACTIVITY_SETTINGS, key))) throw new TypeError('Unknown inactivity setting');
+  if (Reflect.ownKeys(input).some(key => !Object.hasOwn(DEFAULT_INACTIVITY_SETTINGS, key))) throw new TypeError('Unknown inactivity setting');
   if (settings.pauseWarningAtDays < 1 || settings.pauseAfterDays > 365 || settings.pauseWarningAtDays >= settings.pauseAfterDays ||
       settings.reductionWarningAtDays < 1 || settings.reduceAfterDays > 730 || settings.reductionWarningAtDays >= settings.reduceAfterDays ||
       settings.pauseAfterDays >= settings.reduceAfterDays || settings.reductionPercent < 1 || settings.reductionPercent > 90) {
@@ -64,7 +64,11 @@ function validSettingsState(state) {
 export class InactivitySettingsService {
   #queue = Promise.resolve();
 
-  constructor({ sessionAuthority, statePath, now = () => Date.now() } = {}) {
+  constructor(options = {}) {
+    const known = ['sessionAuthority', 'statePath', 'now'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown inactivity settings service option');
+    const { sessionAuthority, statePath, now = () => Date.now() } = options;
     if (!sessionAuthority || typeof sessionAuthority.authenticateToken !== 'function' || typeof statePath !== 'string' || !statePath.trim() || typeof now !== 'function') {
       throw new TypeError('Invalid inactivity settings service configuration');
     }

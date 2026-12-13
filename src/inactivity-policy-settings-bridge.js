@@ -6,7 +6,10 @@ import { inactivitySettingsToPolicyOptions } from './inactivity-settings-service
  * The host supplies a short-lived access token provider and the expected owner ID.
  */
 export class InactivityPolicySettingsBridge {
-  constructor({ settingsService, policy, ownerIdentityId, getAccessToken } = {}) {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !['settingsService', 'policy', 'ownerIdentityId', 'getAccessToken'].includes(k))) throw new TypeError('Unknown inactivity policy settings bridge option');
+    const { settingsService, policy, ownerIdentityId, getAccessToken } = options;
     if (!settingsService || typeof settingsService.getSettings !== 'function' ||
         !policy || typeof policy.updateOptions !== 'function' ||
         typeof ownerIdentityId !== 'string' || !ownerIdentityId.trim() ||

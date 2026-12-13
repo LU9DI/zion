@@ -20,7 +20,7 @@ const MAX_LOCK_BYTES = 4096;
 const LOCK_TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 function syncDirectory(path) { const fd = openSync(path, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } }
 function readLockSync(lockPath) {
   const fd = openSync(lockPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
@@ -55,7 +55,10 @@ function validatePublicKey(publicKey) {
 
 /** Persistent local trust registry. File integrity is checked, but the registry is not tamper-proof against its filesystem administrator. */
 export class NotificationRecoveryTrustRegistry {
-  constructor({ statePath } = {}) {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => k !== 'statePath')) throw new TypeError('Unknown trust registry option');
+    const { statePath } = options;
     if (typeof statePath !== 'string' || !statePath.trim()) throw new TypeError('Trust registry statePath is required');
     this.statePath = resolve(statePath);
     this.directory = dirname(this.statePath);

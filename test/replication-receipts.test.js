@@ -169,3 +169,29 @@ test('receipt tracker ceilings and total tracked-chunk cap fail closed', () => {
   assert.equal(tracker.accept(createStoreReceipt(other, again, { storedBytes: 100, now: 1001 })).ok, true);
   assert.equal(tracker.confirmedCount(hash('a')), 2);
 });
+
+test('hidden extra fields refuse exact shape on request, envelope and payload', async () => {
+  const { verifyStoreReceipt } = await import('../src/replication-receipts.js');
+  const storage = createNodeIdentity();
+  const request = createStoreRequest({ chunkId: hash('a'), bytes: 2048, targetNodeId: storage.nodeId, now: 1000 });
+  const receipt = createStoreReceipt(storage, request, { storedBytes: 2048, now: 1001 });
+  for (const hide of [o => Object.defineProperty(o, 'admin', { value: true, enumerable: false }),
+                      o => { o[Symbol('admin')] = true; }]) {
+    const hiddenRequest = { ...request }; hide(hiddenRequest);
+    assert.equal(validateStoreRequest(hiddenRequest, { now: 1001 }).reason, 'invalid-request-fields');
+    const hiddenEnvelope = { ...receipt }; hide(hiddenEnvelope);
+    assert.equal(verifyStoreReceipt(hiddenEnvelope, request).reason, 'invalid-receipt-envelope');
+    const hiddenPayload = { ...receipt, payload: { ...receipt.payload } }; hide(hiddenPayload.payload);
+    assert.equal(verifyStoreReceipt(hiddenPayload, request).reason, 'malformed-message');
+  }
+  assert.equal(verifyStoreReceipt(receipt, request).ok, true);
+});
+
+test('receipt tracker refuses extra presented option fields', () => {
+  for (const extra of [{ extra: 1 }, { [Symbol('x')]: 1 }]) {
+    assert.throws(() => new ReplicaReceiptTracker(extra), /Unknown receipt tracker option/);
+  }
+  const hidden = {}; Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new ReplicaReceiptTracker(hidden), /Unknown receipt tracker option/);
+  assert.ok(new ReplicaReceiptTracker({ maxPending: 5 }));
+});

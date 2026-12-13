@@ -159,3 +159,12 @@ test('operator can clear the latch only by explicit reconciliation acknowledgeme
   const result = await store.commitAdmission({ ...input(), subjectNodeId: id('b') });
   assert.equal(result.ok, true);
 });
+
+test('postgres peer admission store refuses extra presented option fields', () => {
+  const pool = { connect: async () => {} };
+  const hidden = { pool };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ pool, bogus: 1 }, hidden, { pool, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new PostgresPeerAdmissionStore(options), /Unknown postgres peer admission store option/);
+  }
+});

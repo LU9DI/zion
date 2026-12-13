@@ -69,3 +69,19 @@ test('rejects invalid scheduler configuration', () => {
   assert.throws(() => new InactivityPolicyScheduler({ policy: {} }), /Invalid inactivity scheduler/);
   assert.throws(() => new InactivityPolicyScheduler({ policy: { evaluate() {}, markActivity() {} }, intervalMs: 0 }), /Invalid inactivity scheduler/);
 });
+
+test('refuses extra presented option fields instead of silently dropping them', () => {
+  const policy = { evaluate: async () => ({}), markActivity() {} };
+  assert.throws(() => new InactivityPolicyScheduler({ policy, bogus: 1 }),
+    /Unknown inactivity scheduler option/);
+  const hidden = { policy };
+  Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new InactivityPolicyScheduler(hidden),
+    /Unknown inactivity scheduler option/);
+  assert.throws(() => new InactivityPolicyScheduler({ policy, [Symbol('s')]: 1 }),
+    /Unknown inactivity scheduler option/);
+  const scheduler = new InactivityPolicyScheduler({ policy });
+  assert.throws(() => scheduler.start({ runImmediately: false, bogus: 1 }),
+    /Unknown inactivity scheduler option/);
+  scheduler.stop();
+});

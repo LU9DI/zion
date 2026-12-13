@@ -4,10 +4,26 @@ import { verifyStoreReceipt } from './replication-receipts.js';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const stableJson = value => {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
-  if (value && typeof value === 'object') return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(',')}}`;
+  // Hidden extra fields (non-enumerable/symbol/array props) are presented
+  // content the CID would not cover; refuse instead of dropping them.
+  if (Array.isArray(value)) {
+    if (Reflect.ownKeys(value).length !== value.length + 1) throw new TypeError('Hidden extra fields are forbidden');
+    return `[${value.map(stableJson).join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value);
+    if (Reflect.ownKeys(value).length !== keys.length) throw new TypeError('Hidden extra fields are forbidden');
+    return `{${keys.sort().map(key => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(',')}}`;
+  }
   return JSON.stringify(value);
 };
+function exactOptions(options, known, label) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) {
+    throw new TypeError(`Unknown ${label} option`);
+  }
+  return options;
+}
 const DEFAULT_CHUNK_BYTES = 1024 * 1024;
 const DEFAULT_MAX_FILE_BYTES = 256 * 1024 * 1024;
 
@@ -20,7 +36,14 @@ function manifestPayload(manifest) {
   const { cid, ...payload } = manifest;
   return payload;
 }
-function calculateCid(manifest) { return sha256(Buffer.from(stableJson(manifestPayload(manifest)))); }
+function calculateCid(manifest) {
+  // The rest-spread in manifestPayload would drop hidden top-level fields
+  // before stableJson sees them; refuse them here so the CID covers
+  // everything presented.
+  if (Reflect.ownKeys(manifest).length !== Object.keys(manifest).length) throw new Error('manifest-cid-mismatch');
+  try { return sha256(Buffer.from(stableJson(manifestPayload(manifest)))); }
+  catch { throw new Error('manifest-cid-mismatch'); }
+}
 function encryptChunk(plain, key) {
   const nonce = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', key, nonce);
@@ -44,7 +67,8 @@ function decryptChunk(envelope, key) {
  * This class does not claim ZKP, distributed consensus, or a production network adapter.
  */
 export class ZionClient {
-  constructor({ storageAdapter, moderationRegistry = null, blacklistSha256 = [], chunkBytes = DEFAULT_CHUNK_BYTES, maxFileBytes = DEFAULT_MAX_FILE_BYTES } = {}) {
+  constructor(options = {}) {
+    const { storageAdapter, moderationRegistry = null, blacklistSha256 = [], chunkBytes = DEFAULT_CHUNK_BYTES, maxFileBytes = DEFAULT_MAX_FILE_BYTES } = exactOptions(options, ['storageAdapter', 'moderationRegistry', 'blacklistSha256', 'chunkBytes', 'maxFileBytes'], 'Zion client');
     validateAdapter(storageAdapter);
     if (!Number.isSafeInteger(chunkBytes) || chunkBytes < 1 || chunkBytes > 16 * 1024 * 1024) throw new RangeError('chunkBytes must be from 1 byte to 16 MiB');
     if (!Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1 || maxFileBytes > 2 * 1024 * 1024 * 1024) throw new RangeError('maxFileBytes must be from 1 byte to 2 GiB');
@@ -69,7 +93,8 @@ export class ZionClient {
     return verifyStoreReceipt(receipt, request, options);
   }
 
-  async upload(input, { blacklistSha256 = this.blacklistSha256 } = {}) {
+  async upload(input, options = {}) {
+    const { blacklistSha256 = this.blacklistSha256 } = exactOptions(options, ['blacklistSha256'], 'Zion client upload');
     const content = Buffer.isBuffer(input) ? Buffer.from(input) : Buffer.from(input);
     if (content.length > this.maxFileBytes) throw Object.assign(new RangeError('file-size-limit'), { code: 'ZION_FILE_SIZE_LIMIT' });
     const screening = screenContentHashLocally(content, { blacklistSha256, maxBytes: this.maxFileBytes });
@@ -116,7 +141,8 @@ export class ZionClient {
     });
   }
 
-  async download({ cid, manifest, fileKey }) {
+  async download(options = {}) {
+    const { cid, manifest, fileKey } = exactOptions(options, ['cid', 'manifest', 'fileKey'], 'Zion client download');
     if (!manifest || manifest.schemaVersion !== 1 || manifest.protocol !== 'zion-client-encrypted-chunks-v1' || !Array.isArray(manifest.chunks)) throw new Error('invalid-manifest');
     if (calculateCid(manifest) !== manifest.cid || cid !== undefined && cid !== manifest.cid) throw new Error('manifest-cid-mismatch');
     if (this.moderationRegistry?.isBlocked(manifest.cid)) throw Object.assign(new Error('content-blocked-by-gateway-policy'), { code: 'ZION_CONTENT_BLOCKED' });

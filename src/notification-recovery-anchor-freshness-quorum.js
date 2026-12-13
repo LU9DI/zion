@@ -6,8 +6,11 @@ import { verifyNotificationRecoveryAnchorFreshnessWitness } from './notification
 const MAX_QUORUM_WITNESSES = 1024;
 
 /** Verify a threshold of distinct independently provisioned freshness witnesses. */
-export function verifyNotificationRecoveryAnchorFreshnessQuorum({ witnesses, threshold, expectedHistoryHeadSha256, now = Date.now(), maxAgeMs = 300_000 } = {}) {
+export function verifyNotificationRecoveryAnchorFreshnessQuorum(options = {}) {
+  const { witnesses, threshold, expectedHistoryHeadSha256, now = Date.now(), maxAgeMs = 300_000 } = options ?? {};
   const invalid = (code, extra = {}) => ({ valid: false, code, verifiedCount: 0, threshold: Number.isSafeInteger(threshold) ? threshold : null, ...extra });
+  if (!options || typeof options !== 'object' ||
+      Reflect.ownKeys(options).some(k => !['witnesses', 'threshold', 'expectedHistoryHeadSha256', 'now', 'maxAgeMs'].includes(k))) return invalid('quorum-option-unknown');
   if (!Array.isArray(witnesses) || witnesses.length < 1 || witnesses.length > MAX_QUORUM_WITNESSES || !Number.isSafeInteger(threshold) || threshold < 1 || threshold > witnesses.length) return invalid('quorum-configuration-invalid');
   const witnessIds = new Set();
   const keyIds = new Set();

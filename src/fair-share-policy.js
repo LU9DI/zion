@@ -6,12 +6,22 @@ import { randomBytes } from 'node:crypto';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NODE_ID = /^[a-f0-9]{64}$/;
 const RESERVATION_ID = /^[a-f0-9]{32}$/;
+// Presented config must bind exactly: an extra field (enumerable,
+// non-enumerable, or symbol) is caller content no default covers, so
+// silently discarding it would run a different policy than presented.
+const exactSubset = (options, allowed) => !!options && typeof options === 'object' &&
+  !Array.isArray(options) && Reflect.ownKeys(options).every(k => allowed.includes(k));
 
 /** Local fair-use gate. Contribution credits must come from locally verified evidence, never peer-supplied numbers. */
 export class FairSharePolicy {
-  constructor({ maxPersonalBytes = 10 * 1024 ** 3, contributionRatio = 0.5, maxDailyUploadBytes = 20 * 1024 ** 3,
-    maxDailyRequests = 10_000, maxConcurrentRequests = 16, maxChunkBytes = 4 * 1024 * 1024,
-    contributionTtlMs = 15 * 60 * 1000, now = () => Date.now() } = {}) {
+  constructor(options = {}) {
+    if (!exactSubset(options, ['maxPersonalBytes', 'contributionRatio', 'maxDailyUploadBytes',
+      'maxDailyRequests', 'maxConcurrentRequests', 'maxChunkBytes', 'contributionTtlMs', 'now'])) {
+      throw new TypeError('Invalid fair-share policy configuration');
+    }
+    const { maxPersonalBytes = 10 * 1024 ** 3, contributionRatio = 0.5, maxDailyUploadBytes = 20 * 1024 ** 3,
+      maxDailyRequests = 10_000, maxConcurrentRequests = 16, maxChunkBytes = 4 * 1024 * 1024,
+      contributionTtlMs = 15 * 60 * 1000, now = () => Date.now() } = options;
     if (!Number.isSafeInteger(maxPersonalBytes) || maxPersonalBytes < 0 || !Number.isFinite(contributionRatio) || contributionRatio < 0 || contributionRatio > 1 ||
       !Number.isSafeInteger(maxDailyUploadBytes) || maxDailyUploadBytes < 1 || !Number.isSafeInteger(maxDailyRequests) || maxDailyRequests < 1 ||
       !Number.isSafeInteger(maxConcurrentRequests) || maxConcurrentRequests < 1 || !Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 33 ||
@@ -47,13 +57,21 @@ export class FairSharePolicy {
     if (!this.contributionEvidenceFresh()) return 0;
     return Math.min(this.maxPersonalBytes, Math.floor(this.contributionBytes * this.contributionRatio));
   }
-  snapshot({ personalStoredBytes = 0 } = {}) {
+  snapshot(options = {}) {
+    if (!exactSubset(options, ['personalStoredBytes'])) {
+      throw new TypeError('Unknown fair share snapshot option');
+    }
+    const { personalStoredBytes = 0 } = options;
     this.#rollDay();
     return Object.freeze({ personalQuotaBytes: this.personalQuotaBytes(), contributionBytes: this.contributionBytes,
       contributionEvidenceFresh: this.contributionEvidenceFresh(), contributionVerifiedAt: this.contributionVerifiedAt, personalStoredBytes,
       dailyUploadBytes: this.dailyBytes, dailyRequests: this.dailyRequests, activeRequests: this.activeRequests, reservedBytes: this.reservedBytes });
   }
-  reserve({ ownerId, bytes, personalStoredBytes = 0 } = {}) {
+  reserve(options = {}) {
+    if (!exactSubset(options, ['ownerId', 'bytes', 'personalStoredBytes'])) {
+      throw new TypeError('Unknown fair share reserve option');
+    }
+    const { ownerId, bytes, personalStoredBytes = 0 } = options;
     this.#rollDay();
     if (!NODE_ID.test(ownerId ?? '')) return { ok: false, reason: 'invalid-owner' };
     if (!Number.isSafeInteger(bytes) || bytes < 33 || bytes > this.maxChunkBytes) return { ok: false, reason: 'chunk-size-limit' };
@@ -77,8 +95,11 @@ export class FairSharePolicy {
 
 /** Per-node admission control against a single authenticated identity monopolizing this node. */
 export class PeerAbuseGuard {
-  constructor({ maxPeers = 10_000, maxDailyBytesPerPeer = 2 * 1024 ** 3, maxDailyRequestsPerPeer = 2_000,
-    maxConcurrentPerPeer = 4, now = () => Date.now() } = {}) {
+  constructor(options = {}) {
+    if (!exactSubset(options, ['maxPeers', 'maxDailyBytesPerPeer', 'maxDailyRequestsPerPeer',
+      'maxConcurrentPerPeer', 'now'])) throw new TypeError('Invalid peer abuse guard configuration');
+    const { maxPeers = 10_000, maxDailyBytesPerPeer = 2 * 1024 ** 3, maxDailyRequestsPerPeer = 2_000,
+      maxConcurrentPerPeer = 4, now = () => Date.now() } = options;
     if (![maxPeers, maxDailyBytesPerPeer, maxDailyRequestsPerPeer, maxConcurrentPerPeer].every(Number.isSafeInteger) ||
       maxPeers < 1 || maxDailyBytesPerPeer < 1 || maxDailyRequestsPerPeer < 1 || maxConcurrentPerPeer < 1 || typeof now !== 'function') throw new TypeError('Invalid peer abuse guard configuration');
     this.maxPeers = maxPeers; this.maxDailyBytesPerPeer = maxDailyBytesPerPeer; this.maxDailyRequestsPerPeer = maxDailyRequestsPerPeer;
@@ -140,9 +161,14 @@ function validPeerAbuseState(state) {
  * The state file is local policy data and must never be accepted from a peer.
  */
 export class PersistentPeerAbuseGuard {
-  constructor(root, { maxPeers = 10_000, maxDailyBytesPerPeer = 2 * 1024 ** 3,
-    maxDailyRequestsPerPeer = 2_000, maxConcurrentPerPeer = 4,
-    reservationTtlMs = 60_000, lockWaitMs = 5_000, now = () => Date.now() } = {}) {
+  constructor(root, options = {}) {
+    if (!exactSubset(options, ['maxPeers', 'maxDailyBytesPerPeer', 'maxDailyRequestsPerPeer',
+      'maxConcurrentPerPeer', 'reservationTtlMs', 'lockWaitMs', 'now'])) {
+      throw new TypeError('Invalid persistent peer abuse guard configuration');
+    }
+    const { maxPeers = 10_000, maxDailyBytesPerPeer = 2 * 1024 ** 3,
+      maxDailyRequestsPerPeer = 2_000, maxConcurrentPerPeer = 4,
+      reservationTtlMs = 60_000, lockWaitMs = 5_000, now = () => Date.now() } = options;
     if (typeof root !== 'string' || !root ||
       ![maxPeers, maxDailyBytesPerPeer, maxDailyRequestsPerPeer, maxConcurrentPerPeer, reservationTtlMs, lockWaitMs].every(Number.isSafeInteger) ||
       maxPeers < 1 || maxDailyBytesPerPeer < 1 || maxDailyRequestsPerPeer < 1 || maxConcurrentPerPeer < 1 ||

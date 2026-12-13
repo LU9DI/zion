@@ -75,3 +75,18 @@ test('runtime refuses an absent owner identity instead of silently misattributin
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('runtime refuses extra presented option fields', () => {
+  const base = () => ({
+    statePath: join(tmpdir(), 'zion-runtime-extra.json'),
+    sessionAuthority: { authenticateToken: () => null },
+    listOwnerIdentityIds: async () => [], deliver: async () => ({}),
+  });
+  const hidden = base();
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base(), bogus: 1 }, hidden,
+      { ...base(), [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => createInactivityNotificationRuntime(options),
+      /Unknown inactivity notification runtime option/);
+  }
+});

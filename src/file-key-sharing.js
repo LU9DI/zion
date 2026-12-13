@@ -10,6 +10,13 @@ const KEY_BYTES = 32;
 const ENVELOPE_FIELDS = ['type', 'protocol', 'cid', 'recipientKeyId', 'ephemeralPublicKeyPem', 'salt', 'nonce', 'ciphertext', 'tag'];
 const MESSAGE_FIELDS = ['version', 'nodeId', 'timestamp', 'nonce', 'payload', 'publicKeyPem', 'signature'];
 
+function exactSubset(value, known, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Reflect.ownKeys(value).some(k => !known.includes(k))) {
+    throw new TypeError(`Unknown ${label} option`);
+  }
+  return value;
+}
 function sha256(value) { return createHash('sha256').update(value).digest('hex'); }
 function publicKeyId(key) { return sha256(key.export({ type: 'spki', format: 'der' })); }
 function parsePublicKey(pem) {
@@ -57,7 +64,9 @@ export function generateFileKeyRecipientIdentity() {
  * Encrypt a 32-byte file key to one recipient device. The signed envelope binds the recipient,
  * CID, ephemeral key and ciphertext to the sender's Ed25519 node identity.
  */
-export function createFileKeyEnvelope(senderIdentity, recipientPublicKeyPem, { cid, fileKey, now = Date.now() } = {}) {
+export function createFileKeyEnvelope(senderIdentity, recipientPublicKeyPem, options = {}) {
+  exactSubset(options, ['cid', 'fileKey', 'now'], 'file key envelope creation');
+  const { cid, fileKey, now = Date.now() } = options;
   if (!senderIdentity?.privateKey || !/^[a-f0-9]{64}$/.test(senderIdentity.nodeId ?? '')) throw new TypeError('Invalid sender identity');
   if (!CID.test(cid ?? '')) throw new TypeError('Invalid content identifier');
   if (!Number.isSafeInteger(now) || now < 0) throw new RangeError('Invalid envelope timestamp');
@@ -103,11 +112,11 @@ export function createFileKeyEnvelope(senderIdentity, recipientPublicKeyPem, { c
  * trusted directory when sender authorization matters; signature validity alone is not trust.
  * The caller owns the returned 32-byte key and should zero it when finished.
  */
-export function openFileKeyEnvelope(message, recipientPrivateKeyPem, {
-  expectedCid, expectedSenderNodeId,
-} = {}) {
+export function openFileKeyEnvelope(message, recipientPrivateKeyPem, options = {}) {
+  exactSubset(options, ['expectedCid', 'expectedSenderNodeId'], 'file key envelope opening');
+  const { expectedCid, expectedSenderNodeId } = options;
   if (!message || typeof message !== 'object' || Array.isArray(message) ||
-      Object.keys(message).length !== MESSAGE_FIELDS.length || Object.keys(message).some(k => !MESSAGE_FIELDS.includes(k))) {
+      Reflect.ownKeys(message).length !== MESSAGE_FIELDS.length || Reflect.ownKeys(message).some(k => !MESSAGE_FIELDS.includes(k))) {
     throw new Error('Invalid signed key envelope');
   }
   if (!Number.isSafeInteger(message.timestamp) || message.timestamp < 0) throw new Error('Invalid key envelope timestamp');
@@ -116,7 +125,7 @@ export function openFileKeyEnvelope(message, recipientPrivateKeyPem, {
   if (expectedSenderNodeId !== undefined && checked.nodeId !== expectedSenderNodeId) throw new Error('Unexpected key envelope sender');
   const payload = checked.payload;
   if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
-      Object.keys(payload).length !== ENVELOPE_FIELDS.length || Object.keys(payload).some(k => !ENVELOPE_FIELDS.includes(k)) ||
+      Reflect.ownKeys(payload).length !== ENVELOPE_FIELDS.length || Reflect.ownKeys(payload).some(k => !ENVELOPE_FIELDS.includes(k)) ||
       payload.type !== 'FILE_KEY_ENVELOPE' || payload.protocol !== PROTOCOL ||
       !CID.test(payload.cid ?? '') || !/^[a-f0-9]{64}$/.test(payload.recipientKeyId ?? '') ||
       typeof payload.ephemeralPublicKeyPem !== 'string' || payload.ephemeralPublicKeyPem.length > 8192) {

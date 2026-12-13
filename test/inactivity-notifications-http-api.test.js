@@ -90,3 +90,15 @@ test('rejects duplicate query parameters and query on viewed route', async () =>
     assert.equal((await request(ctx.base, path, { method: 'POST', headers: auth('token-a') })).status, 400);
   } finally { await ctx.api.close(); rmSync(ctx.dir, { recursive: true, force: true }); }
 });
+
+test('refuses extra presented option fields', () => {
+  const base = () => ({ store: { list() {}, markViewed() {} },
+    sessionAuthority: { authenticateToken() {} } });
+  const hidden = base();
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base(), bogus: 1 }, hidden,
+      { ...base(), [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new InactivityNotificationsHttpApi(options),
+      /Unknown inactivity notifications http api option/);
+  }
+});

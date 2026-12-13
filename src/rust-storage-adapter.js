@@ -20,7 +20,11 @@ export class RustStorageError extends Error {
  * to JavaScript, so operators cannot mistake which implementation is active.
  */
 export class RustStorageAdapter {
-  constructor({ binaryPath, root, maxChunkBytes, maxStorageBytes, timeoutMs = 5000, spawn = nodeSpawn }) {
+  constructor(options = {}) {
+    const known = ['binaryPath', 'root', 'maxChunkBytes', 'maxStorageBytes', 'timeoutMs', 'spawn'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown rust storage adapter option');
+    const { binaryPath, root, maxChunkBytes, maxStorageBytes, timeoutMs = 5000, spawn = nodeSpawn } = options;
     if (typeof binaryPath !== 'string' || binaryPath.trim() === '') throw new TypeError('binaryPath is required');
     if (typeof root !== 'string' || root.trim() === '') throw new TypeError('root is required');
     if (!Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 33 || maxChunkBytes > 64 * 1024 * 1024) {

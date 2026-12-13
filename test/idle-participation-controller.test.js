@@ -72,3 +72,16 @@ test('pause hook failure is surfaced and retried on next evaluation', async () =
   assert.equal((await controller.evaluate({ telemetryHealthy: true, lastActivityAt: 0, pendingOperations: 0 })).state, 'paused');
   assert.equal(attempts, 2);
 });
+
+test('extra presented option fields are refused fail-closed', async () => {
+  const hooks = { pauseParticipation: async () => {}, resumeParticipation: async () => {} };
+  assert.throws(() => new IdleParticipationController({ ...hooks, extra: 1 }), /Unknown idle participation option/);
+  const hidden = { ...hooks };
+  Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new IdleParticipationController(hidden), /Unknown idle participation option/);
+  const sym = { ...hooks, [Symbol('s')]: 1 };
+  assert.throws(() => new IdleParticipationController(sym), /Unknown idle participation option/);
+  const controller = new IdleParticipationController(hooks);
+  assert.throws(() => controller.evaluate({ telemetryHealthy: true, lastActivityAt: 0, extra: 1 }),
+    /Unknown idle participation evaluate option/);
+});

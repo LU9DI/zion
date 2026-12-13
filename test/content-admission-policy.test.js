@@ -73,3 +73,47 @@ test('content verifiers fail closed on invalid clock/limit options', () => {
   assert.throws(() => createGatewayModerationDecision({ cid: 'cid:xyz', action: 'block', caseId: 'case-7', authorityId: 'gov-1', issuedAt: -100, expiresAt: 200, privateKeyPem: pem(k.privateKey) }), /timestamps/);
   assert.throws(() => new GatewayModerationRegistry({ authorityPublicKeyPem: pem(k.publicKey), authorityId: 'gov-1', now: 150 }), /clock/);
 });
+
+test('hidden extra fields refuse exact shape', () => {
+  const k = pair();
+  const m = createUploaderAttributionManifest({ cid: 'cid:abc', contentSha256: digest(Buffer.from('file')), uploaderPublicKeyPem: pem(k.publicKey), createdAt: 1000, nonce: '1234567890abcdef', privateKeyPem: pem(k.privateKey) });
+  assert.equal(verifyUploaderAttributionManifest(m, { now: 1001 }).valid, true);
+  assert.equal(verifyUploaderAttributionManifest(Object.defineProperty({ ...m }, 'extra', { value: 1, enumerable: false }), { now: 1001 }).valid, false);
+  assert.equal(verifyUploaderAttributionManifest({ ...m, [Symbol('extra')]: 1 }, { now: 1001 }).valid, false);
+  const d = createGatewayModerationDecision({ cid: 'cid:xyz', action: 'block', caseId: 'case-7', authorityId: 'gov-1', issuedAt: 100, expiresAt: 200, privateKeyPem: pem(k.privateKey) });
+  const opts = { authorityPublicKeyPem: pem(k.publicKey), expectedAuthorityId: 'gov-1', now: 150 };
+  assert.equal(verifyGatewayModerationDecision(d, opts).valid, true);
+  assert.equal(verifyGatewayModerationDecision(Object.defineProperty({ ...d }, 'extra', { value: 1, enumerable: false }), opts).valid, false);
+  assert.equal(verifyGatewayModerationDecision({ ...d, [Symbol('extra')]: 1 }, opts).valid, false);
+});
+
+test('content admission refuses extra presented option fields', () => {
+  const hidden = { authorityPublicKeyPem: 'x', authorityId: 'a' };
+  Object.defineProperty(hidden, 'bogus', { value: 1, enumerable: false });
+  for (const options of [{ authorityPublicKeyPem: 'x', authorityId: 'a', bogus: 1 }, hidden,
+      { authorityPublicKeyPem: 'x', authorityId: 'a', [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new GatewayModerationRegistry(options), /Unknown gateway moderation registry option/);
+  }
+  const ledger = new UploadStakeLedger();
+  const hiddenHold = { uploadId: 'u9', uploaderKeyFingerprint: 'k', amount: 1 };
+  Object.defineProperty(hiddenHold, 'bogus', { value: 1, enumerable: false });
+  for (const args of [{ uploadId: 'u9', uploaderKeyFingerprint: 'k', amount: 1, bogus: 1 }, hiddenHold,
+      { uploadId: 'u9', uploaderKeyFingerprint: 'k', amount: 1, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => ledger.hold(args), /Unknown stake hold option/);
+  }
+  assert.throws(() => ledger.adjudicate({ uploadId: 'u9', adjudicationId: 'a', outcome: 'release', authorized: true, bogus: 1 }),
+    /Unknown stake adjudicate option/);
+});
+
+test('content admission functions refuse extra presented option fields', () => {
+  const hidden = {};
+  Object.defineProperty(hidden, 'bogus', { value: 1, enumerable: false });
+  for (const options of [{ bogus: 1 }, hidden, { [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => screenContentHashLocally('x', options), /Unknown content screening option/);
+    assert.throws(() => createUploaderAttributionManifest(options), /Unknown uploader manifest creation option/);
+    assert.throws(() => verifyUploaderAttributionManifest({}, options), /Unknown uploader manifest verification option/);
+    assert.throws(() => createGatewayModerationDecision(options), /Unknown moderation decision creation option/);
+    assert.throws(() => verifyGatewayModerationDecision({}, options), /Unknown moderation decision verification option/);
+  }
+  assert.equal(screenContentHashLocally('x').accepted, true);
+});

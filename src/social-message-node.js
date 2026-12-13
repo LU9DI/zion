@@ -68,9 +68,12 @@ function boundedIntegerParam(params, name, fallback, min, max) {
  * TLS, identity trust management, or a production P2P transport.
  */
 export class SocialMessageNode {
-  constructor({ inbox, filePath, bearerToken, host = '127.0.0.1', port = 0, allowRemoteBinding = false,
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !['inbox','filePath','bearerToken','host','port','allowRemoteBinding','authorizeSender','authorizeRecipient','verifyEnvelope','verifyAcknowledgement','identityDirectory','authorizeInboxAccess','sessionAuthority','maxRequestsPerMinute'].includes(k))) throw new TypeError('Unknown social message node option');
+    const { inbox, filePath, bearerToken, host = '127.0.0.1', port = 0, allowRemoteBinding = false,
     authorizeSender = async () => false, authorizeRecipient = async () => false,
-    verifyEnvelope = verifySocialEnvelopeSignature, verifyAcknowledgement, identityDirectory = null, authorizeInboxAccess = async () => false, sessionAuthority = null, maxRequestsPerMinute = 120 } = {}) {
+    verifyEnvelope = verifySocialEnvelopeSignature, verifyAcknowledgement, identityDirectory = null, authorizeInboxAccess = async () => false, sessionAuthority = null, maxRequestsPerMinute = 120 } = options;
     if (!inbox && !filePath) throw new TypeError('inbox or filePath is required');
     if (typeof bearerToken !== 'string' || Buffer.byteLength(bearerToken) < 32 || Buffer.byteLength(bearerToken) > 4096) throw new TypeError('bearerToken must contain 32-4096 bytes');
     if (typeof authorizeSender !== 'function' || typeof authorizeRecipient !== 'function' || typeof verifyEnvelope !== 'function' || typeof authorizeInboxAccess !== 'function' || (verifyAcknowledgement !== undefined && typeof verifyAcknowledgement !== 'function')) throw new TypeError('authorization and verification callbacks are required');

@@ -49,3 +49,16 @@ test('rejects an oversized witness list before verifying any signature', () => {
   assert.equal(result.code, 'quorum-configuration-invalid');
   assert.equal(result.verifiedCount, 0);
 });
+
+test('refuses extra presented quorum option fields fail-closed', () => {
+  const base = { witnesses: [member('w1')], threshold: 1, expectedHistoryHeadSha256: head, now: 50_100, maxAgeMs: 500 };
+  assert.equal(verifyNotificationRecoveryAnchorFreshnessQuorum(base).valid, true);
+  for (const extra of [{ extra: 1 }, { [Symbol('extra')]: 1 }]) {
+    const result = verifyNotificationRecoveryAnchorFreshnessQuorum({ ...base, ...extra });
+    assert.equal(result.valid, false);
+    assert.equal(result.code, 'quorum-option-unknown');
+  }
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.equal(verifyNotificationRecoveryAnchorFreshnessQuorum(hidden).code, 'quorum-option-unknown');
+});

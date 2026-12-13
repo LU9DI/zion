@@ -29,7 +29,7 @@ const canonical = value => {
 // them, so two implementations cannot disagree about what was authorised.
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 const nodeIdFor = publicKey => createHash('sha256').update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
 // Canonical base64 only: Buffer.from(..., 'base64') silently ignores
 // whitespace and junk and tolerates missing padding, which would make the

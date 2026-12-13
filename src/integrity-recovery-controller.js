@@ -1,5 +1,10 @@
 import { randomBytes } from 'node:crypto';
 
+function exactSubset(options, allowed) {
+  return !!options && typeof options === 'object' && !Array.isArray(options) &&
+    Reflect.ownKeys(options).every(k => allowed.includes(k));
+}
+
 const STATES = new Set(['IDLE', 'QUARANTINED', 'STAGED', 'APPROVED', 'INSTALLING', 'RESTART_REQUIRED', 'FAILED']);
 
 /**
@@ -9,7 +14,10 @@ const STATES = new Set(['IDLE', 'QUARANTINED', 'STAGED', 'APPROVED', 'INSTALLING
  * provisioned independently of the potentially compromised node.
  */
 export class IntegrityRecoveryController {
-  constructor({ integrityGuard, releaseProvider, releaseVerifier, releaseInstaller, operatorAuthorizer, nodeController, audit = () => {} } = {}) {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !['integrityGuard', 'releaseProvider', 'releaseVerifier', 'releaseInstaller', 'operatorAuthorizer', 'nodeController', 'audit'].includes(k))) throw new TypeError('Unknown integrity recovery controller option');
+    const { integrityGuard, releaseProvider, releaseVerifier, releaseInstaller, operatorAuthorizer, nodeController, audit = () => {} } = options;
     if (!integrityGuard || typeof integrityGuard.status !== 'object' || typeof integrityGuard.assertHealthy !== 'function') throw new TypeError('A valid integrity guard is required');
     if (!releaseProvider || typeof releaseProvider.fetchApprovedRelease !== 'function') throw new TypeError('A trusted release provider is required');
     if (!releaseVerifier || typeof releaseVerifier.verifyStagedRelease !== 'function') throw new TypeError('A release verifier is required');
@@ -40,7 +48,11 @@ export class IntegrityRecoveryController {
     return Object.freeze({ state: this.state, incidentId: this.incidentId });
   }
 
-  async stage({ releaseVersion, expectedDigest } = {}) {
+  async stage(options = {}) {
+    if (!exactSubset(options, ['releaseVersion', 'expectedDigest'])) {
+      throw new TypeError('Unknown integrity recovery stage option');
+    }
+    const { releaseVersion, expectedDigest } = options;
     this.#requireState('QUARANTINED');
     if (typeof releaseVersion !== 'string' || !/^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(releaseVersion)) throw new TypeError('A pinned release version is required');
     if (typeof expectedDigest !== 'string' || !/^[a-f0-9]{64}$/.test(expectedDigest)) throw new TypeError('A pinned release digest is required');
@@ -59,7 +71,11 @@ export class IntegrityRecoveryController {
     }
   }
 
-  async approve({ operatorId, authorization } = {}) {
+  async approve(options = {}) {
+    if (!exactSubset(options, ['operatorId', 'authorization'])) {
+      throw new TypeError('Unknown integrity recovery approve option');
+    }
+    const { operatorId, authorization } = options;
     this.#requireState('STAGED');
     if (typeof operatorId !== 'string' || !operatorId.trim() || typeof authorization !== 'string' || !authorization.trim()) throw new TypeError('Explicit operator identity and authorization are required');
     const approved = await this.operatorAuthorizer.authorizeRecovery({ operatorId, authorization, incidentId: this.incidentId,

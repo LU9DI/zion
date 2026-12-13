@@ -127,3 +127,17 @@ test('refuses to persist invalid state before any pause side effect', async t =>
   assert.equal(restored.snapshot().pauseWarningSent, true);
   assert.equal(restored.snapshot().pauseApplied, false);
 });
+
+test('hidden or extra presented config fields are refused, not silently dropped', t => {
+  const root = mkdtempSync(join(tmpdir(), 'rea-inactivity-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const base = { statePath: join(root, 'state.json'), getCapacity: async () => 0, getUsage: async () => 0 };
+  const hidden = obj => { Object.defineProperty(obj, 'hidden', { value: 1 }); return obj; };
+  assert.throws(() => new InactivityResourcePolicy(hidden({ ...base })), /Invalid inactivity policy configuration/);
+  assert.throws(() => new InactivityResourcePolicy({ ...base, extra: 1 }), /Invalid inactivity policy configuration/);
+  assert.throws(() => new InactivityResourcePolicy({ ...base, options: hidden({}) }), /Invalid inactivity options/);
+  assert.throws(() => new InactivityResourcePolicy({ ...base, options: { bogus: 2 } }), /Invalid inactivity options/);
+  const options = {}; options[Symbol('x')] = 1;
+  assert.throws(() => new InactivityResourcePolicy({ ...base, options }), /Invalid inactivity options/);
+  assert.ok(new InactivityResourcePolicy(base));
+});

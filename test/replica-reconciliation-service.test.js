@@ -44,3 +44,16 @@ test('does not mark disconnected historical receipts unavailable without checkin
 test('rejects invalid reconciliation bounds', async () => {
   assert.throws(() => new ReplicaReconciliationService({ catalog: {}, transport: {}, storageService: {}, maxEntries: 0 }), /configuration/);
 });
+
+test('replica reconciliation refuses extra presented option/request fields', async () => {
+  const base = { catalog: { list: async () => [], recordAvailability: async () => ({}) }, transport: {}, storageService: {} };
+  for (const extra of [{ extra: 1 }, { [Symbol('x')]: 1 }]) {
+    assert.throws(() => new ReplicaReconciliationService({ ...base, ...extra }), /Unknown replica reconciliation option/);
+  }
+  const hidden = { ...base }; Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new ReplicaReconciliationService(hidden), /Unknown replica reconciliation option/);
+  const service = new ReplicaReconciliationService(base);
+  await assert.rejects(() => service.reconcile({ peers: [], extra: 1 }), /Unknown reconciliation request field/);
+  await assert.rejects(() => service.reconcile({ peers: [], [Symbol('x')]: 1 }), /Unknown reconciliation request field/);
+  assert.equal((await service.reconcile({ peers: [] })).scanned, 0);
+});

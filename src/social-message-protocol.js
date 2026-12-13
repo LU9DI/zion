@@ -18,7 +18,11 @@ const ENVELOPE_FIELDS = ['version', 'id', 'senderId', 'recipientId', 'createdAt'
 const ACK_FIELDS = ['version', 'recipientId', 'queueIds', 'createdAt', 'signature'];
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+// An array carrying extra enumerable/non-enumerable/symbol props presents
+// content the signature never covers (canonical maps elements only).
+const exactArray = value => Array.isArray(value) &&
+  Reflect.ownKeys(value).length === value.length + 1;
 // Canonical base64 only: Buffer.from(..., 'base64') silently ignores
 // whitespace/junk and tolerates missing padding, so the same bytes would
 // verify under many wire encodings.
@@ -192,7 +196,7 @@ export function verifySocialEnvelopeSignature(envelope, { trustedSenderSigningPu
 /** Creates a recipient-signed acknowledgement for a bounded set of queue items. */
 export function createSocialMessageAcknowledgement({ recipientId, queueIds, recipientSigningPrivateKeyPem, createdAt = Date.now() }) {
   requiredString(recipientId, 'recipientId');
-  if (!Array.isArray(queueIds) || queueIds.length < 1 || queueIds.length > 500 || queueIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id))) {
+  if (!exactArray(queueIds) || queueIds.length < 1 || queueIds.length > 500 || queueIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id))) {
     throw new TypeError('queueIds must contain 1 to 500 valid queue identifiers');
   }
   if (!Number.isSafeInteger(createdAt) || createdAt < 0) throw new TypeError('createdAt must be a non-negative safe integer');
@@ -208,7 +212,7 @@ export function verifySocialMessageAcknowledgement(ack, { trustedRecipientSignin
     if (!publicKeyOfType(trustedRecipientSigningPublicKeyPem, 'ed25519')) return false;
     requiredString(ack.recipientId, 'ack.recipientId');
     requiredString(ack.signature, 'ack.signature', MAX_SIGNATURE_CHARS);
-    if (!Array.isArray(ack.queueIds) || ack.queueIds.length < 1 || ack.queueIds.length > 500 || ack.queueIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id))) return false;
+    if (!exactArray(ack.queueIds) || ack.queueIds.length < 1 || ack.queueIds.length > 500 || ack.queueIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id))) return false;
     if (new Set(ack.queueIds).size !== ack.queueIds.length || [...ack.queueIds].sort().some((id, i) => id !== ack.queueIds[i])) return false;
     if (!Number.isSafeInteger(ack.createdAt) || ack.createdAt > now + 30_000 || now - ack.createdAt > maxAgeMs) return false;
     const { signature, ...payload } = ack;
@@ -259,7 +263,11 @@ export function decryptSocialMessage({
  */
 export class SocialMessageReplayGuard {
   #seen = new Map(); // JSON [senderId, id] -> seenAt; unambiguous even when IDs contain ':'
-  constructor({ maxEntries = 10_000, ttlMs = 7 * 24 * 60 * 60 * 1000, now = () => Date.now() } = {}) {
+  constructor(options = {}) {
+    const known = ['maxEntries', 'ttlMs', 'now'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown social replay guard option');
+    const { maxEntries = 10_000, ttlMs = 7 * 24 * 60 * 60 * 1000, now = () => Date.now() } = options;
     if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) throw new TypeError('maxEntries must be a positive safe integer');
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1) throw new TypeError('ttlMs must be a positive safe integer');
     this.maxEntries = maxEntries;

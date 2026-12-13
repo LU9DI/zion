@@ -27,3 +27,13 @@ test('rejects an oversized revocation history before verifying any signature', (
   const result = verifyNotificationRecoveryAnchorKeyRevocations({ events: Array(10_001).fill(null), authorityPublicKey: authority.publicKey, now: 100 });
   assert.deepEqual(result, { valid: false, code: 'revocation-history-too-large', verifiedCount: 0, revokedSignerKeyIds: [] });
 });
+test('rejects hidden extra revocation event fields', () => {
+  const authority = pair();
+  const a = createNotificationRecoveryAnchorKeyRevocation({ eventId: 'rev-1', revokedSignerKeyId: 'anchor-key-7', reasonCode: 'KEY_COMPROMISED', issuedAt: 100, authorityPrivateKey: authority.privateKey });
+  const hidden = { ...a }; Object.defineProperty(hidden, 'extra', { value: 1, enumerable: false });
+  const symbol = { ...a, [Symbol('extra')]: 1 };
+  for (const event of [hidden, symbol]) {
+    const result = verifyNotificationRecoveryAnchorKeyRevocations({ events: [event], authorityPublicKey: authority.publicKey, now: 100 });
+    assert.equal(result.valid, false); assert.equal(result.code, 'revocation-event-malformed');
+  }
+});

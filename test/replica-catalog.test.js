@@ -122,3 +122,38 @@ test('write ceiling mirrors the read ceiling so growth cannot brick the catalog'
   // A ceiling above the read maximum is invalid configuration.
   assert.throws(() => new ReplicaCatalog(root, { maxFileBytes: 64 * 1024 * 1024 + 1 }), /Invalid replica catalog configuration/);
 });
+
+test('hidden or extra presented fields are refused, not silently dropped', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'rea-catalog-')); t.after(() => rm(root, { recursive: true, force: true }));
+  const catalog = new ReplicaCatalog(root); await catalog.init();
+  const chunkId = id('chunk'), nodeId = id('node');
+  const hidden = (obj) => { Object.defineProperty(obj, 'hidden', { value: 1 }); return obj; };
+  await assert.rejects(catalog.recordReplication(hidden({ chunkId, bytes: 100 })), /Invalid replication metadata/);
+  await assert.rejects(catalog.recordReplication({ chunkId, bytes: 100, extra: 1 }), /Invalid replication metadata/);
+  await assert.rejects(catalog.recordReplication({ chunkId, bytes: 100, receipts: [hidden(receipt(chunkId, nodeId))] }), /Invalid replication receipt metadata/);
+  const receipts = [receipt(chunkId, nodeId)]; receipts.extra = 1;
+  await assert.rejects(catalog.recordReplication({ chunkId, bytes: 100, receipts }), /Invalid replication metadata/);
+  await catalog.recordReplication({ chunkId, bytes: 100, desiredReplicas: 1, receipts: [receipt(chunkId, nodeId)] });
+  await assert.rejects(catalog.recordAvailability(hidden({ chunkId, observations: [] })), /Invalid availability observations/);
+  await assert.rejects(catalog.recordAvailability({ chunkId, observations: [hidden({ nodeId, available: true, checkedAt: 1, reason: 'verified' })] }), /Invalid availability observation/);
+  const observations = [{ nodeId, available: true, checkedAt: 1, reason: 'verified' }]; observations[Symbol('x')] = 1;
+  await assert.rejects(catalog.recordAvailability({ chunkId, observations }), /Invalid availability observations/);
+});
+
+test('replica catalog refuses extra presented option fields', async t => {
+  const hidden = {};
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ bogus: 1 }, hidden, { [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new ReplicaCatalog('/tmp/zion-x', options),
+      /Unknown replica catalog option/);
+  }
+  const root = await mkdtemp(path.join(tmpdir(), 'rea-catalog-')); t.after(() => rm(root, { recursive: true, force: true }));
+  const catalog = new ReplicaCatalog(root); await catalog.init();
+  const hiddenList = { limit: 5 };
+  Object.defineProperty(hiddenList, 'bogus', { value: 1 });
+  for (const options of [{ limit: 5, bogus: 1 }, hiddenList, { limit: 5, [Symbol('bogus')]: 1 }]) {
+    await assert.rejects(catalog.list(options), /Unknown replica catalog list option/);
+  }
+  assert.deepEqual(await catalog.list({ limit: 5 }), []);
+  assert.deepEqual(await catalog.list(), []);
+});

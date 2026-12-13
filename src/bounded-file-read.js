@@ -12,9 +12,15 @@ import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } fr
  */
 export const MAX_BOUNDED_READ_BYTES = 128 * 1024 * 1024;
 const assertCeiling = maxBytes => { if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > MAX_BOUNDED_READ_BYTES) throw new TypeError('Invalid bounded read ceiling'); };
+const refuseSymlinkOf = options => {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => k !== 'noFollow')) throw new TypeError('Unknown bounded read option');
+  return options.noFollow ?? true;
+};
 
-export async function readBoundedFile(filePath, maxBytes, { noFollow: refuseSymlink = true } = {}) {
+export async function readBoundedFile(filePath, maxBytes, options = {}) {
   assertCeiling(maxBytes);
+  const refuseSymlink = refuseSymlinkOf(options);
   const noFollow = refuseSymlink ? (fsConstants.O_NOFOLLOW ?? 0) : 0;
   const handle = await open(filePath, fsConstants.O_RDONLY | noFollow);
   try {
@@ -81,8 +87,9 @@ export async function readLockOwnerFile(filePath) {
 
 
 /** Synchronous counterpart for the small persisted-state stores. */
-export function readBoundedFileSync(filePath, maxBytes, { noFollow: refuseSymlink = true } = {}) {
+export function readBoundedFileSync(filePath, maxBytes, options = {}) {
   assertCeiling(maxBytes);
+  const refuseSymlink = refuseSymlinkOf(options);
   const noFollow = refuseSymlink ? (fsConstants.O_NOFOLLOW ?? 0) : 0;
   const fd = openSync(filePath, fsConstants.O_RDONLY | noFollow);
   try {

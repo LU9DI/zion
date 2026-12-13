@@ -326,7 +326,11 @@ export class InactivityNotificationStore {
     });
   }
 
-  constructor({ statePath, now = nowIso, maxRecords = MAX_RECORDS, lockTimeoutMs = 10_000, staleLockMs = 30_000, syncDirectory = syncDirectoryEntry } = {}) {
+  constructor(options = {}) {
+    const known = ['statePath', 'now', 'maxRecords', 'lockTimeoutMs', 'staleLockMs', 'syncDirectory'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown inactivity notification store option');
+    const { statePath, now = nowIso, maxRecords = MAX_RECORDS, lockTimeoutMs = 10_000, staleLockMs = 30_000, syncDirectory = syncDirectoryEntry } = options;
     if (typeof statePath !== 'string' || !statePath.trim() || typeof now !== 'function' || typeof syncDirectory !== 'function' || !Number.isSafeInteger(maxRecords) || maxRecords < 1 || maxRecords > MAX_RECORDS || !Number.isSafeInteger(lockTimeoutMs) || lockTimeoutMs < 100 || lockTimeoutMs > 120_000 || !Number.isSafeInteger(staleLockMs) || staleLockMs < 1_000 || staleLockMs > 24 * 60 * 60 * 1000) {
       throw new TypeError('Invalid inactivity notification store configuration');
     }
@@ -458,7 +462,10 @@ export class InactivityNotificationStore {
     }
   }
 
-  enqueue({ ownerIdentityId, event, eventKey = null } = {}) {
+  enqueue(args = {}) {
+    if (!args || typeof args !== 'object' || Array.isArray(args) ||
+        Reflect.ownKeys(args).some(k => !['ownerIdentityId', 'event', 'eventKey'].includes(k))) throw new TypeError('Unknown notification enqueue option');
+    const { ownerIdentityId, event, eventKey = null } = args;
     const owner = cleanText(ownerIdentityId, 256, 'owner identity');
     if (!event || typeof event !== 'object' || !TYPES.has(event.type)) throw new TypeError('Invalid inactivity notification event');
     const type = event.type;
@@ -487,7 +494,10 @@ export class InactivityNotificationStore {
     });
   }
 
-  list(ownerIdentityId, { status = 'all', limit = 100 } = {}) {
+  list(ownerIdentityId, args = {}) {
+    if (!args || typeof args !== 'object' || Array.isArray(args) ||
+        Reflect.ownKeys(args).some(k => !['status', 'limit'].includes(k))) throw new TypeError('Unknown notification list option');
+    const { status = 'all', limit = 100 } = args;
     const owner = cleanText(ownerIdentityId, 256, 'owner identity');
     if (!['all', 'pending', 'delivered', 'ambiguous'].includes(status) || !Number.isSafeInteger(limit) || limit < 1 || limit > 500) throw new TypeError('Invalid notification list options');
     return this.#exclusive(async () => Object.freeze(this.state.notifications
@@ -495,7 +505,10 @@ export class InactivityNotificationStore {
       .slice(-limit).reverse().map(item => Object.freeze({ ...item }))));
   }
 
-  claimDelivery(ownerIdentityId, notificationId, { leaseMs = 120_000 } = {}) {
+  claimDelivery(ownerIdentityId, notificationId, args = {}) {
+    if (!args || typeof args !== 'object' || Array.isArray(args) ||
+        Reflect.ownKeys(args).some(k => !['leaseMs'].includes(k))) throw new TypeError('Unknown notification claim option');
+    const { leaseMs = 120_000 } = args;
     const owner = cleanText(ownerIdentityId, 256, 'owner identity');
     const id = cleanText(notificationId, 64, 'notification ID');
     if (!Number.isSafeInteger(leaseMs) || leaseMs < 1_000 || leaseMs > 15 * 60 * 1000) throw new TypeError('Invalid delivery lease duration');
@@ -833,7 +846,10 @@ export class InactivityNotificationStore {
 
 /** Bridges policy events to the durable outbox. Optional inline delivery is fenced
  * with the same claim/intent/ambiguity protocol as the background worker. */
-export function createInactivityNotificationAdapter({ store, ownerIdentityId, deliver = null } = {}) {
+export function createInactivityNotificationAdapter(options = {}) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+    Reflect.ownKeys(options).some(k => !['store','ownerIdentityId','deliver'].includes(k))) throw new TypeError('Unknown inactivity notification adapter option');
+  const { store, ownerIdentityId, deliver = null } = options;
   if (!store || typeof store.enqueue !== 'function' || typeof store.list !== 'function' ||
       typeof store.claimDelivery !== 'function' || typeof store.recordAttempt !== 'function' ||
       typeof store.markDeliveryStarted !== 'function' || typeof store.markDeliveryAmbiguous !== 'function' ||

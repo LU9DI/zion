@@ -77,3 +77,34 @@ test('announcement applies its timeout to local availability checks', async () =
   await assert.rejects(discovery.announce(chunk), /timed out/);
   assert.equal(routing.calls.provide.length, 0);
 });
+
+
+test('DHT constructors refuse extra presented option fields', () => {
+  const contentRouting = { provide() {}, findProviders() {} };
+  const routing = fakeRouting();
+  for (const decorate of [o => { o.surprise = true; },
+    o => Object.defineProperty(o, 'surprise', { value: true }),
+    o => { o[Symbol('surprise')] = true; }]) {
+    const adapterOptions = { contentRouting, cidForChunk: () => ({}) };
+    decorate(adapterOptions);
+    assert.throws(() => new Libp2pContentRoutingAdapter(adapterOptions),
+      /Unknown DHT adapter option/);
+    const discoveryOptions = { routing, hasChunk: async () => true };
+    decorate(discoveryOptions);
+    assert.throws(() => new DhtProviderDiscovery(discoveryOptions),
+      /Unknown DHT discovery option/);
+  }
+});
+
+test('libp2p adapter refuses extra presented call option fields', async () => {
+  const adapter = new Libp2pContentRoutingAdapter({
+    contentRouting: { async provide() {}, async *findProviders() {} },
+    cidForChunk: async id => id
+  });
+  const hidden = {};
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ bogus: 1 }, hidden, { [Symbol('bogus')]: 1 }]) {
+    await assert.rejects(adapter.provideChunk(chunk, options), /Unknown DHT adapter call option/);
+    assert.throws(() => adapter.findChunkProviders(chunk, options), /Unknown DHT adapter call option/);
+  }
+});

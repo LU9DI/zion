@@ -50,3 +50,14 @@ test('signed manifest rejects signature tampering and identity substitution', ()
   assert.equal(verifySignedManifest({ ...manifest, fileId: 'c'.repeat(64) }).reason, 'bad-signature');
   assert.equal(verifySignedManifest({ ...manifest, ownerNodeId: 'd'.repeat(64) }).reason, 'identity-mismatch');
 });
+
+
+test('signed manifest rejects hidden extra manifest and chunk fields', () => {
+  const manifest = createSignedManifest(createNodeIdentity(), chunks, { createdAt: 1234 });
+  const hidden = { ...manifest }; Object.defineProperty(hidden, 'extra', { value: 1, enumerable: false });
+  const symbol = { ...manifest, [Symbol('extra')]: 1 };
+  const chunkHidden = { ...manifest, chunks: [Object.defineProperty({ ...chunks[0] }, 'extra', { value: 1, enumerable: false }), chunks[1]] };
+  assert.equal(verifySignedManifest(hidden).ok, false);
+  assert.equal(verifySignedManifest(symbol).ok, false);
+  assert.equal(verifySignedManifest(chunkHidden).reason, 'invalid-chunk');
+});

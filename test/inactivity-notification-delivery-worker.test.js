@@ -434,3 +434,23 @@ test('provider success whose receipt cannot be persisted is fenced into ambiguit
     await worker.stop();
   } finally { f.close(); }
 });
+
+test('worker refuses extra presented option fields', async () => {
+  const f = fixture();
+  try {
+    const base = { store: f.store, listOwnerIdentityIds: async () => [],
+      deliver: async () => ({}), setIntervalFn: () => ({ unref() {} }) };
+    for (const extra of [{ extra: 1 }, { [Symbol('x')]: 1 }]) {
+      assert.throws(() => new InactivityNotificationDeliveryWorker({ ...base, ...extra }),
+        /Unknown notification delivery worker option/);
+    }
+    const hidden = { ...base };
+    Object.defineProperty(hidden, 'hidden', { value: 1 });
+    assert.throws(() => new InactivityNotificationDeliveryWorker(hidden),
+      /Unknown notification delivery worker option/);
+    const worker = new InactivityNotificationDeliveryWorker(base);
+    assert.throws(() => worker.start({ runImmediately: false, extra: 1 }),
+      /Unknown notification delivery worker option/);
+    await worker.stop();
+  } finally { f.close(); }
+});

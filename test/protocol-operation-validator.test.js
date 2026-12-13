@@ -100,3 +100,12 @@ test('seeded adversarial mutations never throw and extra fields never validate',
     if (i % 2 === 0) assert.equal(result.ok, false, `injected field at ${i}`);
   }
 });
+
+test('rejects hidden extra operation fields outside the exact shape', () => {
+  const plain = { type: 'PING', nonce: 'n1' };
+  assert.equal(validateProtocolOperation(plain, { genesis }).ok, true);
+  const hidden = { ...plain }; Object.defineProperty(hidden, 'extra', { value: 1, enumerable: false });
+  assert.equal(validateProtocolOperation(hidden, { genesis }).ok, false);
+  const sym = { ...plain }; sym[Symbol('extra')] = 1;
+  assert.equal(validateProtocolOperation(sym, { genesis }).ok, false);
+});

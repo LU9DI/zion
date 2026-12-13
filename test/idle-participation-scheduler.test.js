@@ -61,3 +61,15 @@ test('reports bounded hook failures without terminating future scheduling', asyn
   assert.deepEqual(second, { state: 'active' });
   await scheduler.stop();
 });
+
+test('refuses extra presented option fields fail-closed', () => {
+  const base = { controller: { evaluate: async () => ({}) }, getTelemetry: async () => ({}) };
+  for (const extra of [{ nope: 1 }, Object.defineProperty({ ...base }, 'hidden', { value: 1 }),
+      { ...base, [Symbol('x')]: 1 }]) {
+    assert.throws(() => new IdleParticipationScheduler(extra), /Unknown idle participation scheduler option/);
+  }
+  const scheduler = new IdleParticipationScheduler(base);
+  for (const extra of [{ nope: 1 }, Object.defineProperty({}, 'hidden', { value: 1 }), { [Symbol('x')]: 1 }]) {
+    assert.throws(() => scheduler.start(extra), /Unknown idle participation scheduler start option/);
+  }
+});

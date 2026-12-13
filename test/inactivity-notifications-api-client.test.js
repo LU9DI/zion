@@ -42,3 +42,21 @@ test('notification client fails closed without a session and maps server failure
   const unavailable = loadClient().create({ getAccessToken: () => 't', fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({ error: 'internal_error' }) }) });
   await assert.rejects(unavailable.list(), error => error.status === 503 && /indisponível/.test(error.message));
 });
+
+test('notification client refuses extra presented option fields fail-closed', async () => {
+  const base = { getAccessToken: () => 't', fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, notifications: [] }) }) };
+  for (const extra of [{ extra: 1 }, { [Symbol('extra')]: 1 }]) {
+    assert.throws(() => loadClient().create({ ...base, ...extra }), /Unknown inactivity notifications api client option/);
+  }
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => loadClient().create(hidden), /Unknown inactivity notifications api client option/);
+  const client = loadClient().create(base);
+  for (const extra of [{ extra: 1 }, { [Symbol('extra')]: 1 }]) {
+    assert.throws(() => client.list({ status: 'all', ...extra }), /Unknown inactivity notifications list option/);
+  }
+  const hiddenList = { status: 'all' };
+  Object.defineProperty(hiddenList, 'hidden', { value: 1 });
+  assert.throws(() => client.list(hiddenList), /Unknown inactivity notifications list option/);
+  assert.equal((await client.list({ status: 'all', limit: 1 })).ok, true);
+});

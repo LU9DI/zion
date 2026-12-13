@@ -57,3 +57,13 @@ test('report is immutable and rejects oversized inputs', () => {
   assert.equal(Object.isFrozen(report.counts), true);
   assert.throws(() => buildNotificationRecoveryReconciliationReport({ beforeRecords: new Array(5001), restoredRecords: [] }), /Invalid pre-recovery records/);
 });
+
+test('reconciliation report refuses extra presented option fields', () => {
+  const base = { beforeRecords: [], restoredRecords: [] };
+  assert.equal(buildNotificationRecoveryReconciliationReport(base).automaticResendsPerformed, 0);
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => buildNotificationRecoveryReconciliationReport(options), /Unknown notification recovery reconciliation option/);
+  }
+});

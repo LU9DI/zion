@@ -37,6 +37,15 @@ test('genesis rejects missing fields, unknown fields, and invalid mandatory safe
   assert.throws(() => validateGenesisDocument({ ...draft(), rules: { ...draft().rules, breakingChangesRequireNewNetwork: false } }), /mandatory/);
 });
 
+test('genesis rejects non-enumerable and symbol extra fields', () => {
+  const hidden = draft();
+  Object.defineProperty(hidden, 'unreviewedUpgradeKey', { value: 'secret', enumerable: false });
+  assert.throws(() => validateGenesisDocument(hidden), /missing or unknown/);
+  const nested = draft();
+  Object.defineProperty(nested.crypto, Symbol('extra'), { value: 'secret' });
+  assert.throws(() => validateGenesisDocument(nested), /missing or unknown/);
+});
+
 test('genesis rejects inconsistent and out-of-range limits', () => {
   assert.throws(() => validateGenesisDocument({ ...draft(), limits: { ...draft().limits, maxMessageBytes: 300000 } }), /cannot exceed/);
   assert.throws(() => validateGenesisDocument({ ...draft(), erasureCoding: { ...draft().erasureCoding, dataShards: 0 } }), /data shard count/);

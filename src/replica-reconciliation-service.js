@@ -4,7 +4,11 @@ const SHA256 = /^[a-f0-9]{64}$/;
 
 /** Checks known replicas without treating an old signed receipt as proof of present availability. */
 export class ReplicaReconciliationService {
-  constructor({ catalog, transport, storageService, maxEntries = 1000, maxPeersPerChunk = 32, requestTimeoutMs = 10_000, now = () => Date.now() } = {}) {
+  constructor(options = {}) {
+    const known = ['catalog', 'transport', 'storageService', 'maxEntries', 'maxPeersPerChunk', 'requestTimeoutMs', 'now'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown replica reconciliation option');
+    const { catalog, transport, storageService, maxEntries = 1000, maxPeersPerChunk = 32, requestTimeoutMs = 10_000, now = () => Date.now() } = options;
     if (!catalog || typeof catalog.list !== 'function' || typeof catalog.recordAvailability !== 'function' || !transport || !storageService ||
       !Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 10_000 ||
       !Number.isSafeInteger(maxPeersPerChunk) || maxPeersPerChunk < 1 || maxPeersPerChunk > 256 ||
@@ -15,7 +19,10 @@ export class ReplicaReconciliationService {
     this.maxEntries = maxEntries; this.maxPeersPerChunk = maxPeersPerChunk; this.requestTimeoutMs = requestTimeoutMs; this.now = now;
   }
 
-  async reconcile({ peers, limit = this.maxEntries } = {}) {
+  async reconcile(args = {}) {
+    if (!args || typeof args !== 'object' || Array.isArray(args) ||
+      Reflect.ownKeys(args).some(k => !['peers', 'limit'].includes(k))) throw new TypeError('Unknown reconciliation request field');
+    const { peers, limit = this.maxEntries } = args;
     if (!Array.isArray(peers) || !Number.isSafeInteger(limit) || limit < 1 || limit > this.maxEntries) throw new TypeError('Invalid reconciliation request');
     const peerById = new Map();
     for (const peer of peers) {

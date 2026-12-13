@@ -526,3 +526,40 @@ test('bad clock cannot brick the outbox: write mirrors the load timestamp schema
     assert.equal(listed[0].viewedAt, null);
   } finally { f.close(); }
 });
+
+test('notification store refuses extra presented option fields', () => {
+  const base = { statePath: join(tmpdir(), 'zion-notifications-extra', 'notifications.json') };
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new InactivityNotificationStore(options), /Unknown inactivity notification store option/);
+  }
+});
+
+test('notification adapter refuses extra presented option fields', () => {
+  const f = fixture();
+  try {
+    const base = { store: f.store, ownerIdentityId: 'alice' };
+    assert.equal(typeof createInactivityNotificationAdapter(base), 'function');
+    const hidden = { ...base };
+    Object.defineProperty(hidden, 'bogus', { value: 1 });
+    for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+      assert.throws(() => createInactivityNotificationAdapter(options), /Unknown inactivity notification adapter option/);
+    }
+  } finally { f.close(); }
+});
+
+test('notification enqueue/list/claim refuse extra presented option fields', async () => {
+  const f = fixture();
+  try {
+    const hidden = { status: 'all' };
+    Object.defineProperty(hidden, 'bogus', { value: 1 });
+    for (const options of [{ bogus: 1 }, hidden, { [Symbol('bogus')]: 1 }]) {
+      assert.throws(() => f.store.list('alice', options), /Unknown notification list option/);
+      assert.throws(() => f.store.claimDelivery('alice', 'x', options), /Unknown notification claim option/);
+      assert.throws(() => f.store.enqueue({ ownerIdentityId: 'alice', event: event(), ...options }),
+        /Unknown notification enqueue option/);
+    }
+    assert.equal((await f.store.list('alice', { status: 'all', limit: 10 })).length, 0);
+  } finally { f.close(); }
+});

@@ -55,3 +55,14 @@ test('persists the shared storage quota across store instances and restarts', as
   await third.init();
   assert.equal(await third.getCapacityBytes(), 256, 'quota remains after a fresh store instance initializes');
 });
+
+test('refuses extra presented option fields', () => {
+  const store = { getCapacityBytes() {}, setCapacityBytes() {}, auditInventory() {} };
+  const hidden = { store };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ store, bogus: 1 }, hidden,
+      { store, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => createInactivityStorageAdapter(options),
+      /Unknown inactivity storage adapter option/);
+  }
+});

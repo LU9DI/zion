@@ -16,7 +16,12 @@ const DEFAULT_MAX_CHECKPOINT_BYTES = 16 * 1024 * 1024;
 
 /** Stores already-encrypted REAC1 envelopes without possessing users' encryption keys. */
 export class OpaqueReplicaStore {
-  constructor(root, { maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES, maxStorageBytes = DEFAULT_MAX_STORAGE_BYTES } = {}) {
+  constructor(root, options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !['maxChunkBytes', 'maxStorageBytes'].includes(k))) {
+      throw new TypeError('Unknown opaque replica store option');
+    }
+    const { maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES, maxStorageBytes = DEFAULT_MAX_STORAGE_BYTES } = options;
     if (!Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 33 || maxChunkBytes > 64 * 1024 * 1024) throw new RangeError('Invalid opaque chunk limit');
     if (!Number.isSafeInteger(maxStorageBytes) || maxStorageBytes < maxChunkBytes || maxStorageBytes > Number.MAX_SAFE_INTEGER) throw new RangeError('Invalid opaque storage quota');
     this.root = path.resolve(root); this.maxChunkBytes = maxChunkBytes; this.maxStorageBytes = maxStorageBytes;
@@ -382,7 +387,12 @@ export class OpaqueReplicaStore {
 
 /** Bounded segmented transfer handler. Call from PeerTransport.onMessage. */
 export class PeerStorageService {
-  constructor({ identity, store, maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES, partBytes = DEFAULT_PART_BYTES,
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !['identity', 'store', 'maxChunkBytes', 'partBytes', 'maxTransfers', 'maxBufferedBytes', 'transferTtlMs', 'abuseGuard', 'integrityGuard', 'now', 'maxTransfersPerPeer', 'maxBufferedBytesPerPeer', 'maxConcurrentGets', 'maxConcurrentGetsPerPeer', 'maxPendingGets', 'maxPendingGetsPerPeer', 'getByteBudgetPerPeerPerMinute'].includes(k))) {
+      throw new TypeError('Unknown peer storage service option');
+    }
+    let { identity, store, maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES, partBytes = DEFAULT_PART_BYTES,
     maxTransfers = 8, maxBufferedBytes = 16 * 1024 * 1024, transferTtlMs = 30_000, abuseGuard = new PeerAbuseGuard(), integrityGuard = null, now = () => Date.now(),
     // Fair-share (M4): no single authenticated peer may occupy the whole global
     // transfer/buffer pool or drain reads unbounded. Per-peer defaults are half
@@ -393,7 +403,7 @@ export class PeerStorageService {
     maxTransfersPerPeer = null, maxBufferedBytesPerPeer = null,
     maxConcurrentGets = null, maxConcurrentGetsPerPeer = null,
     maxPendingGets = 64, maxPendingGetsPerPeer = 16,
-    getByteBudgetPerPeerPerMinute = 128 * 1024 * 1024 } = {}) {
+    getByteBudgetPerPeerPerMinute = 128 * 1024 * 1024 } = options;
     if (!identity?.privateKey || !store || !Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 33 ||
       !Number.isSafeInteger(partBytes) || partBytes < 1024 || partBytes > 128 * 1024 ||
       !Number.isSafeInteger(maxTransfers) || maxTransfers < 1 || !Number.isSafeInteger(maxBufferedBytes) || maxBufferedBytes < maxChunkBytes ||

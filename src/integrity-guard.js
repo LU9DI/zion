@@ -12,7 +12,7 @@ const MAX_FILES = 5000;
 // before its digest is compared.
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 async function hashFileStreaming(target) {
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(target)) hash.update(chunk);
@@ -24,8 +24,14 @@ const canonical = value => {
     if (!Number.isSafeInteger(value) || value < 0) throw new TypeError('Integrity manifest numbers must be safe non-negative integers');
     return JSON.stringify(value);
   }
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (Array.isArray(value)) {
+    // Extra props on the array are presented content the signature
+    // would not cover if canonical mapped only the elements.
+    if (Reflect.ownKeys(value).length !== value.length + 1) throw new TypeError('Integrity manifest array extra fields are forbidden');
+    return `[${value.map(canonical).join(',')}]`;
+  }
   if (value && typeof value === 'object' && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)) {
+    if (Reflect.ownKeys(value).length !== Object.keys(value).length) throw new TypeError('Integrity manifest hidden extra fields are forbidden');
     return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
   }
   throw new TypeError('Unsupported integrity manifest value');
@@ -37,7 +43,11 @@ const canonical = value => {
  * This module is defense-in-depth, not a secure-boot boundary against an administrator/root attacker.
  */
 export class IntegrityGuard {
-  constructor({ root, manifest, trustedPublicKey, expectedReleaseVersion, requiredPaths, verificationIntervalMs = 5000, onQuarantine = null } = {}) {
+  constructor(options = {}) {
+    const known = ['root', 'manifest', 'trustedPublicKey', 'expectedReleaseVersion', 'requiredPaths', 'verificationIntervalMs', 'onQuarantine'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown integrity guard option');
+    const { root, manifest, trustedPublicKey, expectedReleaseVersion, requiredPaths, verificationIntervalMs = 5000, onQuarantine = null } = options;
     if (typeof root !== 'string' || !root || !manifest || typeof trustedPublicKey !== 'string' || !trustedPublicKey.trim() || trustedPublicKey.length > 512) {
       throw new TypeError('IntegrityGuard requires root, manifest, and an externally trusted public key');
     }

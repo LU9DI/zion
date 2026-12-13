@@ -25,10 +25,14 @@ function validatePeer(peer) {
  * cannot turn an unauthenticated socket into a trusted peer.
  */
 export class P2PBootstrapCoordinator {
-  constructor({
-    bootstrapPeers, dialPeer, disconnectPeer = async () => {},
-    minConnected = 2, maxConcurrent = 4, timeoutMs = 8_000,
-  } = {}) {
+  constructor(options = {}) {
+    const known = ['bootstrapPeers', 'dialPeer', 'disconnectPeer', 'minConnected', 'maxConcurrent', 'timeoutMs'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown bootstrap coordinator option');
+    const {
+      bootstrapPeers, dialPeer, disconnectPeer = async () => {},
+      minConnected = 2, maxConcurrent = 4, timeoutMs = 8_000,
+    } = options;
     if (!Array.isArray(bootstrapPeers) || bootstrapPeers.length < 2 || bootstrapPeers.length > MAX_BOOTSTRAP_PEERS ||
         typeof dialPeer !== 'function' || typeof disconnectPeer !== 'function' ||
         !Number.isSafeInteger(minConnected) || minConnected < 2 || minConnected > bootstrapPeers.length ||
@@ -66,7 +70,12 @@ export class P2PBootstrapCoordinator {
     });
   }
 
-  start({ signal } = {}) {
+  start(args = {}) {
+    if (!args || typeof args !== 'object' || Array.isArray(args) ||
+        Reflect.ownKeys(args).some(k => k !== 'signal')) {
+      return Promise.reject(new TypeError('Unknown bootstrap coordinator start option'));
+    }
+    const { signal } = args;
     if (this.state === 'starting' && this.startPromise) return this.startPromise;
     if (this.state !== 'stopped') return Promise.reject(new Error('Cannot start bootstrap coordinator from state ' + this.state));
     if (signal !== undefined && (!signal || typeof signal.addEventListener !== 'function' || typeof signal.aborted !== 'boolean')) {

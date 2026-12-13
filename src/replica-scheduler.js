@@ -4,13 +4,18 @@ const MAX_ID_CHARS = 256;
 const MAX_DOMAIN_CHARS = 256;
 
 /** Deterministic advisory placement planner. It never claims a replica exists. */
-export function planReplicas({ chunkId, nodes, replicaCount = 3, excludedNodeIds = [] } = {}) {
+export function planReplicas(options = {}) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+    Reflect.ownKeys(options).some(k => !['chunkId', 'nodes', 'replicaCount', 'excludedNodeIds'].includes(k))) throw new TypeError('Unknown replica plan option');
+  const { chunkId, nodes, replicaCount = 3, excludedNodeIds = [] } = options;
   if (typeof chunkId !== 'string' || !/^[a-f0-9]{64}$/.test(chunkId)) throw new TypeError('chunkId must be a SHA-256 hex digest');
   if (!Number.isSafeInteger(replicaCount) || replicaCount < 1 || replicaCount > MAX_REPLICA_COUNT) {
     throw new RangeError(`replicaCount must be between 1 and ${MAX_REPLICA_COUNT}`);
   }
-  if (!Array.isArray(nodes) || nodes.length > MAX_NODES) throw new TypeError(`nodes must be an array of at most ${MAX_NODES} entries`);
+  if (!Array.isArray(nodes) || nodes.length > MAX_NODES ||
+    Reflect.ownKeys(nodes).some(k => k !== 'length' && !/^\d+$/.test(String(k)))) throw new TypeError(`nodes must be an array of at most ${MAX_NODES} entries`);
   if (!Array.isArray(excludedNodeIds) || excludedNodeIds.length > MAX_NODES ||
+    Reflect.ownKeys(excludedNodeIds).some(k => k !== 'length' && !/^\d+$/.test(String(k))) ||
       excludedNodeIds.some(id => typeof id !== 'string' || id.length > MAX_ID_CHARS)) {
     throw new TypeError(`excludedNodeIds must be an array of at most ${MAX_NODES} bounded strings`);
   }

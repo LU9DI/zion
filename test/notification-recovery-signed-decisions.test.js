@@ -127,3 +127,24 @@ test('signing at the record ceiling fails closed and listing stays usable', () =
       /maxEntries must be an integer from 1 to 100000/);
   }
 });
+
+test('rejects hidden extra signed decision fields', () => {
+  const { store, request, root } = setup();
+  store.signDecision(request);
+  const record = JSON.parse(readFileSync(join(root, 'signed-decisions', `signed-decision-${decisionId}.json`), 'utf8'));
+  const hidden = Object.defineProperty({ ...record }, 'extra', { value: 1, enumerable: false });
+  for (const bad of [hidden, { ...record, [Symbol('extra')]: 1 }]) {
+    assert.throws(() => store.verifyDecision(bad, { now: now + 1000 }),
+      error => error.code === 'NOTIFICATION_SIGNED_DECISION_INVALID_RECORD');
+  }
+});
+
+test('signed decision store refuses extra presented option fields', () => {
+  const base = { casebook: { read: () => null }, directory: join(tmpdir(), 'zion-sd-extra') };
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new NotificationRecoverySignedDecisionStore(options),
+      /Unknown signed decision store option/);
+  }
+});

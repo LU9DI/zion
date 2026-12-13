@@ -28,10 +28,20 @@ function publicRecord(record) {
   return safe;
 }
 
+function exactOptions(options, known, label) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) {
+    throw new TypeError(`Unknown ${label} option`);
+  }
+  return options;
+}
+
 /** Authenticated, owner-scoped read/view API for inactivity notifications. */
 export class InactivityNotificationsHttpApi {
-  constructor({ store, sessionAuthority, host = '127.0.0.1', port = 0, allowRemoteBinding = false,
-    maxRequestsPerMinute = 120, now = () => Date.now() } = {}) {
+  constructor(options = {}) {
+    const { store, sessionAuthority, host = '127.0.0.1', port = 0, allowRemoteBinding = false,
+      maxRequestsPerMinute = 120, now = () => Date.now() } =
+      exactOptions(options, ['store', 'sessionAuthority', 'host', 'port', 'allowRemoteBinding', 'maxRequestsPerMinute', 'now'], 'inactivity notifications http api');
     if (!store || typeof store.list !== 'function' || typeof store.markViewed !== 'function' ||
         !sessionAuthority || typeof sessionAuthority.authenticateToken !== 'function') {
       throw new TypeError('store and sessionAuthority with authenticateToken are required');

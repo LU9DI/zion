@@ -12,7 +12,13 @@ const CAPACITY_MULTIPLIERS = Object.freeze([
  * responsible for durable writes, integrity, and its own hard quota.
  */
 export class AdaptiveStorageCapacity {
-  constructor({ store, baseCapacityBytes, minCapacityBytes = 1 } = {}) {
+  constructor(options = {}) {
+    const known = ['store', 'baseCapacityBytes', 'minCapacityBytes'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) {
+      throw new TypeError('Unknown adaptive storage capacity option');
+    }
+    const { store, baseCapacityBytes, minCapacityBytes = 1 } = options;
     if (!store || typeof store.put !== 'function' || typeof store.get !== 'function' ||
         typeof store.sizeBytes !== 'function' || typeof store.getCapacityBytes !== 'function') {
       throw new TypeError('store must implement put(), get(), sizeBytes(), and getCapacityBytes()');
@@ -31,7 +37,10 @@ export class AdaptiveStorageCapacity {
     this.queue = Promise.resolve();
   }
 
-  evaluate({ telemetryHealthy, contributionRatio } = {}) {
+  evaluate(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !['telemetryHealthy','contributionRatio'].includes(k))) throw new TypeError('Unknown storage capacity evaluation option');
+    const { telemetryHealthy, contributionRatio } = options;
     if (telemetryHealthy !== true || !Number.isFinite(contributionRatio) ||
         contributionRatio < 0 || contributionRatio > 1) {
       this.targetCapacityBytes = 0;

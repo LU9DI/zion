@@ -28,7 +28,12 @@ const sleep = ms => new Promise(resolvePromise => setTimeout(resolvePromise, ms)
  * does not create an independent trust domain. Existing lock files are never stolen automatically.
  */
 export class PersistentFileNotificationAnchorAdapter {
-  constructor({ anchorPath, lockTimeoutMs = 2000, retryIntervalMs = 20, _fsyncSync = fsyncSync, _unlinkSync = unlinkSync } = {}) {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !['anchorPath', 'lockTimeoutMs', 'retryIntervalMs', '_fsyncSync', '_unlinkSync'].includes(k))) {
+      throw new TypeError('Unknown file anchor adapter option');
+    }
+    const { anchorPath, lockTimeoutMs = 2000, retryIntervalMs = 20, _fsyncSync = fsyncSync, _unlinkSync = unlinkSync } = options;
     if (typeof anchorPath !== 'string' || !anchorPath.trim()) throw new TypeError('anchorPath is required');
     if (!Number.isSafeInteger(lockTimeoutMs) || lockTimeoutMs < 0 || lockTimeoutMs > 120_000) throw new TypeError('lockTimeoutMs must be a safe integer between 0 and 120000');
     if (!Number.isSafeInteger(retryIntervalMs) || retryIntervalMs < 1 || retryIntervalMs > 5_000) throw new TypeError('retryIntervalMs must be a safe integer between 1 and 5000');

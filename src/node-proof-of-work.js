@@ -21,7 +21,13 @@ function hasLeadingZeroBits(digest, difficultyBits) {
   return true;
 }
 
-export function verifyNodeProofOfWork({ publicKeyPem, nonce, difficultyBits, expectedNodeId } = {}) {
+export function verifyNodeProofOfWork(options = {}) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+    Reflect.ownKeys(options).some(k => !['publicKeyPem','nonce','difficultyBits','expectedNodeId','nodeId','attempts','elapsedMs'].includes(k))) throw new TypeError('Unknown proof-of-work verification option');
+  const { publicKeyPem, nonce, difficultyBits, expectedNodeId, nodeId, attempts, elapsedMs } = options;
+  if (nodeId !== undefined && nodeId !== expectedNodeId) return false;
+  if (attempts !== undefined && (!Number.isSafeInteger(attempts) || attempts < 1)) return false;
+  if (elapsedMs !== undefined && (!Number.isSafeInteger(elapsedMs) || elapsedMs < 0)) return false;
   if (typeof publicKeyPem !== 'string' || publicKeyPem.length < 32 || publicKeyPem.length > 8192) return false;
   if (typeof nonce !== 'string' || !/^(0|[1-9][0-9]{0,19})$/.test(nonce)) return false;
   if (BigInt(nonce) > MAX_NONCE) return false;
@@ -39,10 +45,11 @@ export function verifyNodeProofOfWork({ publicKeyPem, nonce, difficultyBits, exp
  * Difficulty is explicitly configured by the network policy; elapsed time is
  * hardware-dependent and must never be promised as a fixed 1–2 minute cost.
  */
-export async function solveNodeProofOfWork({
-  publicKeyPem, nodeId, difficultyBits = 18, startNonce = 0n,
-  maxAttempts = 50_000_000, signal, yieldEvery = 20_000,
-} = {}) {
+export async function solveNodeProofOfWork(options = {}) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+    Reflect.ownKeys(options).some(k => !['publicKeyPem','nodeId','difficultyBits','startNonce','maxAttempts','signal','yieldEvery'].includes(k))) throw new TypeError('Unknown proof-of-work option');
+  const { publicKeyPem, nodeId, difficultyBits = 18, startNonce = 0n,
+    maxAttempts = 50_000_000, signal, yieldEvery = 20_000 } = options;
   if (typeof publicKeyPem !== 'string' || publicKeyPem.length < 32 || publicKeyPem.length > 8192) throw new TypeError('Invalid public key');
   if (typeof nodeId !== 'string' || !HEX_256.test(nodeId)) throw new TypeError('Invalid node ID');
   if (!Number.isSafeInteger(difficultyBits) || difficultyBits < 0 || difficultyBits > MAX_DIFFICULTY_BITS) throw new RangeError('difficultyBits must be between 0 and 28');

@@ -47,3 +47,35 @@ test('file key envelope validates key types, file key size and CID shape', () =>
   assert.throws(() => createFileKeyEnvelope(sender, recipient.publicKeyPem, { cid, fileKey: Buffer.alloc(31) }), /exactly 32 bytes/);
   assert.throws(() => createFileKeyEnvelope(sender, sender.publicKeyPem, { cid, fileKey: randomBytes(32) }), /X25519/);
 });
+
+test('file key envelope rejects hidden extra message and payload fields', () => {
+  const sender = createNodeIdentity();
+  const recipient = generateFileKeyRecipientIdentity();
+  const base = createFileKeyEnvelope(sender, recipient.publicKeyPem, { cid, fileKey: randomBytes(32), now: 4000 });
+  const hiddenMessage = { ...base, payload: { ...base.payload } };
+  Object.defineProperty(hiddenMessage, 'hidden', { value: 1 });
+  assert.throws(() => openFileKeyEnvelope(hiddenMessage, recipient.privateKeyPem), /Invalid signed key envelope/);
+  const hiddenPayload = { ...base, payload: { ...base.payload } };
+  Object.defineProperty(hiddenPayload.payload, Symbol('hidden'), { value: 1 });
+  assert.throws(() => openFileKeyEnvelope(hiddenPayload, recipient.privateKeyPem), /Invalid key envelope signature: malformed-message/);
+});
+
+test('file key envelope refuses extra presented option fields', () => {
+  const sender = createNodeIdentity();
+  const recipient = generateFileKeyRecipientIdentity();
+  const envelope = createFileKeyEnvelope(sender, recipient.publicKeyPem, { cid, fileKey: randomBytes(32), now: 5000 });
+  const hidden = { cid, fileKey: randomBytes(32) };
+  Object.defineProperty(hidden, 'bogus', { value: 1, enumerable: false });
+  for (const options of [{ cid, fileKey: randomBytes(32), bogus: 1 }, hidden,
+      { cid, fileKey: randomBytes(32), [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => createFileKeyEnvelope(sender, recipient.publicKeyPem, options),
+      /Unknown file key envelope creation option/);
+  }
+  const hiddenOpen = {};
+  Object.defineProperty(hiddenOpen, 'bogus', { value: 1, enumerable: false });
+  for (const options of [{ bogus: 1 }, hiddenOpen, { [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => openFileKeyEnvelope(envelope, recipient.privateKeyPem, options),
+      /Unknown file key envelope opening option/);
+  }
+  assert.equal(openFileKeyEnvelope(envelope, recipient.privateKeyPem).cid, cid);
+});

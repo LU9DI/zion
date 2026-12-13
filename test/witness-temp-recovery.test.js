@@ -24,13 +24,15 @@ function fixture(t) {
   return { ...opts, keys, stage };
 }
 
+const optsOf = f => ({ root: f.root, stagingDir: f.stagingDir, quarantineDir: f.quarantineDir, auditPath: f.auditPath, publisherKeys: f.publisherKeys, isSessionValid: f.isSessionValid, now: f.now });
+
 test('publisher staging helper fsyncs and creates signed metadata consumed by recovery', t => {
   const f = fixture(t); const bytes = Buffer.from('publisher-path-payload');
   const staged = stageWitnessTemporary({ root: f.root, stagingDir: f.stagingDir, bytes, publisherId: 'publisher-A', sessionNonce: randomUUID(), sessionTimestamp: f.now, tokenId: 'session-1', targetPath: 'published/from-helper.bin', privateKey: f.keys.privateKey });
   assert.equal(staged.byteLength, bytes.length);
   assert.equal(staged.metadata.state, 'READY_FOR_COMMIT');
   assert.equal(staged.metadata.fsynced, true);
-  assert.equal(recoverWitnessTemporaries(f).recovered, 1);
+  assert.equal(recoverWitnessTemporaries(optsOf(f)).recovered, 1);
   assert.deepEqual(readFileSync(join(f.root, 'published/from-helper.bin')), bytes);
 });
 
@@ -41,7 +43,7 @@ test('publisher staging helper rejects staging directory outside data root', t =
 
 test('recovers only signed, fsynced READY_FOR_COMMIT orphan and records audit event', t => {
   const f = fixture(t); const s = f.stage();
-  const result = recoverWitnessTemporaries(f);
+  const result = recoverWitnessTemporaries(optsOf(f));
   assert.equal(result.recovered, 1); assert.equal(result.quarantined, 0);
   assert.deepEqual(readFileSync(s.target), s.bytes);
   assert.equal(readdirSync(f.stagingDir).length, 0);
@@ -50,14 +52,14 @@ test('recovers only signed, fsynced READY_FOR_COMMIT orphan and records audit ev
 
 test('recovery is idempotent when run twice', t => {
   const f = fixture(t); f.stage();
-  assert.equal(recoverWitnessTemporaries(f).recovered, 1);
-  const second = recoverWitnessTemporaries(f);
+  assert.equal(recoverWitnessTemporaries(optsOf(f)).recovered, 1);
+  const second = recoverWitnessTemporaries(optsOf(f));
   assert.equal(second.recovered, 0); assert.equal(second.quarantined, 0);
 });
 
 test('invalid signature is quarantined and never promoted', t => {
   const f = fixture(t); const attacker = generateKeyPairSync('ed25519'); const s = f.stage({ signer: attacker.privateKey });
-  const result = recoverWitnessTemporaries(f);
+  const result = recoverWitnessTemporaries(optsOf(f));
   assert.equal(result.recovered, 0); assert.equal(result.quarantined, 1);
   assert.equal((awaitlessExists(s.target)), false);
   assert.ok(readdirSync(f.quarantineDir).length >= 2);
@@ -67,7 +69,7 @@ function awaitlessExists(path) { try { readFileSync(path); return true; } catch 
 
 test('revoked session is quarantined rather than repaired', t => {
   const f = fixture(t); const s = f.stage();
-  const result = recoverWitnessTemporaries({ ...f, isSessionValid: () => false });
+  const result = recoverWitnessTemporaries({ ...optsOf(f), isSessionValid: () => false });
   assert.equal(result.recovered, 0); assert.equal(result.quarantined, 1); assert.equal(awaitlessExists(s.target), false);
 });
 
@@ -75,14 +77,14 @@ test('hash mismatch and non-ready metadata fail closed', t => {
   const f = fixture(t); const tampered = f.stage({ id: 'tamper' });
   writeFileSync(tampered.temp, 'changed after signature');
   f.stage({ id: 'staging-state', state: 'STAGING', fsynced: false });
-  const result = recoverWitnessTemporaries(f);
+  const result = recoverWitnessTemporaries(optsOf(f));
   assert.equal(result.recovered, 0); assert.equal(result.quarantined, 2);
 });
 
 test('existing destination is preserved and orphan goes to forensic quarantine', t => {
   const f = fixture(t); const s = f.stage({ id: 'collision' });
   writeFileSync(s.target, 'newer official content', { flag: 'wx' });
-  const result = recoverWitnessTemporaries(f);
+  const result = recoverWitnessTemporaries(optsOf(f));
   assert.equal(result.recovered, 0); assert.equal(result.quarantined, 1);
   assert.equal(readFileSync(s.target, 'utf8'), 'newer official content');
   assert.equal(readdirSync(f.stagingDir).length, 0);
@@ -92,7 +94,7 @@ test('temporary without sidecar and sidecar without temporary are both quarantin
   const f = fixture(t);
   writeFileSync(join(f.stagingDir, 'bare.tmp'), 'unowned');
   writeFileSync(join(f.stagingDir, 'meta-only.meta'), '{broken');
-  const result = recoverWitnessTemporaries(f);
+  const result = recoverWitnessTemporaries(optsOf(f));
   assert.equal(result.recovered, 0); assert.equal(result.quarantined, 2);
 });
 
@@ -100,7 +102,7 @@ test('target traversal cannot be signed for recovery and its partial staging fil
   const f = fixture(t);
   const temp = join(f.stagingDir, 'escape.tmp'); writeFileSync(temp, 'uncommitted');
   assert.throws(() => createWitnessTempMetadata({ publisherId: 'publisher-A', sessionNonce: randomUUID(), sessionTimestamp: f.now, targetPath: '../escape.bin', targetHash: createHash('sha256').update('uncommitted').digest('hex'), byteLength: 11, state: 'READY_FOR_COMMIT', fsynced: true, privateKey: f.keys.privateKey }), /safe relative path/);
-  const result = recoverWitnessTemporaries(f);
+  const result = recoverWitnessTemporaries(optsOf(f));
   assert.equal(result.recovered, 0); assert.equal(result.quarantined, 1);
 });
 
@@ -142,7 +144,7 @@ test('SIGKILL after durable staging leaves a signed orphan recoverable on restar
     });
   });
   await new Promise(resolve => child.once('exit', resolve));
-  const result = recoverWitnessTemporaries(f);
+  const result = recoverWitnessTemporaries(optsOf(f));
   assert.equal(result.recovered, 1);
   assert.deepEqual(readFileSync(join(f.root, 'published/sigkill-recovered.bin')), bytes);
 });
@@ -179,7 +181,7 @@ test('replay ledger persists nonce use across separate recovery runs', t => {
   const nonce = randomUUID();
   const first = f.stage({ id: 'nonce-first', sessionNonce: nonce, targetPath: 'published/first.bin' });
   const second = f.stage({ id: 'nonce-replay', sessionNonce: nonce, targetPath: 'published/second.bin' });
-  const firstRun = recoverWitnessTemporaries(f);
+  const firstRun = recoverWitnessTemporaries(optsOf(f));
   assert.equal(firstRun.recovered, 1);
   assert.deepEqual(readFileSync(first.target), first.bytes);
   assert.equal(awaitlessExists(second.target), false);
@@ -193,7 +195,7 @@ test('corrupt persistent replay ledger fails closed before scanning staging', t 
   const f = fixture(t);
   const staged = f.stage();
   writeFileSync(join(f.root, '.witness-replay-ledger.json'), '{corrupt');
-  assert.throws(() => recoverWitnessTemporaries(f), /replay ledger is corrupt/);
+  assert.throws(() => recoverWitnessTemporaries(optsOf(f)), /replay ledger is corrupt/);
   assert.equal(awaitlessExists(staged.target), false);
   assert.equal(awaitlessExists(staged.temp), true);
 });
@@ -213,7 +215,7 @@ test('resumes cleanup after crash between atomic target link and staging cleanup
       },
     },
   }) + '\n');
-  const result = recoverWitnessTemporaries(f);
+  const result = recoverWitnessTemporaries(optsOf(f));
   assert.equal(result.recovered, 1);
   assert.equal(result.quarantined, 0);
   assert.equal(readFileSync(staged.target, 'utf8'), staged.bytes.toString());
@@ -242,7 +244,7 @@ test('strict conformance quarantines signed unknown fields and non-canonical sig
     const s = f.stage();
     const meta = JSON.parse(readFileSync(s.metaPath, 'utf8'));
     writeFileSync(s.metaPath, JSON.stringify(mutate(meta, f.keys)));
-    const result = recoverWitnessTemporaries(f);
+    const result = recoverWitnessTemporaries(optsOf(f));
     assert.equal(result.recovered, 0);
     assert.equal(result.quarantined, 1);
   }
@@ -265,7 +267,7 @@ test('replay ledger with unknown fields or malformed entries fails closed', t =>
     const f = fixture(t);
     const staged = f.stage();
     writeFileSync(join(f.root, '.witness-replay-ledger.json'), JSON.stringify(ledger));
-    assert.throws(() => recoverWitnessTemporaries(f), /replay ledger is corrupt/);
+    assert.throws(() => recoverWitnessTemporaries(optsOf(f)), /replay ledger is corrupt/);
     assert.equal(awaitlessExists(staged.target), false);
     assert.equal(awaitlessExists(staged.temp), true);
   }
@@ -285,7 +287,7 @@ test('ledger growth past the size ceiling fails closed instead of bricking recov
   writeFileSync(join(f.root, '.witness-replay-ledger.json'), planted);
   // A max-size reservation (256-char publisher, ~1000-char target) crosses it.
   f.stage({ publisherId: 'p'.repeat(256), targetPath: `published/${('b'.repeat(100) + '/').repeat(9)}new.bin` });
-  const opts = { ...f, publisherKeys: new Map([['p'.repeat(256), f.keys.publicKey]]), maxLedgerBytes: 4096 };
+  const opts = { ...optsOf(f), publisherKeys: new Map([['p'.repeat(256), f.keys.publicKey]]), maxLedgerBytes: 4096 };
   const result = recoverWitnessTemporaries(opts);
   assert.equal(result.recovered, 0);
   assert.equal(result.quarantined, 1);
@@ -295,5 +297,15 @@ test('ledger growth past the size ceiling fails closed instead of bricking recov
   const second = recoverWitnessTemporaries(opts);
   assert.equal(second.recovered, 0);
   assert.equal(second.quarantined, 0);
-  assert.throws(() => recoverWitnessTemporaries({ ...f, maxLedgerBytes: 512 }), /maxLedgerBytes/);
+  assert.throws(() => recoverWitnessTemporaries({ ...optsOf(f), maxLedgerBytes: 512 }), /maxLedgerBytes/);
+});
+
+test('recovery refuses extra presented option fields', t => {
+  const f = fixture(t);
+  assert.throws(() => recoverWitnessTemporaries({ ...optsOf(f), evil: 1 }), /unknown witness recovery option/);
+  const hidden = optsOf(f); Object.defineProperty(hidden, 'evil', { value: 1, enumerable: false });
+  assert.throws(() => recoverWitnessTemporaries(hidden), /unknown witness recovery option/);
+  const sym = optsOf(f); sym[Symbol('evil')] = 1;
+  assert.throws(() => recoverWitnessTemporaries(sym), /unknown witness recovery option/);
+  assert.equal(recoverWitnessTemporaries(optsOf(f)).scanned, 0);
 });

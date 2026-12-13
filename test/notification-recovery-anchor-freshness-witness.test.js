@@ -33,3 +33,29 @@ test('rejects a modified witness signature', () => {
   const altered = { ...witness, historyHeadSha256: '0'.repeat(64) };
   assert.equal(verifyNotificationRecoveryAnchorFreshnessWitness({ witness: altered, publicKey: keys.publicKey, now: 10_100 }).code, 'witness-signature-invalid');
 });
+
+test('rejects hidden extra witness fields', () => {
+  const { keys, witness } = fixture();
+  for (const key of ['smuggled', Symbol('smuggled')]) {
+    const copy = { ...witness };
+    Object.defineProperty(copy, key, { value: 'x', enumerable: false });
+    assert.equal(verifyNotificationRecoveryAnchorFreshnessWitness({ witness: copy, publicKey: keys.publicKey, expectedHistoryHeadSha256: head, now: 10_100 }).code, 'witness-malformed');
+  }
+});
+
+test('refuses extra presented freshness witness option fields fail-closed', () => {
+  const { keys, witness } = fixture();
+  const createBase = { witnessId: 'witness-1', sequence: 8, issuedAt: 10_000, historyHeadSha256: head, witnessKeyId: 'freshness-key-1', privateKey: keys.privateKey };
+  const verifyBase = { witness, publicKey: keys.publicKey, now: 10_100 };
+  assert.equal(verifyNotificationRecoveryAnchorFreshnessWitness(verifyBase).valid, true);
+  for (const extra of [{ extra: 1 }, { [Symbol('extra')]: 1 }]) {
+    assert.throws(() => createNotificationRecoveryAnchorFreshnessWitness({ ...createBase, ...extra }), /Unknown freshness witness creation option/);
+    assert.equal(verifyNotificationRecoveryAnchorFreshnessWitness({ ...verifyBase, ...extra }).code, 'witness-option-unknown');
+  }
+  const hiddenCreate = { ...createBase };
+  Object.defineProperty(hiddenCreate, 'hidden', { value: 1 });
+  assert.throws(() => createNotificationRecoveryAnchorFreshnessWitness(hiddenCreate), /Unknown freshness witness creation option/);
+  const hiddenVerify = { ...verifyBase };
+  Object.defineProperty(hiddenVerify, 'hidden', { value: 1 });
+  assert.equal(verifyNotificationRecoveryAnchorFreshnessWitness(hiddenVerify).code, 'witness-option-unknown');
+});

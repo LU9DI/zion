@@ -72,3 +72,23 @@ test('concurrent writes cannot race past the adaptive capacity ceiling', async (
   assert.equal(outcomes.filter(result => result.status === 'rejected' && result.reason.code === 'ZION_ADAPTIVE_CAPACITY_REACHED').length, 1);
   assert.equal(await store.sizeBytes(), 12);
 });
+
+test('refuses extra presented constructor option fields', () => {
+  const store = memoryStore();
+  assert.throws(() => new AdaptiveStorageCapacity({ store, baseCapacityBytes: 100, extra: 1 }), /Unknown adaptive storage capacity option/);
+  const hidden = { store, baseCapacityBytes: 100 };
+  Object.defineProperty(hidden, 'extra', { value: 1 });
+  assert.throws(() => new AdaptiveStorageCapacity(hidden), /Unknown adaptive storage capacity option/);
+  assert.throws(() => new AdaptiveStorageCapacity({ store, baseCapacityBytes: 100, [Symbol('x')]: 1 }), /Unknown adaptive storage capacity option/);
+});
+
+test('capacity evaluation refuses extra presented option fields', () => {
+  const capacity = new AdaptiveStorageCapacity({ store: memoryStore(), baseCapacityBytes: 1000 });
+  const base = { telemetryHealthy: true, contributionRatio: 1 };
+  assert.equal(capacity.evaluate(base).targetCapacityBytes, 1000);
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => capacity.evaluate(options), /Unknown storage capacity evaluation option/);
+  }
+});

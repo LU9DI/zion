@@ -4,7 +4,11 @@
  * from paths writable by the running node. This is not an OS secure-boot boundary.
  */
 export class OfficialNodeBootstrap {
-  constructor({ integrityGuard, transport, startStorage, stopStorage = async () => {}, getStorageStatus, inactivityScheduler = null, idleParticipationScheduler = null, notificationDeliveryWorker = null, notificationApi = null, recordContainmentEvent, maxContainmentHistory = 100 } = {}) {
+  constructor(options = {}) {
+    const known = ['integrityGuard', 'transport', 'startStorage', 'stopStorage', 'getStorageStatus', 'inactivityScheduler', 'idleParticipationScheduler', 'notificationDeliveryWorker', 'notificationApi', 'recordContainmentEvent', 'maxContainmentHistory'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown official node bootstrap option');
+    const { integrityGuard, transport, startStorage, stopStorage = async () => {}, getStorageStatus, inactivityScheduler = null, idleParticipationScheduler = null, notificationDeliveryWorker = null, notificationApi = null, recordContainmentEvent, maxContainmentHistory = 100 } = options;
     if (!integrityGuard || typeof integrityGuard.verify !== 'function' ||
       typeof integrityGuard.checkHealthy !== 'function' || typeof integrityGuard.assertHealthy !== 'function' ||
       typeof integrityGuard.addQuarantineListener !== 'function' ||

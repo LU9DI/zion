@@ -8,12 +8,21 @@ import { InactivityNotificationsHttpApi } from './inactivity-notifications-http-
  * OfficialNodeBootstrap so network-facing services share the node lifecycle.
  * This factory does not start listeners or timers by itself.
  */
-export function createInactivityNotificationRuntime({
+function exactOptions(options, known, label) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) {
+    throw new TypeError(`Unknown ${label} option`);
+  }
+  return options;
+}
+
+export function createInactivityNotificationRuntime(options = {}) {
+  const {
   statePath, sessionAuthority, listOwnerIdentityIds, deliver,
   ownerIdentityId = null, host = '127.0.0.1', port = 0, allowRemoteBinding = false,
   maxRequestsPerMinute = 120, workerOptions = {}, now = () => Date.now(),
   onWorkerError = () => {},
-} = {}) {
+  } = exactOptions(options, ['statePath', 'sessionAuthority', 'listOwnerIdentityIds', 'deliver', 'ownerIdentityId', 'host', 'port', 'allowRemoteBinding', 'maxRequestsPerMinute', 'workerOptions', 'now', 'onWorkerError'], 'inactivity notification runtime');
   if (typeof statePath !== 'string' || !statePath.trim()) throw new TypeError('statePath is required');
   if (ownerIdentityId !== null && (typeof ownerIdentityId !== 'string' || !ownerIdentityId.trim() || ownerIdentityId.length > 256)) {
     throw new TypeError('ownerIdentityId must be a non-empty identity string');

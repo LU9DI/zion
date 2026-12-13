@@ -25,7 +25,7 @@ function canonical(value) {
 
 function assertExactKeys(value, allowed, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError(`${label} must be an object`);
-  const keys = Object.keys(value);
+  const keys = Reflect.ownKeys(value);
   if (keys.length !== allowed.size || keys.some(key => !allowed.has(key))) throw new TypeError(`${label} has missing or unknown fields`);
 }
 

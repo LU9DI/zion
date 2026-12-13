@@ -46,10 +46,18 @@ async function invokeWithTimeout(operation, payload, timeoutMs, phase, parentSig
 }
 
 export class InactivityNotificationDeliveryWorker {
-  constructor({ store, listOwnerIdentityIds, deliver, intervalMs = 30_000,
-    baseBackoffMs = 30_000, maxBackoffMs = 6 * 60 * 60 * 1000, maxAttempts = 12,
-    batchSizePerOwner = 100, deliveryLeaseMs = 120_000, providerTimeoutMs = 30_000, reconcile = null, now = () => Date.now(), setIntervalFn = setInterval,
-    clearIntervalFn = clearInterval, onError = () => {} } = {}) {
+  constructor(options = {}) {
+    const known = ['store', 'listOwnerIdentityIds', 'deliver', 'intervalMs', 'baseBackoffMs',
+      'maxBackoffMs', 'maxAttempts', 'batchSizePerOwner', 'deliveryLeaseMs', 'providerTimeoutMs',
+      'reconcile', 'now', 'setIntervalFn', 'clearIntervalFn', 'onError'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) {
+      throw new TypeError('Unknown notification delivery worker option');
+    }
+    const { store, listOwnerIdentityIds, deliver, intervalMs = 30_000,
+      baseBackoffMs = 30_000, maxBackoffMs = 6 * 60 * 60 * 1000, maxAttempts = 12,
+      batchSizePerOwner = 100, deliveryLeaseMs = 120_000, providerTimeoutMs = 30_000, reconcile = null, now = () => Date.now(), setIntervalFn = setInterval,
+      clearIntervalFn = clearInterval, onError = () => {} } = options;
     if (!store || typeof store.list !== 'function' || typeof store.recordAttempt !== 'function' ||
         typeof store.claimDelivery !== 'function' || typeof store.markDeliveryStarted !== 'function' || typeof store.releaseDeliveryClaim !== 'function' || typeof store.markDeliveryAmbiguous !== 'function' || typeof store.resolveDeliveryAmbiguity !== 'function' || typeof store.confirmDelivered !== 'function' || typeof listOwnerIdentityIds !== 'function' ||
         typeof deliver !== 'function' || (reconcile !== null && typeof reconcile !== 'function') || !Number.isSafeInteger(intervalMs) || intervalMs < 1 ||
@@ -69,7 +77,12 @@ export class InactivityNotificationDeliveryWorker {
     this.lastResult = null;
   }
 
-  start({ runImmediately = true } = {}) {
+  start(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => k !== 'runImmediately')) {
+      throw new TypeError('Unknown notification delivery worker option');
+    }
+    const { runImmediately = true } = options;
     if (this.closed) throw new Error('Notification delivery worker is stopped permanently');
     if (this.timer !== null) return false;
     this.timer = this.setIntervalFn(() => { void this.runOnce(); }, this.intervalMs);

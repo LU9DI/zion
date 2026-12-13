@@ -182,3 +182,13 @@ test('write mirrors the load schema: revision overflow and event ceiling cannot 
     assert.equal(new NotificationRecoveryTrustRegistry({ statePath }).revision, state.revision);
   }
 });
+
+test('refuses extra presented option fields fail-closed', () => {
+  const root = mkdtempSync(join(tmpdir(), 'zion-trust-registry-extra-'));
+  const config = { statePath: join(root, 'registry.json') };
+  assert.throws(() => new NotificationRecoveryTrustRegistry({ ...config, extra: 1 }), /Unknown trust registry option/);
+  const hidden = { ...config };
+  Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new NotificationRecoveryTrustRegistry(hidden), /Unknown trust registry option/);
+  assert.throws(() => new NotificationRecoveryTrustRegistry({ ...config, [Symbol('x')]: 1 }), /Unknown trust registry option/);
+});

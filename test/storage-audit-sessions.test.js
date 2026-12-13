@@ -127,3 +127,27 @@ test('verify at the consumed ceiling fails closed and restart stays loadable', t
   now+=60_001;
   assert.equal(cycle().ok,true);
 });
+test('strict conformance rejects hidden extra envelope/challenge fields', () => {
+  const auditor=identity(), peer=identity(), data=Buffer.alloc(2048, 3);
+  const sessions=new StorageAuditSessions({auditorIdentity:auditor,isTrustedPeer:id=>id===peer.nodeId});
+  const envelope=sessions.issue({commitment:createStorageCommitment(data,{leafSize:512}),peerNodeId:peer.nodeId});
+  const trust={isTrustedAuditor:id=>id===auditor.nodeId};
+  assert.equal(verifyStorageAuditChallenge(envelope,trust).ok,true);
+  const hidden={...envelope}; Object.defineProperty(hidden,'extra',{value:1,enumerable:false});
+  assert.equal(verifyStorageAuditChallenge(hidden,trust).ok,false);
+  const sym={...envelope}; sym[Symbol('extra')]=1;
+  assert.equal(verifyStorageAuditChallenge(sym,trust).ok,false);
+  const hidCh={...envelope,challenge:{...envelope.challenge}};
+  Object.defineProperty(hidCh.challenge,'extra',{value:1,enumerable:false});
+  assert.equal(verifyStorageAuditChallenge(hidCh,trust).ok,false);
+});
+
+test('storage audit sessions refuses extra presented option fields', () => {
+  const base = { auditorIdentity: identity() };
+  const hidden = { ...base };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ ...base, bogus: 1 }, hidden, { ...base, [Symbol('bogus')]: 1 }]) {
+    assert.throws(() => new StorageAuditSessions(options),
+      /Unknown storage audit sessions option/);
+  }
+});

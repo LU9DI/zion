@@ -114,3 +114,15 @@ test('does not report success when local catalog persistence fails after replica
     error => error.code === 'REA_CATALOG_PERSIST_FAILED' && error.replicationResult?.underReplicated === true && /durably recorded/.test(error.message)
   );
 });
+
+test('replication coordinator refuses extra presented option/request fields', async () => {
+  const base = { identity: { nodeId: 'a'.repeat(64) }, transport: {}, storageService: {} };
+  for (const extra of [{ extra: 1 }, { [Symbol('x')]: 1 }]) {
+    assert.throws(() => new ReplicationCoordinator({ ...base, ...extra }), /Unknown replication coordinator option/);
+  }
+  const hidden = { ...base }; Object.defineProperty(hidden, 'hidden', { value: 1 });
+  assert.throws(() => new ReplicationCoordinator(hidden), /Unknown replication coordinator option/);
+  const coordinator = new ReplicationCoordinator(base);
+  await assert.rejects(() => coordinator.replicate({ envelope: Buffer.alloc(33), peers: [], extra: 1 }), /Unknown replication request field/);
+  await assert.rejects(() => coordinator.replicate({ envelope: Buffer.alloc(33), peers: [], [Symbol('x')]: 1 }), /Unknown replication request field/);
+});

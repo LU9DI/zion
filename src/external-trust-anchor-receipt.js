@@ -9,7 +9,7 @@ const RECEIPT_FIELDS = ['schemaVersion', 'authorityId', 'sequence', 'revision',
   'checkpointSha256', 'issuedAt', 'expiresAt', 'signature'];
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 function decodeCanonicalSignature(value) {
   if (typeof value !== 'string' || value.length > 128) return null;
   const decoded = Buffer.from(value, 'base64');
@@ -26,7 +26,10 @@ const payloadOf = receipt => JSON.stringify({
 });
 
 /** Create a signed external trust receipt. Keep the private key on the independent authority. */
-export function createExternalTrustAnchorReceipt({ authorityId, sequence, revision, checkpointSha256, issuedAt = Date.now(), ttlMs = 60_000, privateKey } = {}) {
+export function createExternalTrustAnchorReceipt(options = {}) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+    Reflect.ownKeys(options).some(k => !['authorityId','sequence','revision','checkpointSha256','issuedAt','ttlMs','privateKey'].includes(k))) throw new TypeError('Unknown external trust receipt option');
+  const { authorityId, sequence, revision, checkpointSha256, issuedAt = Date.now(), ttlMs = 60_000, privateKey } = options;
   if (!ID.test(authorityId ?? '') || !Number.isSafeInteger(sequence) || sequence < 1 || !Number.isSafeInteger(revision) || revision < 0 || !HASH.test(checkpointSha256 ?? '') || !Number.isSafeInteger(issuedAt) || issuedAt < 0 || !Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 86_400_000 || !Number.isSafeInteger(issuedAt + ttlMs)) throw new TypeError('Invalid external trust receipt fields');
   const key = privateKey?.type === 'private' ? privateKey : createPrivateKey(privateKey);
   if (key.asymmetricKeyType !== 'ed25519') throw new TypeError('External trust authority key must use Ed25519');
@@ -35,7 +38,10 @@ export function createExternalTrustAnchorReceipt({ authorityId, sequence, revisi
 }
 
 /** Verify external authorization and time bounds. Sequence rollback protection requires a separately protected minimumSequence pin. */
-export function verifyExternalTrustAnchorReceipt({ receipt, publicKey, expectedAuthorityId, expectedRevision, expectedCheckpointSha256, minimumSequence = 1, now = Date.now(), maxAgeMs = 60_000 } = {}) {
+export function verifyExternalTrustAnchorReceipt(options = {}) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+    Reflect.ownKeys(options).some(k => !['receipt','publicKey','expectedAuthorityId','expectedRevision','expectedCheckpointSha256','minimumSequence','now','maxAgeMs'].includes(k))) throw new TypeError('Unknown external trust receipt verification option');
+  const { receipt, publicKey, expectedAuthorityId, expectedRevision, expectedCheckpointSha256, minimumSequence = 1, now = Date.now(), maxAgeMs = 60_000 } = options;
   const invalid = code => ({ valid: false, code, mode: 'external-signed-trust-receipt' });
   if (!exactFields(receipt, RECEIPT_FIELDS) || receipt.schemaVersion !== 1 || !ID.test(receipt.authorityId ?? '') || !Number.isSafeInteger(receipt.sequence) || receipt.sequence < 1 || !Number.isSafeInteger(receipt.revision) || receipt.revision < 0 || !HASH.test(receipt.checkpointSha256 ?? '') || !Number.isSafeInteger(receipt.issuedAt) || receipt.issuedAt < 0 || !Number.isSafeInteger(receipt.expiresAt) || !decodeCanonicalSignature(receipt.signature)) return invalid('receipt-malformed');
   if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(maxAgeMs) || maxAgeMs < 0 || !Number.isSafeInteger(minimumSequence) || minimumSequence < 1) throw new TypeError('Invalid receipt verification options');

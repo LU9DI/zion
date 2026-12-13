@@ -11,7 +11,11 @@ const DEFAULT_MAX_CHUNK_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_STORAGE_BYTES = 1024 * 1024 * 1024;
 
 export class EncryptedChunkStore {
-  constructor(root, key, { maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES, maxStorageBytes = DEFAULT_MAX_STORAGE_BYTES } = {}) {
+  constructor(root, key, options = {}) {
+    const known = ['maxChunkBytes', 'maxStorageBytes'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown crypto store option');
+    const { maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES, maxStorageBytes = DEFAULT_MAX_STORAGE_BYTES } = options;
     if (!Buffer.isBuffer(key) || key.length !== 32) throw new TypeError('Encryption key must be exactly 32 bytes');
     if (!Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 1 || maxChunkBytes > 64 * 1024 * 1024) {
       throw new RangeError('maxChunkBytes must be an integer from 1 to 64 MiB');

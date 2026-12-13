@@ -103,3 +103,47 @@ test('SDK verify method binds a receipt to its original storage request', () => 
   assert.equal(client.verify(receipt, request).ok, true);
   assert.equal(client.verify(receipt, { ...request, chunkId: 'b'.repeat(64) }).ok, false);
 });
+
+test('manifest with hidden extra fields is refused fail-closed', async () => {
+  const client = new ZionClient({ storageAdapter: new MemoryCiphertextAdapter(), chunkBytes: 4 });
+  const result = await client.upload('hello world');
+  const clone = () => ({ ...result.manifest, chunks: result.manifest.chunks.map(c => ({ ...c })) });
+  const hiddenTop = clone(); Object.defineProperty(hiddenTop, 'hidden', { value: 'x' });
+  const symbolTop = clone(); symbolTop[Symbol('hidden')] = 'x';
+  const hiddenChunk = clone(); Object.defineProperty(hiddenChunk.chunks[0], 'hidden', { value: 'y' });
+  const arrayExtra = clone(); arrayExtra.chunks.extra = 'z';
+  for (const manifest of [hiddenTop, symbolTop, hiddenChunk, arrayExtra]) {
+    await assert.rejects(client.download({ cid: result.cid, manifest, fileKey: result.fileKey }), /manifest-cid-mismatch/);
+    await assert.rejects(client.delete(result.cid, manifest), /manifest-cid-mismatch/);
+  }
+  assert.deepEqual(await client.download({ cid: result.cid, manifest: clone(), fileKey: result.fileKey }), Buffer.from('hello world'));
+});
+
+
+test('client constructor and upload refuse extra presented option fields', async () => {
+  const adapter = new MemoryCiphertextAdapter();
+  for (const decorate of [o => { o.surprise = true; },
+    o => Object.defineProperty(o, 'surprise', { value: true }),
+    o => { o[Symbol('surprise')] = true; }]) {
+    const constructorOptions = { storageAdapter: adapter };
+    decorate(constructorOptions);
+    assert.throws(() => new ZionClient(constructorOptions), /Unknown Zion client option/);
+    const uploadOptions = {};
+    decorate(uploadOptions);
+    const client = new ZionClient({ storageAdapter: adapter });
+    await assert.rejects(client.upload('x', uploadOptions), /Unknown Zion client upload option/);
+    await assert.rejects(client.store('x', uploadOptions), /Unknown Zion client upload option/);
+  }
+});
+
+test('download refuses extra presented option fields fail-closed', async () => {
+  const client = new ZionClient({ storageAdapter: new MemoryCiphertextAdapter() });
+  const result = await client.upload(Buffer.from('hi'));
+  const hidden = { manifest: result.manifest, fileKey: result.fileKey };
+  Object.defineProperty(hidden, 'bogus', { value: 1 });
+  for (const options of [{ manifest: result.manifest, fileKey: result.fileKey, bogus: 1 }, hidden,
+    { manifest: result.manifest, fileKey: result.fileKey, [Symbol('bogus')]: 1 }]) {
+    await assert.rejects(client.download(options), /Unknown Zion client download option/);
+  }
+  assert.deepEqual(await client.download({ manifest: result.manifest, fileKey: result.fileKey }), Buffer.from('hi'));
+});

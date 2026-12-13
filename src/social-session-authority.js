@@ -18,7 +18,7 @@ function digest(token) { return createHash('sha256').update(token).digest('hex')
 const CHALLENGE_FIELDS = ['version', 'challengeId', 'nonce', 'identityId', 'issuedAt', 'expiresAt'];
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
-  Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+  Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 function decodeCanonicalSignature(value) {
   if (typeof value !== 'string' || value.length > 128) return null;
   const decoded = Buffer.from(value, 'base64');
@@ -57,9 +57,14 @@ export class SocialSessionAuthority {
   #revocationGeneration = new Map();
   #inFlightByIdentity = new Map();
 
-  constructor({ identityDirectory, now = () => Date.now(), challengeTtlMs = DEFAULT_CHALLENGE_TTL_MS,
-    sessionTtlMs = DEFAULT_SESSION_TTL_MS, maxPendingChallenges = 10_000, maxSessions = 100_000,
-    maxPendingChallengesPerIdentity = 5, pruneIntervalMs = 1_000 } = {}) {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !['identityDirectory', 'now', 'challengeTtlMs', 'sessionTtlMs', 'maxPendingChallenges', 'maxSessions', 'maxPendingChallengesPerIdentity', 'pruneIntervalMs'].includes(k))) {
+      throw new TypeError('Unknown social session authority option');
+    }
+    const { identityDirectory, now = () => Date.now(), challengeTtlMs = DEFAULT_CHALLENGE_TTL_MS,
+      sessionTtlMs = DEFAULT_SESSION_TTL_MS, maxPendingChallenges = 10_000, maxSessions = 100_000,
+      maxPendingChallengesPerIdentity = 5, pruneIntervalMs = 1_000 } = options;
     if (!identityDirectory || typeof identityDirectory.getById !== 'function') throw new TypeError('identityDirectory.getById is required');
     if (typeof now !== 'function') throw new TypeError('now must be a function');
     if (!Number.isSafeInteger(challengeTtlMs) || challengeTtlMs < 5_000 || challengeTtlMs > 5 * 60_000) throw new RangeError('challengeTtlMs must be 5000..300000');

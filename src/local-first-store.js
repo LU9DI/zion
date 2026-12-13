@@ -16,17 +16,26 @@ function canonical(value,depth=0,budget={nodes:0}){
   if(++budget.nodes>MAX_CANONICAL_NODES)throw new TypeError('Record value exceeds maximum node count');
   if(value===null||typeof value==='string'||typeof value==='boolean')return JSON.stringify(value);
   if(typeof value==='number'){if(!Number.isFinite(value))throw new TypeError('Non-finite record number');return JSON.stringify(value);}
-  if(Array.isArray(value))return '['+value.map(item=>canonical(item,depth+1,budget)).join(',')+']';
+  if(Array.isArray(value)){
+    // Hidden/symbol/extra array fields are presented content the hash
+    // would not cover; refuse instead of hashing as if absent.
+    if(Reflect.ownKeys(value).length!==value.length+1)throw new TypeError('Hidden extra fields are forbidden');
+    return '['+value.map(item=>canonical(item,depth+1,budget)).join(',')+']';
+  }
   if(typeof value==='object'){
     if(Object.getPrototypeOf(value)!==Object.prototype&&Object.getPrototypeOf(value)!==null)throw new TypeError('Only plain record objects are supported');
+    if(Reflect.ownKeys(value).length!==Object.keys(value).length)throw new TypeError('Hidden extra fields are forbidden');
     return '{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical(value[k],depth+1,budget)).join(',')+'}';
   }
   throw new TypeError('Unsupported record value');
 }
-export function hashLocalFirstRecord(record){if(!record||typeof record!=='object')throw new TypeError('Invalid record');const {hash,...body}=record;return sha(canonical(body));}
+export function hashLocalFirstRecord(record){if(!record||typeof record!=='object')throw new TypeError('Invalid record');if(Reflect.ownKeys(record).length!==Object.keys(record).length)throw new TypeError('Hidden extra fields are forbidden');const {hash,...body}=record;return sha(canonical(body));}
 /** Small local-first append-only record store. Persistence/encryption are injected, not implied. */
 export class LocalFirstStore {
-  constructor({persistLocal=async()=>{},replicateAsync=async()=>{},maxRecords=100_000,onReplicationError=()=>{},verifyRemoteRecord=async()=>false}={}) {
+  constructor(options={}) {
+    const known=['persistLocal','replicateAsync','maxRecords','onReplicationError','verifyRemoteRecord'];
+    if(!options||typeof options!=='object'||Array.isArray(options)||Reflect.ownKeys(options).some(k=>!known.includes(k)))throw new TypeError('Unknown local-first store option');
+    const {persistLocal=async()=>{},replicateAsync=async()=>{},maxRecords=100_000,onReplicationError=()=>{},verifyRemoteRecord=async()=>false}=options;
     if(typeof persistLocal!=='function'||typeof replicateAsync!=='function'||typeof onReplicationError!=='function'||typeof verifyRemoteRecord!=='function'||!Number.isSafeInteger(maxRecords)||maxRecords<1||maxRecords>MAX_RECORDS_CEILING)throw new TypeError('Invalid local-first store configuration');
     this.persistLocal=persistLocal;this.replicateAsync=replicateAsync;this.maxRecords=maxRecords;this.onReplicationError=onReplicationError;this.verifyRemoteRecord=verifyRemoteRecord;this.records=new Map();this.heads=new Map();this.conflicts=new Map();this.replicationTasks=new Set();
   }
