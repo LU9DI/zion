@@ -13,6 +13,7 @@ test('anchor publish child rejects non-canonical checkpoint and unbounded timeou
     ['/tmp/anchor.json', checkpoint, '999999'],
     ['/tmp/anchor.json', checkpoint, '3000', 'extra'],
     ['/tmp/anchor.json', Buffer.from('[]').toString('base64'), '3000'],
+    ...['0x10', '1e3', ' 3000', '+3000', '03000'].map(timeout => ['/tmp/no-such-dir-r7/anchor.json', checkpoint, timeout]),
   ]) {
     const result = run(args);
     assert.equal(result.status, 2);

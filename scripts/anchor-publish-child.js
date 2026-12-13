@@ -2,7 +2,8 @@ import { PersistentFileNotificationAnchorAdapter } from '../src/notification-rec
 
 const args = process.argv.slice(2);
 const [anchorPath, encodedCheckpoint, timeoutText = '3000'] = args;
-const timeoutMs = Number(timeoutText);
+// Strict ASCII decimal: Number() would also accept "0x10", "1e3", "+3000".
+const timeoutMs = /^(0|[1-9]\d*)$/.test(timeoutText) ? Number(timeoutText) : Number.NaN;
 let checkpoint = null;
 try {
   if (typeof encodedCheckpoint === 'string' && encodedCheckpoint.length > 0 && encodedCheckpoint.length <= 8192) {
