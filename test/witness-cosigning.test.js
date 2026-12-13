@@ -274,3 +274,20 @@ test('adversarial: one malicious witness cannot reach quorum k=2', () => {
   // Threshold assumption documented: k=1 trusts that single witness.
   assert.equal(verifyCosigningQuorum(fork, forkSigs, pubs, 1), true);
 });
+
+test('adversarial: two colluding witnesses reach quorum k=2 (honest limit)', () => {
+  // Pre-registered: FAIL if 2 colluding witnesses signing the fork directly
+  // do NOT verify at k=2 (would misstate the threshold), if they verify at
+  // k=3, or if the honest third witness cosigns the fork. Witness stays
+  // opt-in; k must exceed the assumed colluding count.
+  const honest = cp(8);
+  const fork = { size: 8, root: merkleRoot([...leaves.slice(0, 7), leafHash('evil')]) };
+  const keys = [generateKeyPairSync('ed25519'), generateKeyPairSync('ed25519'), generateKeyPairSync('ed25519')];
+  const ws = keys.map((k) => new WitnessCosigner(k));
+  ws.forEach((w) => w.cosign(honest, []));
+  const forkSigs = keys.slice(0, 2).map((k) => sign(null, checkpointBytes(fork), k.privateKey));
+  assert.throws(() => ws[2].cosign(fork, []), /fork|equivocation/);
+  const pubs = ws.map((w) => w.publicKey);
+  assert.equal(verifyCosigningQuorum(fork, forkSigs, pubs, 2), true);
+  assert.equal(verifyCosigningQuorum(fork, forkSigs, pubs, 3), false);
+});
