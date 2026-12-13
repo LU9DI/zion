@@ -530,3 +530,12 @@ test('checkpoint with unknown field refused', () => {
   assert.throws(() => w.cosign({ ...cp(3), extra: 1 }, []), /invalid checkpoint/);
   assert.throws(() => verifyCosigningQuorum({ ...cp(3), size2: 9 }, [], [w.publicKey], 1), /invalid checkpoint/);
 });
+
+test('checkpoint getters cannot change size/root after validation', () => {
+  const w = witness(); const good = cp(3); let reads = 0;
+  const evil = { get size() { return reads++ ? 8 : good.size; },
+    get root() { return good.root; } };
+  const sig = w.cosign(evil, []);
+  assert.equal(w.last.size, 3);
+  assert.equal(verifyCosigningQuorum(good, [sig], [w.publicKey], 1), true);
+});
