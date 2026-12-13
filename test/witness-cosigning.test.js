@@ -550,3 +550,11 @@ test('proof nodes are snapshotted before verification', () => {
   const sig = w.cosign(cp(8), evil);
   assert.ok(sig.length > 0); assert.equal(w.last.size, 8);
 });
+
+test('leaf getters cannot swap leaves after validation', () => {
+  const good = leaves.slice(0, 4); const evil = good.slice(); let reads = 0;
+  Object.defineProperty(evil, '0', { get() {
+    return reads++ < 1 ? good[0] : leafHash('evil'); } });
+  assert.deepEqual(merkleRoot(evil), merkleRoot(good));
+  assert.deepEqual(consistencyProof(2, evil), consistencyProof(2, good));
+});
