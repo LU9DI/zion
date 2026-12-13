@@ -144,3 +144,10 @@ test('quorum validates public keys instead of crashing', () => {
   const ec = generateKeyPairSync('ec', { namedCurve: 'P-256' });
   assert.equal(verifyCosigningQuorum(cp(8), [sig], [ec.publicKey], 1), false);
 });
+
+test('failed signing does not advance witness state', () => {
+  const { publicKey } = generateKeyPairSync('ed25519');
+  const w = new WitnessCosigner({ privateKey: publicKey, publicKey });
+  assert.throws(() => w.cosign(cp(3), []));
+  assert.equal(w.last, null);
+});
