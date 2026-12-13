@@ -265,8 +265,14 @@ export class WitnessGate {
     // newer honest checkpoint persisted by the primary, since the
     // save guard only refuses rollback/equal-size equivocation.
     // Any divergence between disk and memory fails closed; the
-    // operator restarts the gate to reload. (A truly simultaneous
-    // race between reload and save would still need a file lock.)
+    // operator restarts the gate to reload. The reload->save window
+    // is held under an exclusive lock file ('wx', fail-closed: a
+    // pre-existing/stale lock refuses signing rather than racing).
+    const lockPath = `${this.checkpointPath}.lock`;
+    let lockFd;
+    try { lockFd = openSync(lockPath, 'wx', 0o600); }
+    catch { throw new Error('witness checkpoint locked: concurrent cosign refused'); }
+    try {
     const persisted = loadWitnessCheckpoint(this.checkpointPath);
     const last = this.cosigner.last;
     if ((persisted === null) !== (last === null) ||
@@ -282,6 +288,10 @@ export class WitnessGate {
       throw e;
     }
     return signature;
+    } finally {
+      closeSync(lockFd);
+      try { unlinkSync(lockPath); } catch {}
+    }
   }
   get last() { return this.cosigner.last; }
 }
