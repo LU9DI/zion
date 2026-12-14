@@ -838,3 +838,211 @@ Residual: trusts bound; unswept peers' novel wires forgone
 (detection still 1.000 in regime); transcript evidence, not
 identity proof. Opt-in, in-memory; no network/persistence/policy
 claim.
+
+## Cycle: opt-out-adjusted hybrid threshold (thresholds fixed BEFORE running)
+
+Residual: hybrid T=n-k+bound=15 assumes every non-peer could join a
+conflicting quorum, but roster opted-out nodes cannot cosign at all
+(decide/certificates skip them), so at optIn<1 the sweep pool
+(max n-optedOut-candidates) often cannot reach T and candidates stay
+capped although the arithmetic already closes. Candidate opt-in
+`recoveryReleaseHybridOptOutAdjustedT` (requires hybrid+honest-floor;
+also adjusts sweep early-stop T): T' = n-k+bound-optedOut. Arithmetic
+(trusting malicious<=bound=6 and roster opt-out status): P>=T'
+no-novel wire peers => honest same-view incl. candidate >=P-bound+1,
+honest opted-in total <=n-bound-optedOut, conflicting honest
+<=n-optedOut-P-1, conflicting total <=that+bound<k. Defaults
+unchanged; witness stays opt-in. Regime as sweep cycle but per-node
+optIn=0.90 (config optIn 0.9), fresh seed, paired adjusted vs
+unadjusted on identical specs/seeds, 1000 single + 3000 split, both
+with sweep+early-stop. Pass iff: adjusted P(honest quorum)>=0.85
+(optIn 0.90 region, vs 0.973 at optIn 1); paired quorum delta vs
+unadjusted >=+0.015; P(conflicting)<0.01; mean detection>=0.95;
+controls exact: (i) distinguishing 6 candidates, 7 honest available,
+6 echo+withhold malicious, 2 opted-out: pool 13=T', exactly 6
+releases honest 13; unadjusted cap 1 honest 8; (ii) manufacture
+publish-exactly-floor with 2 opted-out (13 candidates, 1 B
+unavailable opted-out, 1 opted-out, 6 publishing malicious): pool
+6<T'=13, cap 0, 0 releases, total A=6, no quorum; (iii) optIn=1
+regression pool=15: exactly 6 releases honest 15 (T'=T). Residual
+pre-declared: trusts bound AND roster-committed opt-out status (a
+node claiming opt-out then cosigning a conflicting fork breaks the
+arithmetic -- opt-out must be roster state, not self-report);
+transcript evidence, not identity proof. Verdict only after
+measurement.
+Verdict: **FAIL** pre-fixed paired-delta bar: adjusted quorum
+0.895>=0.85, unadjusted 0.888, delta +0.007<+0.015; conflict
+0.00033<0.01, detection (opted-in honest) 1.000>=0.95; controls
+exact (distinguishing pool 13=T' 6 releases honest 13 vs unadjusted
+cap 1 honest 8; manufacture 0 releases total 6 no quorum; optIn=1
+regression 6 releases honest 15). Mechanism is sound but gain is
+small in regime: most candidates already reach T=15 or the
+honest-floor cap suffices, so lowering T by mean ~2 opted-out
+rarely binds. Integrated opt-in
+`recoveryReleaseHybridOptOutAdjustedT`, defaults unchanged, NOT
+recommended as liveness lever at optIn 0.90; experiment test asserts
+the negative (delta<0.015) so the suite stays green without
+retroactively lowering the bar. Residual: trusts bound and
+roster-committed opt-out status. Opt-in, in-memory; no
+network/persistence/policy claim.
+
+## Cycle: release audit transcript (thresholds fixed BEFORE running)
+
+Integration/audit residual: deficit-release decisions (phase-1, cap,
+wire peers, T, released vs blocked) are opaque -- only aggregate
+counters leave the run, so an operator cannot reconstruct why an
+abstainer was or was not released. Candidate opt-in
+`recoveryReleaseAudit`: result.releaseAudit records, per candidate
+per checkpoint evaluation, {checkpoint size/root, witness id,
+phase1Entries, cap, fullDeficit, wirePeers, hybridT, decision in
+released|cap-blocked|conflict|wrong-view}; decision logic unchanged.
+Defaults unchanged (empty audit); witness stays opt-in. Regime as
+sweep cycle (21/12, sweep+early-stop), fresh seed, paired audit
+on/off identical specs/seeds, 300 single + 1000 split. Pass iff:
+paired honest-quorum and conflicting-quorum counts exactly equal
+audit on vs off; audit completeness =1 (every swept candidate has
+>=1 record; released records == recoveryReleased in every trial);
+records <= candidates x checkpoints per trial; conflict<0.01 and
+detection>=0.95 with audit on; controls exact: (i) distinguishing
+pool=15: exactly 6 released records, each wirePeers>=15=hybridT,
+honest 15; (ii) publish-exactly-floor manufacture: 0 released
+records, >=14 candidate records, total A=6 no quorum; (iii) audit
+off (default): releaseAudit empty, releases unchanged vs on.
+Residual pre-declared: audit is local transcript evidence, not a
+signed/verifiable proof; witness ids are roster public keys.
+Verdict only after measurement.
+Verdict: **PASS** pre-fixed: paired quorum on=off=0.983 (300 single),
+conflict on=off=0.002<0.01 (1000 split), detection 0.999>=0.95,
+audit completeness 1.000, released records == recoveryReleased in
+every trial, records bounded by candidates x checkpoints; controls
+exact (distinguishing 6 released records wirePeers>=15=hybridT
+honest 15; manufacture 0 released records, >=14 candidate records,
+total 6 no quorum; audit off empty, releases unchanged). Integrated
+opt-in `recoveryReleaseAudit` + `releaseAudit`; defaults unchanged.
+Residual: local transcript evidence, not signed/verifiable proof.
+Opt-in, in-memory; no network/persistence/policy claim.
+
+## Cycle: release parameters helper + scale to 31/18 (thresholds fixed BEFORE running)
+
+Residual: every release cycle validated only 21/12; bound/target/T
+arithmetic is inlined in two places (sweep early-stop, release phase)
+and can drift. Candidate: exported pure helper
+`witnessReleaseParameters(n,k,optedOut=0)` returning
+{bound=floor((n-1)/3), target=k+bound, floor=k-bound,
+hybridT=max(1,n-k+bound), optOutAdjustedT=max(1,n-k+bound-optedOut)},
+both call sites refactored onto it, decision logic unchanged;
+defaults unchanged, witness opt-in. Scale regime: n=31,k=18
+(bound=10,target=28,floor=8,T=23), fanout=2, rounds=6, optIn=1,
+malicious=0.25 echo+withhold, partition 0.5, unavailable 0.30,
+heal churn 0.40, rotating dispersed heal fanout=4, rejoin re-heal,
+recovery fanout=4 blind rounds=2 + escalation + minPeers=11
+(=bound+1, scaled from 7 at 21/12) + novel-wire + retry + abstain +
+honest-floor cap + hybrid + sweep + early-stop, fresh seed.
+Seeded, real Ed25519, 500 single + 1500 split.
+Pass iff: P(honest quorum)>=0.90; P(conflicting)<0.01; mean
+detection>=0.95; controls exact: (i) helper 21/12 =
+{bound 6,target 18,floor 6,T 15} and 31/18 = {10,28,8,23}, invalid
+inputs throw; (ii) publish-exactly-floor manufacture at 31/18
+(10 malicious publishing, 20 honest A candidates, 1 honest B
+unavailable, minPeers=10): cap 0, 0 releases, total A=10<k=18, no
+quorum; (iii) distinguishing pool=23=T (8 candidates, 13 honest
+available, 10 echo+withhold malicious): exactly 8 releases, honest
+21; same without sweep exactly 3 (cap 13-10), honest 16.
+Residual pre-declared: trusts malicious<=bound=10 at 31/18;
+one larger point is not a region proof. Verdict only after
+measurement.
+Verdict: **PASS** pre-fixed: quorum 0.976>=0.90, conflict 0<0.01,
+detection 1.000>=0.95, mean released/split 0 (fresh seed, 500 single
++ 1500 split); controls exact (helper 21/12 and 31/18 values, invalid
+throws; manufacture cap 0, 0 releases, total 10<18 no quorum;
+distinguishing pool 23=T sweep 8 releases honest 21 vs no-sweep cap 3
+honest 16). Integrated `witnessReleaseParameters`, sweep/release call
+sites refactored onto it; defaults unchanged. Mechanism scales past
+21/12 at this point; trusts bound=10. Opt-in, in-memory; no
+network/persistence/policy claim.
+
+## Cycle: hash-chained release audit transcript (thresholds fixed BEFORE running)
+
+Residual last audit cycle: transcript is local evidence, not
+verifiable -- records can be edited/reordered/dropped undetectably.
+Candidate opt-in `recoveryReleaseAuditChain` (implies
+`recoveryReleaseAudit`): after decisions finalize, each record gets
+seq, prevHash, hash=sha256(prevHash + canonical record fields);
+result also carries `releaseAuditHead` {count, hash} (genesis hash
+for empty). Exported pure `verifyReleaseAuditChain(records, head?)`
+recomputes linkage/hashes and, when head is given, count+head hash.
+Decision logic unchanged; defaults unchanged (no chain fields, head
+null); witness opt-in. Regime as audit cycle (21/12, sweep+early-stop
++audit), fresh seed, paired chain on/off identical specs/seeds,
+300 single + 1000 split.
+Pass iff: paired honest-quorum and conflicting-quorum counts exactly
+equal chain on vs off; chain verifies in every trial; released
+records == recoveryReleased every trial; conflict<0.01 and
+detection>=0.95 chain on; controls exact: (i) distinguishing pool=15
+chain valid, head count == records, 6 released; (ii) tamper suite on
+a genuine transcript: flipped decision, swapped records, forged hash
+each invalid; truncation invalid against head but valid as bare
+prefix (pre-declared: tail-drop needs the head commitment); empty
+chain + genesis head valid; (iii) chain off (default): records have
+no hash fields, head null, releases unchanged.
+Residual pre-declared: hash chain is tamper-evidence, not a signature
+-- whoever holds the transcript can recompute a whole forged chain;
+authenticity needs the head signed/anchored out-of-band (later cycle).
+Verdict only after measurement.
+Verdict: **PASS** pre-fixed: paired quorum on=off=0.980 (300 single),
+conflict on=off=0.003<0.01 (1000 split), detection 1.000>=0.95,
+chain valid 1300/1300 trials, released records == recoveryReleased
+every trial, mean 408 bytes/record; controls exact (distinguishing
+chain valid head matches 6 released; flip/swap/forge invalid,
+truncation invalid vs head / valid bare prefix, empty+genesis valid;
+chain off no hash fields head null releases unchanged). Integrated
+opt-in `recoveryReleaseAuditChain` + `releaseAuditHead` +
+`verifyReleaseAuditChain`; defaults unchanged. Residual: tamper-
+evidence only, head needs out-of-band signing/anchoring. Opt-in,
+in-memory; no network/persistence/policy claim.
+
+## Cycle: quorum-signed release audit head (thresholds fixed BEFORE running)
+
+Residual last cycle: hash chain is tamper-evidence only; a forged
+whole chain recomputes cleanly unless the head is anchored. Candidate
+opt-in `recoveryReleaseAuditQuorumSign` (implies audit+chain):
+distinct witnesses appearing in any certificate entry sign
+domain-separated head bytes (count+hash) with their cosigner key;
+result carries `releaseAuditHeadSignatures`. Exported pure
+`verifyReleaseAuditHeadQuorum(head, signatures, witnessPublicKeys, k)`
+counts distinct roster witnesses with valid signatures. Decision
+logic unchanged; defaults unchanged (no signatures); witness opt-in.
+Regime as audit-chain cycle (21/12, sweep+early-stop+audit+chain),
+fresh seed, paired sign on/off identical specs/seeds, 300 single +
+1000 split.
+Pass iff: paired honest-quorum and conflicting-quorum counts exactly
+equal sign on vs off; head-quorum (valid distinct signers>=k=12) rate
+>=0.95 in each regime and =1 conditional on any certificate quorum;
+chain still verifies every trial; conflict<0.01, detection>=0.95;
+controls exact: (i) distinguishing pool=15: head quorum true,
+signers>=12, chain valid; (ii) tampered head hash: valid signer
+count 0; duplicated signature counted once; non-roster signer
+ignored; (iii) sign off (default): signatures empty, releases
+unchanged.
+Residual pre-declared: model assumes signers verified the transcript
+(at least their own record) before signing -- not modeled; malicious
+signers count toward k, so honest attestation >=k-bound only if
+malicious<=bound holds, same trust as the certificate itself.
+Verdict only after measurement.
+Verdict: first measurement **FAIL** head-quorum split rate
+0.002<0.95 (certificate-entry signers collapse in split views: honest
+witnesses detect and abstain, leaving ~malicious-only entries).
+Mechanism extended, thresholds unchanged: attesters are available
+opted-in witnesses (cosigners and abstainers attest the transcript,
+not the checkpoint). Re-measured **PASS** pre-fixed: paired quorum
+on=off=0.987 (300 single), conflict on=off=0.002<0.01 (1000 split),
+detection 1.000, chain valid 1300/1300, head-quorum rate 1.000 single
+and 1.000 split, =1 conditional on certificate quorum; controls exact
+(distinguishing head quorum signers>=12 chain valid; tampered head
+count 0, duplicate once, non-roster ignored; sign off signatures
+empty releases unchanged). Integrated opt-in
+`recoveryReleaseAuditQuorumSign` + `releaseAuditHeadSignatures` +
+`verifyReleaseAuditHeadQuorum`; defaults unchanged. Residual:
+signer transcript verification not modeled; malicious attesters count
+toward k (honest >=k-bound only if bound holds). Opt-in, in-memory;
+no network/persistence/policy claim.

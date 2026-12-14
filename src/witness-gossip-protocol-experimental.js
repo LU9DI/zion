@@ -167,6 +167,23 @@ export function syncExperimentalWitnessNodes(a, b) {
   return { status: 'synced', acceptedByA: count(a, theirs), acceptedByB: count(b, mine) };
 }
 
+// Single source for deficit-release arithmetic (see docs cycles):
+// bound = worst-case malicious count trusted by the release rules,
+// target = phase-1+released goal (honest >=k even if bound cosigners
+// are malicious), floor = k-bound, hybridT = no-novel wire peers that
+// bound any conflicting total <k, optOutAdjustedT likewise when roster
+// opted-out nodes cannot cosign. Pure; throws on invalid shape.
+export function witnessReleaseParameters(n, k, optedOut = 0) {
+  if (!Number.isSafeInteger(n) || n < 2 || n > 64 ||
+      !Number.isSafeInteger(k) || k < 1 || k > n ||
+      !Number.isSafeInteger(optedOut) || optedOut < 0 || optedOut > n)
+    throw new Error('invalid witness release parameters');
+  const bound = Math.floor((n - 1) / 3);
+  return Object.freeze({ n, k, bound, target: k + bound, floor: k - bound,
+    hybridT: Math.max(1, n - k + bound),
+    optOutAdjustedT: Math.max(1, n - k + bound - optedOut) });
+}
+
 export function verifyQuorumCertificate(cert, witnessPublicKeys, k) {
   const roster = new Map((witnessPublicKeys ?? []).map((key) => [keyId(key), key]));
   let count = 0;
@@ -184,6 +201,74 @@ export function verifyQuorumCertificate(cert, witnessPublicKeys, k) {
       if (sig.length === 64 && memoizedVerify(
         `cert:${e.witness}:${cp.size}:${cp.root.toString('base64')}:${e.signature}`,
         () => verify(null, bytes, key, sig))) { seen.add(e.witness); count++; }
+    }
+  } catch { return { count: 0, quorum: false }; }
+  return { count, quorum: count >= k };
+}
+
+// Hash-chained release audit: tamper-evidence for the opt-in audit
+// transcript. Canonical record = decision fields only (seq/prevHash/
+// hash excluded); head {count,hash} is the commitment a verifier
+// needs to detect tail truncation. NOT a signature: a forged whole
+// chain recomputes cleanly, so the head must be anchored out-of-band.
+const RELEASE_AUDIT_GENESIS = createHash('sha256')
+  .update('zion-witness-release-audit-v1').digest('hex');
+const releaseAuditRecordHash = (prevHash, r) => createHash('sha256')
+  .update(prevHash).update('\n').update(JSON.stringify([
+    r.checkpoint?.size, r.checkpoint?.root, r.witness, r.phase1Entries,
+    r.cap, r.fullDeficit, r.wirePeers, r.hybridT, r.decision]))
+  .digest('hex');
+export function verifyReleaseAuditChain(records, head = null) {
+  const invalid = (error) => ({ valid: false, count: 0,
+    headHash: RELEASE_AUDIT_GENESIS, error });
+  if (!Array.isArray(records) || records.length > 4096)
+    return invalid('records-shape');
+  let prevHash = RELEASE_AUDIT_GENESIS;
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i];
+    if (!r || r.seq !== i || r.prevHash !== prevHash ||
+        typeof r.hash !== 'string' ||
+        !Number.isSafeInteger(r.checkpoint?.size) ||
+        typeof r.checkpoint?.root !== 'string' ||
+        typeof r.witness !== 'string' ||
+        ![r.phase1Entries, r.cap, r.fullDeficit, r.wirePeers, r.hybridT]
+          .every(Number.isSafeInteger) ||
+        !['released', 'cap-blocked', 'conflict', 'wrong-view', 'refused']
+          .includes(r.decision))
+      return invalid(`record-${i}-shape`);
+    if (releaseAuditRecordHash(prevHash, r) !== r.hash)
+      return invalid(`record-${i}-hash`);
+    prevHash = r.hash;
+  }
+  if (head !== null && (head?.count !== records.length ||
+      head?.hash !== prevHash)) return invalid('head-mismatch');
+  return { valid: true, count: records.length, headHash: prevHash,
+    error: null };
+}
+
+// Quorum-signed audit head: available opted-in witnesses sign the head
+// (count+hash), anchoring the chain against whole-chain forgery.
+// Signers are assumed to have verified the transcript first (not
+// modeled); malicious signers count toward k, as in the certificate.
+const releaseAuditHeadBytes = (head) => Buffer.from(
+  `zion-witness-release-audit-head-v1\n${head.count}\n${head.hash}\n`);
+export function verifyReleaseAuditHeadQuorum(head, signatures,
+    witnessPublicKeys, k) {
+  const roster = new Map((witnessPublicKeys ?? []).map((key) => [keyId(key), key]));
+  let count = 0;
+  try {
+    if (!head || !Number.isSafeInteger(head.count) || head.count < 0 ||
+        typeof head.hash !== 'string' || !/^[0-9a-f]{64}$/.test(head.hash) ||
+        !Array.isArray(signatures) || signatures.length > 64 ||
+        !Number.isSafeInteger(k) || k < 1) return { count: 0, quorum: false };
+    const bytes = releaseAuditHeadBytes(head), seen = new Set();
+    for (const e of signatures) {
+      const key = roster.get(e?.witness);
+      if (!key || seen.has(e.witness)) continue; // one witness, one vote
+      const sig = Buffer.from(e.signature, 'base64');
+      if (sig.length === 64 && verify(null, bytes, key, sig)) {
+        seen.add(e.witness); count++;
+      }
     }
   } catch { return { count: 0, quorum: false }; }
   return { count, quorum: count >= k };
@@ -220,7 +305,11 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
     recoveryReleaseHonestFloorCap = false,
     recoveryReleaseHybridCorroboration = false,
     recoveryReleaseCorroborationSweep = false,
-    recoveryReleaseCorroborationSweepEarlyStop = false } = {}) {
+    recoveryReleaseCorroborationSweepEarlyStop = false,
+    recoveryReleaseHybridOptOutAdjustedT = false,
+    recoveryReleaseAudit = false,
+    recoveryReleaseAuditChain = false,
+    recoveryReleaseAuditQuorumSign = false } = {}) {
   if (!Array.isArray(nodes) || nodes.length < 2 || nodes.length > 64 ||
       !Array.isArray(views) || views.length !== nodes.length ||
       !Array.isArray(checkpoints) || !checkpoints.length || checkpoints.length > 4 ||
@@ -275,6 +364,7 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
     if (!wirePeers.has(to)) wirePeers.set(to, new Set()); wirePeers.get(to).add(from); };
   let recoveryReleased = 0, withheldLateCosignatures = 0, corroborationSweepContacts = 0;
   let corroborationSweepCandidates = 0;
+  const releaseAudit = [];
   const healWirePeers = new Map(); // i -> Set of heal peers returning a wire
   const relays = (node) => node.optedIn && !node.malicious && node.available;
   for (let round = 0; round < rounds; round++) {
@@ -491,8 +581,10 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
     // Early-stop: T no-novel wire peers already bound conflicting
     // total <k (trusting bound); a known split already blocks
     // release. Either way further contacts cannot change decision.
-    const sweepT = nodes.length - config.k +
-      Math.floor((nodes.length - 1) / 3);
+    const sweepParams = witnessReleaseParameters(nodes.length, config.k,
+      nodes.filter((n) => !n.optedIn).length);
+    const sweepT = recoveryReleaseHybridOptOutAdjustedT
+      ? sweepParams.optOutAdjustedT : sweepParams.hybridT;
     for (const i of abstainCandidates) {
       corroborationSweepCandidates++;
       nodes[i].setAvailable(true);
@@ -534,7 +626,9 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
     // (honest quorum >=k even if up to floor((n-1)/3) cosigners are
     // malicious), bounding stale exposure to the deficit.
     if (recoveryReleaseAbstainersToQuorum) {
-      const bound = Math.floor((nodes.length - 1) / 3);
+      const releaseParams = witnessReleaseParameters(nodes.length, config.k,
+        nodes.filter((n) => !n.optedIn).length);
+      const bound = releaseParams.bound;
       // Floor+cap mitigation: suppressed phase-1 (<k-bound) releases
       // nobody (withholding-manufactured deficit untrusted); release
       // capped at bound per checkpoint, bounding stale exposure.
@@ -551,7 +645,10 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
       // honest same-view, conflicting honest <=n-T, conflicting total
       // <k (trusting bound); such candidates may exceed the cap up to
       // full deficit. High-corroboration candidates release first.
-      const hybridT = nodes.length - config.k + bound; // remaining+bound<k
+      // Opt-out-adjusted T: roster opted-out nodes cannot cosign, so
+      // they cannot join a conflicting quorum either (see docs).
+      const hybridT = recoveryReleaseHybridOptOutAdjustedT
+        ? releaseParams.optOutAdjustedT : releaseParams.hybridT;
       const fullDeficit = config.k + bound - entries.length;
       let releasedHere = 0;
       const corrOf = (i) => Math.max(candidateCorroborators.get(i) ?? 0,
@@ -561,8 +658,22 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
         const hybrid = recoveryReleaseHybridCorroboration &&
           recoveryReleaseHonestFloorCap &&
           corrOf(i) >= hybridT;
-        if (releasedHere >= (hybrid ? Math.max(deficit, fullDeficit) : deficit)) continue;
-        if (!sameCp(views[i], cp) || nodes[i].knowsConflict(cp)) continue;
+        const capBlocked = releasedHere >=
+          (hybrid ? Math.max(deficit, fullDeficit) : deficit);
+        const wrongView = !sameCp(views[i], cp);
+        const conflict = !wrongView && nodes[i].knowsConflict(cp);
+        const record = (recoveryReleaseAudit || recoveryReleaseAuditChain ||
+          recoveryReleaseAuditQuorumSign) ? {
+          checkpoint: { size: cp.size,
+            root: Buffer.from(cp.root).toString('base64') },
+          witness: nodes[i].id, phase1Entries: entries.length -
+            releasedHere, cap: deficit, fullDeficit,
+          wirePeers: corrOf(i), hybridT,
+          decision: capBlocked ? 'cap-blocked'
+            : wrongView ? 'wrong-view' : conflict ? 'conflict'
+            : 'released' } : null;
+        if (record) releaseAudit.push(record);
+        if (capBlocked || wrongView || conflict) continue;
         abstainCandidates.splice(abstainCandidates.indexOf(i), 1);
         nodes[i].setAvailable(true);
         const r = nodes[i].decide(cp);
@@ -570,7 +681,8 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
           entries.push({ witness: nodes[i].id,
             signature: r.signature.toString('base64') });
           honestCosignatures++; recoveryReleased++; releasedHere++;
-        } else { nodes[i].setAvailable(false); recoveryFailClosed++; }
+        } else { if (record) record.decision = 'refused';
+          nodes[i].setAvailable(false); recoveryFailClosed++; }
       }
     }
     // Withholding adversary publishes only now: total can exceed the
@@ -597,11 +709,35 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
         verifyEquivocationEvidence(a, b, operatorKeyPair.publicKey));
     if (pair) { equivocationEvidence = pair.map(encodeForkAnnouncement); break; }
   }
+  let releaseAuditHead = null;
+  const releaseAuditHeadSignatures = [];
+  if (recoveryReleaseAuditChain || recoveryReleaseAuditQuorumSign) {
+    let prevHash = RELEASE_AUDIT_GENESIS;
+    releaseAudit.forEach((record, seq) => {
+      record.seq = seq; record.prevHash = prevHash;
+      record.hash = releaseAuditRecordHash(prevHash, record);
+      prevHash = record.hash;
+    });
+    releaseAuditHead = { count: releaseAudit.length, hash: prevHash };
+    if (recoveryReleaseAuditQuorumSign) {
+      // Attesters are available opted-in witnesses (cosigners and
+      // abstainers alike attest the transcript, not the checkpoint);
+      // certificate-entry-only signing collapses in split views,
+      // where honest witnesses abstain (measured, see docs).
+      for (const node of nodes) {
+        if (node.optedIn && node.available)
+          releaseAuditHeadSignatures.push({ witness: node.id,
+          signature: sign(null, releaseAuditHeadBytes(releaseAuditHead),
+            node.cosigner.privateKey).toString('base64') });
+      }
+    }
+  }
   const honest = nodes.filter((n) => n.optedIn && !n.malicious);
   return { status: 'completed', guard, parameters, fanout, rounds, contacts, deliveries, certificates,
     recoveryContacts, recovered, blockedContacts, healContacts, healed,
     rejoined, rejoinContacts, rejoinFailClosed, recoveryFailClosed, recoveryReleased, withheldLateCosignatures, corroborationSweepContacts,
-    corroborationSweepCandidates,
+    corroborationSweepCandidates, releaseAudit, releaseAuditHead,
+    releaseAuditHeadSignatures,
     equivocationEvidence,
     honestNodes: honest.length,
     detectedSplit: honest.filter((n) => n.knowsSplit()).length };
