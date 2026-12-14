@@ -104,3 +104,37 @@ test('cycle3: gate dual cosign persists before replying, restart refuses rollbac
   restarted.cosignDual(cp(8), consistencyProof(3, leaves.slice(0, 8)));
   assert.deepEqual(loadWitnessCheckpoint(path), cp(8));
 });
+
+test('regression: real dual gate passes anchor-bridge exact-shape preflight', skipWithoutMlDsa, async () => {
+  // bc98956 added mlDsa* own fields to WitnessCosigner; the bridge
+  // exact-shape allowlist did not know them and rejected every real
+  // gate (56/118 bridge tests) as 'witness gate malformed'.
+  const { createHash } = await import('node:crypto');
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  const { NotificationRecoveryTrustRegistry } =
+    await import('../src/notification-recovery-trust-registry.js');
+  const { createWitnessedCheckpoint, verifyWitnessedCheckpoint } =
+    await import('../src/witness-anchor-bridge.js');
+  const now = Date.parse('2026-12-12T12:00:00.000Z');
+  const root = mkdtempSync(join(tmpdir(), 'zion-dual-bridge-'));
+  mkdirSync(join(root, 'trust'), { recursive: true });
+  const registryPath = join(root, 'trust', 'registry.json');
+  const empty = { schemaVersion: 1, revision: 0, keys: {}, events: [] };
+  empty.stateSha256 = createHash('sha256').update(JSON.stringify(empty)).digest('hex');
+  writeFileSync(registryPath, JSON.stringify(empty));
+  const registry = new NotificationRecoveryTrustRegistry({ statePath: registryPath });
+  registry.trustKey({ keyId: 'operator-a',
+    publicKey: generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }),
+    actor: 'test-admin', reason: 'Advance registry for dual bridge regression.', now });
+  const anchor = generateKeyPairSync('ed25519');
+  const ed = generateKeyPairSync('ed25519');
+  const ml = generateKeyPairSync('ml-dsa-65');
+  const gate = new WitnessGate({ privateKey: ed.privateKey, publicKey: ed.publicKey,
+    mlDsaPrivateKey: ml.privateKey, mlDsaPublicKey: ml.publicKey,
+    checkpointPath: join(root, 'witness-checkpoint.json') });
+  const first = createWitnessedCheckpoint({ witnessGate: gate, registryPath,
+    signerKeyId: 'anchor-key', privateKey: anchor.privateKey, issuedAt: now });
+  assert.equal(first.witness.size, 1);
+  assert.equal(verifyWitnessedCheckpoint(first, { registryPath,
+    publicKey: anchor.publicKey, witnessPublicKeys: [ed.publicKey], now }).valid, true);
+});

@@ -147,8 +147,13 @@ export function createWitnessedCheckpoint(args = {}) {
             'publicKey', 'checkpointPath']) ||
           (gate.cosigner && (typeof gate.cosigner === 'object' ||
             typeof gate.cosigner === 'function') &&
+           // mlDsa* are the dual-cosigning fields a real
+           // WitnessCosigner always presents (null when classical);
+           // omitting them here rejected every real gate as
+           // malformed after dual cosigning landed (bc98956).
            !hasOnlyOwnKeys(gate.cosigner, ['privateKey', 'publicKey',
-             'last', 'checkpointPath'])))
+             'last', 'checkpointPath', 'mlDsaPrivateKey',
+             'mlDsaPublicKey', 'mlDsaKeyId'])))
         throw new TypeError('witness gate malformed');
       // Cosigning is synchronous: an async/generator cosign can
       // never return a signature Buffer, so refuse in preflight
