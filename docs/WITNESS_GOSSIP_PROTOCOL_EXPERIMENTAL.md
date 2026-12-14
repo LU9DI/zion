@@ -1046,3 +1046,141 @@ empty releases unchanged). Integrated opt-in
 signer transcript verification not modeled; malicious attesters count
 toward k (honest >=k-bound only if bound holds). Opt-in, in-memory;
 no network/persistence/policy claim.
+
+## Cycle: context-bound release audit head (thresholds fixed BEFORE running)
+
+Residual last cycle: head signatures bind only {count,hash}; a signed
+head can be replayed under a different roster size, quorum k, operator
+or checkpoint set that happens to share signers, and the verifier
+cannot tell which run the attestation was for. Candidate opt-in
+`recoveryReleaseAuditContextBind` (implies quorum-sign, hence
+audit+chain): result carries `releaseAuditContext`
+{v:1,n,k,operator,checkpoints[{size,root}]} and head gains
+`contextHash`=sha256(canonical context); signatures use v2 head bytes
+including contextHash. Exported pure `releaseAuditContextHash(context)`;
+`verifyReleaseAuditHeadQuorum(head,sigs,roster,k,expectedContext?)`
+recomputes the hash and returns count 0 on mismatch before checking
+signatures; legacy heads without contextHash keep v1 bytes. Decision
+logic unchanged; defaults unchanged (context null, no contextHash);
+witness stays opt-in. Regime as quorum-sign cycle (21/12,
+sweep+early-stop+audit+chain+sign), fresh seed, paired context on/off
+identical specs/seeds, 150 single + 500 split (smaller paired sample:
+decision path is untouched by construction, prior cycles used
+300+1000). Pass iff: paired honest-quorum and conflicting-quorum
+counts exactly equal on vs off; chain verifies every trial;
+context-bound head-quorum rate >=0.95 in each regime; replay with a
+mutated expected context (different checkpoint root) yields count 0
+in every trial; conflict<0.01 and detection>=0.95; controls exact:
+(i) distinguishing pool=15: context verify quorum true, signers>=12;
+(ii) expected context mutated in k, operator, or checkpoint each
+count 0; tampered head.contextHash count 0; (iii) context off:
+context null, head has no contextHash, legacy verify quorum true,
+releases unchanged. Residual pre-declared: context binds run
+parameters, not wall-clock epoch -- two identical-parameter runs
+share a context, so freshness still needs an operator epoch/nonce in
+the checkpoint set; malicious attesters still count toward k.
+Verdict only after measurement.
+Verdict: **PASS** pre-fixed: paired quorum on=off=0.967 (150 single),
+conflict on=off=0<0.01 (500 split), detection 1.000, chain valid
+650/650, context-bound head-quorum 1.000 single and 1.000 split,
+mutated-context replay count 0 in 650/650; controls exact
+(distinguishing context quorum signers>=12; mutated k/operator/
+checkpoint-order/n and tampered contextHash each count 0; context
+off null/no-contextHash, legacy quorum true, unbound head fails
+expected context, releases unchanged). Integrated opt-in
+`recoveryReleaseAuditContextBind` + `releaseAuditContext` +
+`releaseAuditContextHash`, verifier takes optional expectedContext;
+defaults unchanged. Residual: identical-parameter runs share a
+context (no epoch/nonce); malicious attesters count toward k.
+Opt-in, in-memory; no network/persistence/policy claim.
+
+## Cycle: verified release audit attestation (thresholds fixed BEFORE running)
+
+Residual last cycles: attesters sign the head blindly in-model --
+"signers verified the transcript first" was an unmodeled assumption,
+so a forged/reordered/truncated transcript presented to honest
+witnesses would still collect their signatures. Candidate opt-in
+`recoveryReleaseAuditVerifiedAttest` (implies quorum-sign): exported
+`attestReleaseAuditHead({records,head,context,cosigner})` returns a
+signature only if the hash chain verifies against the head, the
+context (when the head is context-bound) is supplied and hashes to
+head.contextHash, and the signer's own records are consistent (at
+most one per checkpoint, checkpoint in the context set when bound);
+otherwise null (refusal, counted in `releaseAuditAttestRefusals`).
+In-run attesters use it instead of blind signing; decision logic
+unchanged; defaults unchanged (blind path, refusals 0); witness
+opt-in. Regime as context cycle plus context-bind on, fresh seed,
+paired verified vs blind identical specs/seeds, 100 single + 300
+split. Pass iff: paired honest-quorum and conflicting-quorum counts
+exactly equal; verified head-quorum (context-checked) rate >=0.95
+each regime; attest refusals =0 in every trial (genuine transcript);
+chain verifies every trial; conflict<0.01, detection>=0.95;
+controls exact: (i) distinguishing pool=15 verified head quorum
+true, refusals 0; (ii) exported attest on genuine transcript signs,
+but flipped-decision records, tail-truncated records vs head,
+context-mismatched, and context-bound head without context each
+return null; (iii) verified off: blind signatures present, refusals
+0, releases unchanged. Residual pre-declared: a malicious attester
+can still sign anything (counts toward k, bound assumption
+unchanged); own-record check is consistency, not proof the signer
+cosigned -- the certificate remains that proof. Verdict only after
+measurement.
+Verdict: **PASS** pre-fixed: paired quorum verified=blind=0.960
+(100 single), conflict 0.00333=blind<0.01 (300 split), detection
+1.000, chain valid 400/400, verified context-checked head-quorum
+1.000 single and 1.000 split, attest refusals 0 in every trial;
+controls exact (distinguishing verified quorum refusals 0; genuine
+attest signs, flipped/truncated/context-mismatch/bound-without-
+context/no-cosigner each null; verified off blind signatures,
+refusals 0, releases unchanged). Integrated opt-in
+`recoveryReleaseAuditVerifiedAttest` + `attestReleaseAuditHead` +
+`releaseAuditAttestRefusals`; defaults unchanged. Residual:
+malicious attesters can sign anything (bound assumption); own-record
+check is consistency, not cosign proof. Opt-in, in-memory; no
+network/persistence/policy claim.
+
+## Cycle: offline release audit bundle at 31/18 (thresholds fixed BEFORE running)
+
+Residual: chain, context and head signatures are three separate
+result fields; an operator archiving/verifying offline must wire
+three verifiers correctly (and can forget the context or roster-size
+check). Candidate opt-in `recoveryReleaseAuditBundle` (implies
+context-bind + verified attest): result carries JSON-safe
+`releaseAuditBundle` {v:1,records,head,context,signatures}.
+Exported pure `verifyReleaseAuditBundle(bundle,witnessPublicKeys,
+expectedContext?)` is the single offline check: bounded shapes,
+chain verifies against head, context hashes to head.contextHash
+(and to expectedContext when given), distinct roster size equals
+context.n, head quorum at context.k; returns
+{valid,count,quorum,released,error}. Decision logic unchanged;
+defaults unchanged (bundle null); witness opt-in. Scale regime as
+the 31/18 cycle (bound=10,target=28,floor=8,T=23, fanout=2,
+rounds=6, malicious=0.25 echo+withhold, partition 0.5, unavailable
+0.30, heal churn 0.40, minPeers=11, sweep+early-stop) plus
+audit+chain+context+verified+bundle, fresh seed, single-arm (paired
+decision-neutrality already measured at 21/12 in the three prior
+cycles), 80 single + 240 split. Pass iff: P(honest quorum)>=0.90;
+P(conflicting)<0.01; mean detection>=0.95; bundle valid after JSON
+round-trip in every trial with released == recoveryReleased;
+attest refusals 0 every trial; controls exact: (i) distinguishing
+pool=23=T at 31/18: exactly 8 releases, honest 21, bundle valid;
+(ii) tamper suite on that bundle: flipped decision, dropped tail
+record, signatures stripped below k, context k mutated, roster
+missing one key, expected-context mismatch each invalid; (iii)
+bundle off (default): bundle null, releases unchanged. Residual
+pre-declared: bundle is evidence, not freshness -- identical-
+parameter replay and malicious-attester bounds from prior cycles
+apply; roster authenticity itself is out of band. Verdict only
+after measurement.
+Verdict: **PASS** pre-fixed: quorum 0.975>=0.90 (80 single),
+conflict 0<0.01 (240 split), detection 1.000, bundle valid after
+JSON round-trip 320/320 with released == recoveryReleased, attest
+refusals 0, mean bundle 6667 bytes; controls exact (distinguishing
+pool=23 exactly 8 releases honest 21 bundle valid count>=18;
+flip/drop/strip-below-k/context-k/roster-minus-one/expected-
+mismatch/null each invalid; bundle off null, releases unchanged).
+Integrated opt-in `recoveryReleaseAuditBundle` +
+`releaseAuditBundle` + `verifyReleaseAuditBundle`; defaults
+unchanged. Residual: bundle is evidence, not freshness; roster
+authenticity out of band; malicious-attester bound applies.
+Opt-in, in-memory; no network/persistence/policy claim.
