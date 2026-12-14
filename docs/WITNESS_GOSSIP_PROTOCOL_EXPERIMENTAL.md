@@ -1879,3 +1879,336 @@ unchanged. Full release-audit suite 85/85 after the three cycles.
 Residual: resync trusts the state file as open does; racing writer
 re-conflicts/re-poisons; detection, not a lock. Opt-in; no
 network/policy claim.
+
+## Cycle: cross-process state-file lock (thresholds fixed BEFORE running)
+
+Residual from the conflict/resync cycles: baseline check-then-rename
+is not atomic, so two processes racing inside that window can still
+lost-update (detection, not a lock). Candidate opt-in, defaults
+unchanged: store/wrappers accept `lock: { timeoutMs, staleMs }`;
+`save()` then holds an O_EXCL lock file (`<state>.lock`, mode 0600,
+pid+random token) across baseline-check + tmp write + rename + dir
+fsync, so the check and the rename are one critical section across
+processes. Contention past `timeoutMs` throws
+`ZION_WITNESS_STATE_LOCKED` fail-closed (no overwrite); release only
+unlinks a lock whose token still matches (never another holder's).
+Exported `acquireReleaseAuditStateFileLock` is the same primitive.
+Pass iff: (i) randomized locked-save invariant 100/100 (seeded: two
+locked stores on one path, external advance always conflicts inside
+the lock, file intact, reload-then-save always succeeds); (ii)
+controls exact distinguishing: 20 child processes barrier-released
+saving distinct states from one baseline -> exactly 1 succeeds, 19
+conflict/locked, final file is the winner's state, never torn; lock
+held externally -> save throws LOCKED with file byte-identical, after
+release save succeeds; double-release never deletes a successor's
+lock. Residual pre-declared: lock is advisory (writers not opting in
+can still race), not reentrant within a process, load stays lock-free
+(atomic rename + baseline conflict covers it), a crashed holder
+leaves the lock behind (stale recovery is a later cycle), same-host
+filesystem semantics only (no NFS claim). Verdict only after
+measurement.
+Verdict: **PASS** pre-fixed: randomized locked-save invariant
+100/100 (external advance conflicts inside lock, file intact,
+reload-then-save lands, no lock left behind); controls exact (20
+barrier-released child processes from one baseline: exactly 1 winner,
+19 conflict/locked, final file is the winner's; held lock -> LOCKED
+byte-identical then save after release; double-release never deletes
+a successor's lock). Integrated opt-in `lock` on the state-file store
++ exported acquire primitive; defaults unchanged. Residual: advisory
+only, not reentrant, load lock-free, crashed holder leaves lock
+(stale recovery next cycle), same-host fs only. Opt-in; no
+network/policy claim.
+
+## Cycle: stale lock recovery + lock plumbing (thresholds fixed BEFORE running)
+
+Residual from the lock cycle: a crashed/killed holder leaves
+`<state>.lock` behind and every later locked save times out forever
+(fail-closed but dead); also only the bare store accepts `lock`, so
+guard/attester file wrappers and anchor refresh cannot opt in.
+Candidate opt-in, defaults unchanged: `lock: { timeoutMs, staleMs }`
+with `staleMs` set steals an aged lock only when its holder pid is
+dead on this host (or the lock content is unreadable) -- atomic
+rename so one stealer wins, token re-check with link-restore if a
+successor's fresh lock was grabbed; a live holder is never stolen
+however old. Wrappers and `refreshReleaseAuditEpochAnchorFile`
+accept and forward `lock`. Pass iff: (i) randomized stale-recovery
+invariant 100/100 (seeded lock age >= staleMs, dead-pid holder:
+locked save always recovers and lands, no lock left); (ii) controls
+exact distinguishing: child process holding the lock is SIGKILLed ->
+locked save with staleMs recovers and lands, without staleMs it
+throws LOCKED (recovery is explicit opt-in); live holder aged past
+staleMs is never stolen (LOCKED, lock intact); unreadable aged lock
+recovers; guard/attester wrappers and anchor refresh forward `lock`
+(held lock blocks their persist/refresh with LOCKED, release lets
+them land). Residual pre-declared: pid liveness is same-host only
+(pid reuse can make a dead holder look alive -> timeout, fail-closed;
+a reused pid never causes a steal of a live lock), NFS/shared-fs
+holders out of scope, stealing trusts mtime (clock skew can delay,
+not falsely steal a live holder). Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized stale-recovery invariant
+100/100 (aged dead-pid lock always recovered, save lands, no lock
+left); controls exact (SIGKILLed holder: LOCKED without staleMs,
+recovers with it; live holder aged 1h never stolen, lock intact;
+unreadable aged lock recovers; guard/attester/anchor-refresh forward
+`lock`: held lock blocks persist/refresh LOCKED, release lands).
+Integrated opt-in stale stealing (dead-pid/unreadable only, atomic
+rename + token re-check) + `lock` forwarding on both wrappers and
+anchor refresh; defaults unchanged. Residual: pid liveness same-host
+only, pid reuse fails closed, NFS out of scope. Opt-in; no
+network/policy claim.
+
+## Cycle: locked-verdict semantics (thresholds fixed BEFORE running)
+
+Residual from the lock cycles: with `lock` forwarded, a guard verify
+whose persist times out on a held lock reports generic
+`state-persist-failed`, indistinguishable from disk failure -- but
+lock contention is transient and retryable, and callers/alerts should
+tell "another process is writing, retry" from "disk is broken".
+Candidate opt-in, defaults unchanged: guard maps
+`ZION_WITNESS_STATE_LOCKED` to verdict error `state-locked` (distinct
+from `state-conflict`/`state-persist-failed`), still withholding
+fresh and rolling back in memory so the same bundle retries fresh
+after release (not burned as replay); attester withholds the
+signature under a held lock and signs the same head after release.
+Pass iff: (i) randomized locked-import invariant 100/100 (seeded
+guard state, lock held: import always throws LOCKED with snapshot
+unchanged and file absent/unchanged, after release the same import
+lands at the seeded epoch/union); (ii) controls exact at 31/18
+distinguishing: guard verify epoch 8 under held lock ->
+`state-locked`, not fresh, snapshot empty, same bundle fresh after
+release, replay then rejected; attester attest under held lock ->
+null with snapshot unchanged, same head signs after release.
+Residual pre-declared: retry/backoff policy stays the caller's;
+`state-locked` says nothing about holder identity or liveness (stale
+recovery is the staleMs opt-in); defaults without `lock` unchanged.
+Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized locked-import invariant
+100/100 (held lock: LOCKED, snapshot/file unchanged, same import
+lands after release); controls exact at 31/18 (guard epoch-8 under
+held lock -> `state-locked`, snapshot empty, same bundle fresh after
+release then replay rejected; attester withholds under held lock,
+same head signs after release). Integrated `state-locked` verdict
+mapping in the guard wrapper; defaults unchanged. Residual:
+retry/backoff is the caller's; no holder identity/liveness claim.
+Opt-in; no network/policy claim.
+
+## Cycle: locked-holder diagnostics (thresholds fixed BEFORE running)
+
+Residual from the locked-verdict cycle: `state-locked` says nothing
+about holder identity or liveness, so an operator cannot tell a live
+writer (wait) from a dead holder's orphan lock (enable staleMs /
+intervene) without reading the lock file by hand. Candidate opt-in,
+defaults unchanged: the `ZION_WITNESS_STATE_LOCKED` error carries
+`holderPid` (positive safe integer or null), `holderAgeMs`
+(non-negative, from lock mtime, or null if unstatable) and
+`holderAlive` (same-host pid liveness, or null when no valid pid);
+the guard `state-locked` verdict mirrors them as `lockHolderPid` /
+`lockHolderAgeMs` / `lockHolderAlive`. The lock token is never
+exposed (it is the release capability). Pass iff: (i) randomized
+diagnostics invariant 100/100 (seeded planted holder: live self pid
+or dead pid, seeded age: error pid exact, age within
+[planted, planted+5000], alive exact, token absent from error
+message and own properties); (ii) controls exact distinguishing:
+guard verify epoch 8 under a held lock -> `state-locked` verdict with
+lockHolderPid=self, age >= 0, alive=true, token absent from the
+verdict JSON, same bundle fresh after release; unreadable lock
+content -> holderPid=null, holderAlive=null, age >= 0. Residual
+pre-declared: pid/age are advisory diagnostics, not proof (pid reuse,
+mtime/clock skew, holder may release between timeout and read);
+liveness is same-host only; no auto-recovery change (staleMs stays
+the explicit opt-in). Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized holder-diagnostics invariant
+100/100 (pid exact, age within window, alive exact live/dead, token
+absent from error); controls exact (guard epoch-8 `state-locked`
+verdict carries lockHolderPid=self, age >= 0, alive=true, token
+absent from verdict JSON, fresh after release; unreadable lock ->
+null pid/alive with age). Integrated diagnostics on the LOCKED
+error + guard verdict mirror; defaults unchanged. Residual:
+advisory only (pid reuse, mtime skew, release race), same-host
+liveness, staleMs remains explicit opt-in. Opt-in; no
+network/policy claim.
+
+## Cycle: bounded locked-retry helper (thresholds fixed BEFORE running)
+
+Residual from the locked-verdict cycle: retry/backoff policy stays
+the caller's, so every caller hand-rolls a loop that can easily
+retry non-transient failures (conflict/corrupt/replay) or retry
+unbounded. Candidate opt-in, defaults unchanged: exported
+`retryReleaseAuditStateLocked(fn, { attempts, delayMs })` (sync;
+attempts 1..20, delayMs 0..5000, validated) re-invokes `fn` only
+while it throws `ZION_WITNESS_STATE_LOCKED` or returns a verdict
+with `error: 'state-locked'`, sleeping delayMs between attempts;
+any other throw/verdict/value passes through on first sight;
+exhaustion rethrows the last LOCKED / returns the last locked
+verdict. Pass iff: (i) randomized retry invariant 100/100 (seeded
+release attempt r in 1..attempts: fn throws LOCKED until r, then
+succeeds -> result returned, fn called exactly r times; seeded
+never-release -> LOCKED rethrown after exactly attempts calls);
+(ii) controls exact distinguishing: guard verify under a lock held
+by a child process that releases after ~300ms -> retry helper
+returns fresh (bundle not burned); conflict error and replay
+verdict are NOT retried (exactly 1 call); invalid attempts/delayMs
+throw TypeError without calling fn. Residual pre-declared: sync
+sleep blocks the caller thread (same as lock acquisition itself);
+no jitter/backoff curve (fixed delay, caller picks); retrying a
+verify is safe only because state-locked rolls back (other verdicts
+pass through unretried). Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized locked-retry invariant
+100/100 (exact call counts, success at seeded release attempt,
+LOCKED rethrown at exhaustion); controls exact (child-held lock
+released after ~300ms -> retried guard verify fresh, bundle not
+burned; conflict/replay/invalid-opts never retried, exactly 1/0
+calls; locked-verdict exhaustion returns last verdict). Integrated
+opt-in `retryReleaseAuditStateLocked`; defaults unchanged.
+Residual: sync sleep blocks caller, fixed delay no jitter.
+Opt-in; no network/policy claim.
+
+## Cycle: orphan temp-file sweep (thresholds fixed BEFORE running)
+
+Residual from the atomic-save design: a process killed between tmp
+write and rename leaves `.<state>.<pid>.<random>.tmp` orphans in
+the state directory forever (mode 0600, but unbounded accumulation
+under repeated crashes, and stale state copies on disk). Candidate
+opt-in, defaults unchanged: exported
+`sweepReleaseAuditStateTempFiles(path, { olderThanMs })` removes
+only directory entries that match this state file's exact tmp
+pattern, are regular files (never symlinks), are at least
+`olderThanMs` old (default 1h, validated 0..30d) AND whose embedded
+pid is dead on this host; returns frozen `{ removed: [names] }`;
+missing directory is an empty no-op. Pass iff: (i) randomized sweep
+invariant 100/100 (seeded mix per trial: dead+aged tmp removed;
+live+aged, dead+young, other-state tmp, non-tmp file and a
+pattern-matching symlink all kept, symlink target intact, state
+file untouched); (ii) controls exact distinguishing: real locked
+save leaves no tmp and sweep removes nothing; simulated crash tmp
+(dead pid, aged) is swept and the state still loads at its epoch;
+invalid olderThanMs throws TypeError. Residual pre-declared: pid
+reuse can keep an orphan (fail-safe direction: never deletes a live
+writer's tmp; a reused pid only delays cleanup), same-host only,
+sweep is explicit (no auto-cleanup on open/save, defaults
+unchanged), mtime/clock skew can delay. Verdict only after
+measurement.
+Verdict: **PASS** pre-fixed: randomized temp-sweep invariant
+100/100 (only dead+aged exact-pattern tmp removed; live/young/
+other-state/non-tmp/symlink kept, target and state byte-intact);
+controls exact (clean locked save sweeps nothing; crash tmp swept,
+state loads at epoch; invalid olderThanMs TypeError). Integrated
+opt-in `sweepReleaseAuditStateTempFiles`; defaults unchanged, no
+auto-cleanup. Residual: pid reuse/mtime skew only delay cleanup,
+same-host only. Opt-in; no network/policy claim.
+
+## Cycle: explicit compare-and-swap save (thresholds fixed BEFORE running)
+
+Residual from the baseline/conflict design: conflict detection is tied
+to a store instance's load/save history, so an external coordinator
+that learned the current checksum out of band (e.g. from a follower
+or a manifest) cannot say "advance only if still exactly this state"
+without a load that resets its baseline, and cannot read the baseline
+checksum at all. Candidate opt-in, defaults unchanged: store gains
+`checksum()` (baseline checksum, `null` for known-absent, `undefined`
+before first load/save) and `saveIfChecksum(state, expected)` where
+`expected` is a 64-hex checksum or `null` (must-be-absent); under the
+store's opt-in lock (if configured) it re-reads the envelope, throws
+CONFLICT byte-identical on mismatch, corrupt throws fail-closed, and
+on match performs the same atomic save and updates the baseline.
+Invalid `expected` throws TypeError before touching disk. Pass iff:
+(i) randomized CAS invariant 100/100 (seeded epochs: correct-expected
+save lands and baseline advances; stale-expected save conflicts with
+file byte-identical; null-expected on present file conflicts;
+null-expected on absent file lands); (ii) controls exact
+distinguishing: two stores, external advance between checksum read
+and CAS -> CONFLICT, file keeps external epoch, CAS with fresh
+checksum lands; corrupt file -> CORRUPT, no overwrite; invalid
+expected values TypeError with file untouched. Residual pre-declared:
+without `lock`, check-then-rename still has a race window (CAS is
+exact only under the opt-in lock, same-host); checksum is corruption
+detection, not authenticity. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized CAS invariant 100/100
+(null-on-absent lands, null-on-present and stale-expected conflict
+byte-identical, correct-expected lands, baseline advances, no lock
+left); controls exact (external advance -> CONFLICT keeping external
+epoch, fresh-checksum CAS lands, corrupt -> CORRUPT no overwrite,
+invalid expected TypeError untouched). Integrated `checksum()` +
+`saveIfChecksum` on the store over shared envelope IO; defaults
+unchanged. Residual: exact only under opt-in lock (race window
+without it), checksum is not authenticity. Opt-in; no
+network/policy claim.
+
+## Cycle: wait-for-change follower sync (thresholds fixed BEFORE running)
+
+Residual from CAS/checksum: a follower process that wants to resync
+when the leader advances state must hand-roll polling, and naive
+mtime polling both misses same-mtime rewrites and treats a torn/
+corrupt file as "changed". Candidate opt-in, defaults unchanged:
+exported `waitForReleaseAuditStateFileChange(path, { sinceChecksum,
+timeoutMs, intervalMs, maxBytes })` (sync; timeoutMs 0..600000,
+intervalMs 1..5000, validated) polls the verified envelope checksum
+until it differs from `sinceChecksum` (64-hex or null=absent;
+deletion counts as change) and returns frozen `{ changed: true,
+checksum, state }`, or on timeout `{ changed: false, checksum:
+sinceChecksum, state: null }`. Corrupt/oversize during the wait
+throws fail-closed, never reported as a change. Pass iff:
+(i) randomized wait invariant 100/100 (seeded present/absent and
+seeded since matching/mismatching: mismatch returns changed
+immediately with exact checksum/state, match times out unchanged
+with state null, absent-vs-null times out, absent-vs-hex returns
+changed with checksum/state null); (ii) controls exact
+distinguishing: child process advances the file ~300ms into a wait
+-> changed with the new epoch; corrupt file -> CORRUPT throw, not a
+change verdict; invalid options TypeError. Residual pre-declared:
+sync polling blocks the caller thread (same as lock acquisition);
+detection latency is up to intervalMs; a change-and-change-back
+inside one interval is missed (checksum equality is the semantics,
+not a journal); same-host filesystem only. Verdict only after
+measurement.
+Verdict: **PASS** pre-fixed: randomized wait invariant 100/100
+(match/absent-null timeout unchanged, mismatch/absent-vs-hex
+changed immediately with exact checksum/state, frozen result);
+controls exact (child advance ~300ms into wait -> changed epoch 2,
+corrupt -> CORRUPT not a change, invalid options TypeError).
+Integrated opt-in `waitForReleaseAuditStateFileChange` on verified
+checksum polling; defaults unchanged. Residual: sync block, latency
+up to intervalMs, change-and-back inside an interval missed,
+same-host only. Opt-in; no network/policy claim.
+
+## Cycle: coordinated multi-file state commit (thresholds fixed BEFORE running)
+
+Residual from single-file save/CAS: advancing guard + attester +
+anchor together is three independent saves, so a conflict/corrupt/
+locked failure on file 2 leaves file 1 already advanced -- a torn
+cross-file state no single-file mechanism can prevent. Candidate
+opt-in, defaults unchanged: exported
+`commitReleaseAuditStateFiles(entries, { lock, maxBytes })` with
+1..8 entries `{ path, state, expectedChecksum? }` (distinct resolved
+paths; expected as in CAS, omitted = blind). With `lock`, all file
+locks are acquired in sorted-path order (deadlock-free ordering)
+before any check; preflight verifies every state shape/size, every
+existing envelope (corrupt throws) and every expected checksum
+(mismatch -> CONFLICT) BEFORE any rename, so any preflight failure
+leaves every file byte-identical; then all tmp files are written +
+fsynced, then renamed in sorted order with dir fsync. Returns
+frozen `[{ path, checksum }]` in entry order. Pass iff:
+(i) randomized commit invariant 100/100 (seeded 2..4 files, seeded
+success vs seeded wrong-expected at a seeded index: success lands
+every epoch with exact checksums and no lock/tmp left; abort leaves
+every file byte-identical); (ii) controls exact distinguishing:
+held lock on one file -> LOCKED with none changed; corrupt one file
+-> CORRUPT with none changed; duplicate path / 0 or 9 entries /
+invalid expected -> TypeError untouched. Residual pre-declared:
+NOT crash-atomic across files -- a crash between renames leaves a
+prefix advanced (preflight removes failure-before-rename, not
+crash-during-rename; no journal/rollback claim); without `lock`,
+concurrent writers can interleave between preflight and rename;
+same-host only. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized multi-file commit invariant
+100/100 (2..4 files shuffled entry order: success lands every epoch
+with exact checksums, wrong-expected abort leaves every file
+byte-identical, no lock/tmp left either way); controls exact (held
+lock -> LOCKED none changed, corrupt -> CORRUPT none changed,
+duplicate/0/9 entries/invalid expected TypeError untouched).
+Integrated opt-in `commitReleaseAuditStateFiles` (sorted lock order,
+preflight before any rename, all tmps fsynced before renames);
+defaults unchanged. Residual: crash between renames leaves a prefix
+advanced (no cross-file crash atomicity/journal claim), without
+`lock` writers can interleave, same-host only. Opt-in; no
+network/policy claim.
