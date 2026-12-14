@@ -250,17 +250,47 @@ export function verifyReleaseAuditChain(records, head = null) {
 // (count+hash), anchoring the chain against whole-chain forgery.
 // Signers are assumed to have verified the transcript first (not
 // modeled); malicious signers count toward k, as in the certificate.
-const releaseAuditHeadBytes = (head) => Buffer.from(
-  `zion-witness-release-audit-head-v1\n${head.count}\n${head.hash}\n`);
+const releaseAuditHeadBytes = (head) => Buffer.from(head.contextHash
+  ? `zion-witness-release-audit-head-v2\n${head.count}\n${head.hash}\n${head.contextHash}\n`
+  : `zion-witness-release-audit-head-v1\n${head.count}\n${head.hash}\n`);
+// Context binding: a signed head attests one run shape (n, k,
+// operator, checkpoint set), not any run sharing signers. Canonical
+// hash over validated fields only; null on malformed context.
+export function releaseAuditContextHash(context) {
+  try {
+    if (!context || context.v !== 1 ||
+        !Number.isSafeInteger(context.n) || context.n < 2 || context.n > 64 ||
+        !Number.isSafeInteger(context.k) || context.k < 1 || context.k > context.n ||
+        typeof context.operator !== 'string' || !context.operator ||
+        context.operator.length > 1024 ||
+        !Array.isArray(context.checkpoints) ||
+        !context.checkpoints.length || context.checkpoints.length > 4 ||
+        context.checkpoints.some((c) => !Number.isSafeInteger(c?.size) ||
+          c.size < 0 || typeof c?.root !== 'string' ||
+          Buffer.from(c.root, 'base64').length !== 32))
+      return null;
+    return createHash('sha256').update(JSON.stringify([context.n, context.k,
+      context.operator,
+      context.checkpoints.map((c) => [c.size, c.root])])).digest('hex');
+  } catch { return null; }
+}
 export function verifyReleaseAuditHeadQuorum(head, signatures,
-    witnessPublicKeys, k) {
+    witnessPublicKeys, k, expectedContext = null) {
   const roster = new Map((witnessPublicKeys ?? []).map((key) => [keyId(key), key]));
   let count = 0;
   try {
     if (!head || !Number.isSafeInteger(head.count) || head.count < 0 ||
         typeof head.hash !== 'string' || !/^[0-9a-f]{64}$/.test(head.hash) ||
+        (head.contextHash !== undefined &&
+          (typeof head.contextHash !== 'string' ||
+           !/^[0-9a-f]{64}$/.test(head.contextHash))) ||
         !Array.isArray(signatures) || signatures.length > 64 ||
         !Number.isSafeInteger(k) || k < 1) return { count: 0, quorum: false };
+    // Anti-replay: expected context must hash to the signed
+    // contextHash; mismatch (or unbound head) counts zero.
+    if (expectedContext !== null &&
+        releaseAuditContextHash(expectedContext) !== head.contextHash)
+      return { count: 0, quorum: false };
     const bytes = releaseAuditHeadBytes(head), seen = new Set();
     for (const e of signatures) {
       const key = roster.get(e?.witness);
@@ -272,6 +302,70 @@ export function verifyReleaseAuditHeadQuorum(head, signatures,
     }
   } catch { return { count: 0, quorum: false }; }
   return { count, quorum: count >= k };
+}
+
+// Verified attestation: sign only a transcript that verifies.
+// Refuses (null) a broken/truncated chain, a context-bound head
+// without its context or with a mismatched one, and own records
+// that are duplicated per checkpoint or outside the context set.
+// A malicious signer can ignore this; honest signers using it can
+// no longer be tricked into attesting a forged transcript.
+export function attestReleaseAuditHead({ records, head, context = null,
+    cosigner } = {}) {
+  try {
+    if (!cosigner?.privateKey || !cosigner?.publicKey) return null;
+    if (!verifyReleaseAuditChain(records, head).valid) return null;
+    if (head.contextHash !== undefined || context !== null) {
+      if (!context || releaseAuditContextHash(context) !== head.contextHash)
+        return null;
+    }
+    const id = keyId(cosigner.publicKey);
+    const ownCheckpoints = new Set();
+    for (const r of records) {
+      if (r.witness !== id) continue;
+      const key = `${r.checkpoint.size}:${r.checkpoint.root}`;
+      if (ownCheckpoints.has(key)) return null;
+      ownCheckpoints.add(key);
+      if (context && !context.checkpoints.some((c) =>
+          c.size === r.checkpoint.size && c.root === r.checkpoint.root))
+        return null;
+    }
+    return { witness: id, signature: sign(null,
+      releaseAuditHeadBytes(head), cosigner.privateKey).toString('base64') };
+  } catch { return null; }
+}
+
+// Offline audit bundle: one JSON-safe object + one verifier, so an
+// operator cannot forget the context or roster-size check. Roster
+// authenticity and run freshness remain out of band (see docs).
+export function verifyReleaseAuditBundle(bundle, witnessPublicKeys,
+    expectedContext = null) {
+  const invalid = (error) => ({ valid: false, count: 0, quorum: false,
+    released: 0, error });
+  try {
+    if (!bundle || bundle.v !== 1 || !Array.isArray(bundle.records) ||
+        bundle.records.length > 4096 || !Array.isArray(bundle.signatures) ||
+        bundle.signatures.length > 64 || !bundle.head || !bundle.context)
+      return invalid('bundle-shape');
+    const contextHash = releaseAuditContextHash(bundle.context);
+    if (!contextHash || contextHash !== bundle.head.contextHash)
+      return invalid('context-mismatch');
+    if (expectedContext !== null &&
+        releaseAuditContextHash(expectedContext) !== contextHash)
+      return invalid('expected-context-mismatch');
+    const rosterIds = new Set((witnessPublicKeys ?? []).map(keyId));
+    if (rosterIds.size !== bundle.context.n) return invalid('roster-size');
+    const chain = verifyReleaseAuditChain(bundle.records, bundle.head);
+    if (!chain.valid) return invalid(chain.error);
+    const head = verifyReleaseAuditHeadQuorum(bundle.head,
+      bundle.signatures, witnessPublicKeys, bundle.context.k,
+      bundle.context);
+    if (!head.quorum) return { valid: false, count: head.count,
+      quorum: false, released: 0, error: 'head-quorum' };
+    return { valid: true, count: head.count, quorum: true,
+      released: bundle.records.filter((r) => r.decision === 'released').length,
+      error: null };
+  } catch { return invalid('bundle-error'); }
 }
 
 // One full protocol execution. views[i] is the checkpoint the operator
@@ -309,7 +403,10 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
     recoveryReleaseHybridOptOutAdjustedT = false,
     recoveryReleaseAudit = false,
     recoveryReleaseAuditChain = false,
-    recoveryReleaseAuditQuorumSign = false } = {}) {
+    recoveryReleaseAuditQuorumSign = false,
+    recoveryReleaseAuditContextBind = false,
+    recoveryReleaseAuditVerifiedAttest = false,
+    recoveryReleaseAuditBundle = false } = {}) {
   if (!Array.isArray(nodes) || nodes.length < 2 || nodes.length > 64 ||
       !Array.isArray(views) || views.length !== nodes.length ||
       !Array.isArray(checkpoints) || !checkpoints.length || checkpoints.length > 4 ||
@@ -663,7 +760,8 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
         const wrongView = !sameCp(views[i], cp);
         const conflict = !wrongView && nodes[i].knowsConflict(cp);
         const record = (recoveryReleaseAudit || recoveryReleaseAuditChain ||
-          recoveryReleaseAuditQuorumSign) ? {
+          recoveryReleaseAuditQuorumSign || recoveryReleaseAuditContextBind ||
+          recoveryReleaseAuditVerifiedAttest || recoveryReleaseAuditBundle) ? {
           checkpoint: { size: cp.size,
             root: Buffer.from(cp.root).toString('base64') },
           witness: nodes[i].id, phase1Entries: entries.length -
@@ -710,8 +808,12 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
     if (pair) { equivocationEvidence = pair.map(encodeForkAnnouncement); break; }
   }
   let releaseAuditHead = null;
+  let releaseAuditContext = null;
   const releaseAuditHeadSignatures = [];
-  if (recoveryReleaseAuditChain || recoveryReleaseAuditQuorumSign) {
+  let releaseAuditAttestRefusals = 0;
+  if (recoveryReleaseAuditChain || recoveryReleaseAuditQuorumSign ||
+      recoveryReleaseAuditContextBind || recoveryReleaseAuditVerifiedAttest ||
+      recoveryReleaseAuditBundle) {
     let prevHash = RELEASE_AUDIT_GENESIS;
     releaseAudit.forEach((record, seq) => {
       record.seq = seq; record.prevHash = prevHash;
@@ -719,25 +821,45 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
       prevHash = record.hash;
     });
     releaseAuditHead = { count: releaseAudit.length, hash: prevHash };
-    if (recoveryReleaseAuditQuorumSign) {
+    if (recoveryReleaseAuditContextBind || recoveryReleaseAuditBundle) {
+      releaseAuditContext = { v: 1, n: nodes.length, k: config.k,
+        operator: keyId(operatorKeyPair.publicKey),
+        checkpoints: checkpoints.map((cp) => ({ size: cp.size,
+          root: Buffer.from(cp.root).toString('base64') })) };
+      releaseAuditHead.contextHash =
+        releaseAuditContextHash(releaseAuditContext);
+    }
+    if (recoveryReleaseAuditQuorumSign || recoveryReleaseAuditContextBind ||
+        recoveryReleaseAuditVerifiedAttest || recoveryReleaseAuditBundle) {
       // Attesters are available opted-in witnesses (cosigners and
       // abstainers alike attest the transcript, not the checkpoint);
       // certificate-entry-only signing collapses in split views,
       // where honest witnesses abstain (measured, see docs).
       for (const node of nodes) {
-        if (node.optedIn && node.available)
-          releaseAuditHeadSignatures.push({ witness: node.id,
+        if (!node.optedIn || !node.available) continue;
+        if (recoveryReleaseAuditVerifiedAttest || recoveryReleaseAuditBundle) {
+          const att = attestReleaseAuditHead({ records: releaseAudit,
+            head: releaseAuditHead, context: releaseAuditContext,
+            cosigner: node.cosigner });
+          if (att) releaseAuditHeadSignatures.push(att);
+          else releaseAuditAttestRefusals++;
+        } else releaseAuditHeadSignatures.push({ witness: node.id,
           signature: sign(null, releaseAuditHeadBytes(releaseAuditHead),
             node.cosigner.privateKey).toString('base64') });
       }
     }
   }
+  const releaseAuditBundle = recoveryReleaseAuditBundle &&
+      releaseAuditHead ? { v: 1, records: releaseAudit,
+        head: releaseAuditHead, context: releaseAuditContext,
+        signatures: releaseAuditHeadSignatures } : null;
   const honest = nodes.filter((n) => n.optedIn && !n.malicious);
   return { status: 'completed', guard, parameters, fanout, rounds, contacts, deliveries, certificates,
     recoveryContacts, recovered, blockedContacts, healContacts, healed,
     rejoined, rejoinContacts, rejoinFailClosed, recoveryFailClosed, recoveryReleased, withheldLateCosignatures, corroborationSweepContacts,
     corroborationSweepCandidates, releaseAudit, releaseAuditHead,
-    releaseAuditHeadSignatures,
+    releaseAuditContext, releaseAuditHeadSignatures,
+    releaseAuditAttestRefusals, releaseAuditBundle,
     equivocationEvidence,
     honestNodes: honest.length,
     detectedSplit: honest.filter((n) => n.knowsSplit()).length };
