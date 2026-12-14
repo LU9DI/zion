@@ -35,6 +35,28 @@ export class DualRegistrationVerifier {
 
   get stats() { return Object.freeze({ ...this.#stats, entries: this.#cache.size }); }
 
+  isRevoked(mlDsaKeyId) { return this.#revoked.has(mlDsaKeyId); }
+
+  // Persistence (optimization cycle 9): revocations survive restart via
+  // export/restore (see opt-state-store.js for the file format).
+  exportRevocations() { return Object.freeze([...this.#revoked].sort()); }
+
+  restoreRevocations(ids) {
+    if (!Array.isArray(ids) || ids.length > this.maxRevoked ||
+        ids.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) ||
+        new Set(ids).size !== ids.length) {
+      throw new TypeError('invalid revocation list');
+    }
+    const merged = new Set([...this.#revoked, ...ids]);
+    if (merged.size > this.maxRevoked) throw new Error('revocation set capacity reached');
+    // Atomic: everything validated above before any mutation.
+    this.#revoked = merged;
+    for (const [hash, entry] of this.#cache) {
+      if (this.#revoked.has(entry.mlDsaKeyId)) this.#cache.delete(hash);
+    }
+    return this.#revoked.size;
+  }
+
   revokeMlDsaKeyId(mlDsaKeyId) {
     if (typeof mlDsaKeyId !== 'string' || !/^[a-f0-9]{64}$/.test(mlDsaKeyId)) {
       throw new TypeError('mlDsaKeyId must be a sha256 hex fingerprint');

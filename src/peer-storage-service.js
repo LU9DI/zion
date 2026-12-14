@@ -13,6 +13,9 @@ const DEFAULT_MAX_CHUNK_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_STORAGE_BYTES = 1024 * 1024 * 1024;
 const DEFAULT_PART_BYTES = 96 * 1024;
 const DEFAULT_MAX_CHECKPOINT_BYTES = 16 * 1024 * 1024;
+const exactKeys = (value, keys) => !!value && typeof value === 'object' &&
+  !Array.isArray(value) && Reflect.ownKeys(value).length === keys.length &&
+  keys.every(key => Object.hasOwn(value, key));
 
 /** Stores already-encrypted REAC1 envelopes without possessing users' encryption keys. */
 export class OpaqueReplicaStore {
@@ -399,7 +402,7 @@ export class OpaqueReplicaStore {
 export class PeerStorageService {
   constructor(options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
-        Reflect.ownKeys(options).some(k => !['identity', 'store', 'maxChunkBytes', 'partBytes', 'maxTransfers', 'maxBufferedBytes', 'transferTtlMs', 'abuseGuard', 'integrityGuard', 'now', 'maxTransfersPerPeer', 'maxBufferedBytesPerPeer', 'maxConcurrentGets', 'maxConcurrentGetsPerPeer', 'maxPendingGets', 'maxPendingGetsPerPeer', 'getByteBudgetPerPeerPerMinute'].includes(k))) {
+        Reflect.ownKeys(options).some(k => !['identity', 'store', 'maxChunkBytes', 'partBytes', 'maxTransfers', 'maxBufferedBytes', 'transferTtlMs', 'abuseGuard', 'integrityGuard', 'now', 'maxTransfersPerPeer', 'maxBufferedBytesPerPeer', 'maxConcurrentGets', 'maxConcurrentGetsPerPeer', 'maxPendingGets', 'maxPendingGetsPerPeer', 'getByteBudgetPerPeerPerMinute', 'allowHaveWant', 'haveWantProbeByteBudgetPerPeerPerMinute'].includes(k))) {
       throw new TypeError('Unknown peer storage service option');
     }
     let { identity, store, maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES, partBytes = DEFAULT_PART_BYTES,
@@ -413,11 +416,15 @@ export class PeerStorageService {
     maxTransfersPerPeer = null, maxBufferedBytesPerPeer = null,
     maxConcurrentGets = null, maxConcurrentGetsPerPeer = null,
     maxPendingGets = 64, maxPendingGetsPerPeer = 16,
-    getByteBudgetPerPeerPerMinute = 128 * 1024 * 1024 } = options;
+    getByteBudgetPerPeerPerMinute = 128 * 1024 * 1024, allowHaveWant = false,
+    // Have/want probe budget (optimization cycle 7): hasVerified reads+hashes
+    // the whole chunk, so probes are charged by chunk bytes per peer per
+    // minute (same default as GET). 0 disables (cycle-5 behaviour).
+    haveWantProbeByteBudgetPerPeerPerMinute = 128 * 1024 * 1024 } = options;
     if (!identity?.privateKey || !store || !Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 33 ||
       !Number.isSafeInteger(partBytes) || partBytes < 1024 || partBytes > 128 * 1024 ||
       !Number.isSafeInteger(maxTransfers) || maxTransfers < 1 || !Number.isSafeInteger(maxBufferedBytes) || maxBufferedBytes < maxChunkBytes ||
-      !Number.isSafeInteger(transferTtlMs) || transferTtlMs < 1000 || typeof now !== 'function') throw new TypeError('Invalid peer storage service configuration');
+      !Number.isSafeInteger(transferTtlMs) || transferTtlMs < 1000 || typeof now !== 'function' || typeof allowHaveWant !== 'boolean') throw new TypeError('Invalid peer storage service configuration');
     const perPeerCap = (value, global, floor) => value === null ? Math.max(floor, Math.ceil(global / 2)) : value;
     maxTransfersPerPeer = perPeerCap(maxTransfersPerPeer, maxTransfers, 1);
     maxBufferedBytesPerPeer = perPeerCap(maxBufferedBytesPerPeer, maxBufferedBytes, Math.min(maxChunkBytes, maxBufferedBytes));
@@ -429,7 +436,8 @@ export class PeerStorageService {
       !Number.isSafeInteger(maxConcurrentGetsPerPeer) || maxConcurrentGetsPerPeer < 1 || maxConcurrentGetsPerPeer > maxConcurrentGets ||
       !Number.isSafeInteger(maxPendingGets) || maxPendingGets < 1 ||
       !Number.isSafeInteger(maxPendingGetsPerPeer) || maxPendingGetsPerPeer < 1 || maxPendingGetsPerPeer > maxPendingGets ||
-      !Number.isSafeInteger(getByteBudgetPerPeerPerMinute) || getByteBudgetPerPeerPerMinute < 0) throw new TypeError('Invalid peer storage fair-share configuration');
+      !Number.isSafeInteger(getByteBudgetPerPeerPerMinute) || getByteBudgetPerPeerPerMinute < 0 ||
+      !Number.isSafeInteger(haveWantProbeByteBudgetPerPeerPerMinute) || haveWantProbeByteBudgetPerPeerPerMinute < 0) throw new TypeError('Invalid peer storage fair-share configuration');
     this.identity = identity; this.store = store; this.maxChunkBytes = maxChunkBytes; this.partBytes = partBytes;
     if (abuseGuard !== null && typeof abuseGuard.reserve !== 'function') throw new TypeError('Invalid peer abuse guard');
     if (integrityGuard !== null && typeof integrityGuard.assertHealthy !== 'function') throw new TypeError('Invalid integrity guard');
@@ -438,6 +446,9 @@ export class PeerStorageService {
     this.maxConcurrentGets = maxConcurrentGets; this.maxConcurrentGetsPerPeer = maxConcurrentGetsPerPeer;
     this.getByteBudgetPerPeerPerMinute = getByteBudgetPerPeerPerMinute;
     this.maxPendingGets = maxPendingGets; this.maxPendingGetsPerPeer = maxPendingGetsPerPeer;
+    this.allowHaveWant = allowHaveWant; this.pendingProbes = new Map();
+    this.haveWantProbeByteBudgetPerPeerPerMinute = haveWantProbeByteBudgetPerPeerPerMinute;
+    this.probeBudgets = new Map(); this.probeStats = { served: 0, budgetRejected: 0, chargedBytes: 0 };
     this.transfers = new Map(); this.bufferedBytes = 0; this.pendingGets = new Map(); this.cancelledGets = new Map();
     this.activeGets = 0; this.activeGetsByPeer = new Map(); this.getBudgets = new Map();
     this.removeQuarantineListener = typeof integrityGuard?.addQuarantineListener === 'function'
@@ -451,6 +462,10 @@ export class PeerStorageService {
     if (payload.type === 'STORE_CHUNK') return this.#acceptPart(nodeId, payload, socket, transport, false);
     if (payload.type === 'GET_CHUNK') return this.#serveGet(nodeId, payload, socket, transport);
     if (payload.type === 'CHUNK_DATA') return this.#acceptPart(nodeId, payload, socket, transport, true);
+    // Have/want (optimization cycle 5, opt-in both sides): the probe
+    // reveals the chunk hash to the peer, so it stays off by default.
+    if (this.allowHaveWant && payload.type === 'HAVE_CHUNK') return this.#serveHave(nodeId, payload, socket, transport);
+    if (this.allowHaveWant && payload.type === 'HAVE_CHUNK_RESULT') return this.#acceptHaveResult(nodeId, payload);
     throw new Error('Unsupported storage operation');
   }
   // Token bucket per peer for served GET bytes. Refill is continuous; a clock
@@ -484,6 +499,80 @@ export class PeerStorageService {
     if (!bucket) return;
     const capacity = Math.max(this.getByteBudgetPerPeerPerMinute, this.maxChunkBytes);
     bucket.tokens = Math.min(capacity, bucket.tokens + bytes);
+  }
+
+  #chargeProbeBudget(nodeId, bytes) {
+    const budget = this.haveWantProbeByteBudgetPerPeerPerMinute;
+    if (budget === 0) return true;
+    const capacity = Math.max(budget, this.maxChunkBytes);
+    const now = this.now();
+    let bucket = this.probeBudgets.get(nodeId);
+    if (!bucket) {
+      if (this.probeBudgets.size >= 10_000) {
+        for (const [peer, entry] of this.probeBudgets) {
+          const refilled = Math.min(capacity, entry.tokens +
+            Math.max(0, now - entry.at) * budget / 60_000);
+          if (refilled >= capacity) this.probeBudgets.delete(peer);
+        }
+        if (this.probeBudgets.size >= 10_000) return false; // fail closed
+      }
+      bucket = { tokens: capacity, at: now };
+      this.probeBudgets.set(nodeId, bucket);
+    }
+    bucket.tokens = Math.min(capacity, bucket.tokens +
+      Math.max(0, now - bucket.at) * budget / 60_000);
+    bucket.at = Math.max(bucket.at, now); // clock rollback grants nothing
+    if (bucket.tokens < bytes) return false;
+    bucket.tokens -= bytes;
+    return true;
+  }
+
+  async #serveHave(nodeId, payload, socket, transport) {
+    if (!SHA256.test(nodeId ?? '') || !exactKeys(payload, ['type', 'requestId', 'chunkId']) ||
+        !TRANSFER_ID.test(payload.requestId ?? '') || !SHA256.test(payload.chunkId ?? '')) {
+      throw new Error('Invalid have/want probe');
+    }
+    // Charge the probe budget before any read+hash: real chunk size when
+    // the store can report it, a 64 KiB floor for absent/invalid chunks
+    // (bounds probe count), maxChunkBytes when size is unknowable.
+    // Over budget answers present:false without reading — the client
+    // falls back to sending, so dedup never loses data.
+    let charge = this.maxChunkBytes;
+    if (typeof this.store.chunkSize === 'function') {
+      try { const size = await this.store.chunkSize(payload.chunkId);
+        charge = Number.isSafeInteger(size) && size >= 33 && size <= this.maxChunkBytes
+          ? Math.max(size, 64 * 1024) : 64 * 1024;
+      } catch { charge = 64 * 1024; }
+    }
+    if (!this.#chargeProbeBudget(nodeId, charge)) {
+      this.probeStats.budgetRejected++;
+      transport.send(socket, { type: 'HAVE_CHUNK_RESULT',
+        requestId: payload.requestId, chunkId: payload.chunkId, present: false });
+      return;
+    }
+    this.probeStats.served++; this.probeStats.chargedBytes += charge;
+    // Only an integrity-verified presence claim counts; a store that
+    // cannot verify answers false rather than asserting possession.
+    const present = typeof this.store.hasVerified === 'function'
+      ? await this.store.hasVerified(payload.chunkId) === true : false;
+    transport.send(socket, { type: 'HAVE_CHUNK_RESULT',
+      requestId: payload.requestId, chunkId: payload.chunkId, present });
+  }
+
+  #acceptHaveResult(nodeId, payload) {
+    // Unsolicited, duplicated or mismatched results are dropped
+    // silently (same posture as late CHUNK_DATA): they must not
+    // resolve a probe they do not belong to or allocate state.
+    if (!SHA256.test(nodeId ?? '') ||
+        !exactKeys(payload, ['type', 'requestId', 'chunkId', 'present']) ||
+        !TRANSFER_ID.test(payload.requestId ?? '') ||
+        !SHA256.test(payload.chunkId ?? '') ||
+        typeof payload.present !== 'boolean') return;
+    const key = `${nodeId}:${payload.requestId}`;
+    const pending = this.pendingProbes.get(key);
+    if (!pending || pending.chunkId !== payload.chunkId) return;
+    this.pendingProbes.delete(key); clearTimeout(pending.timeout);
+    pending.resolve(payload.present);
   }
 
   async #serveGet(nodeId, payload, socket, transport) {
@@ -678,6 +767,7 @@ export class PeerStorageService {
     this.transfers.clear();
     this.bufferedBytes = 0;
     this.closePendingGets(reason);
+    this.closePendingProbes(reason);
   }
 
   async #assertIntegrity() {
@@ -791,6 +881,11 @@ export class PeerStorageService {
     });
   }
 
+  closePendingProbes(reason = 'Storage service closed') {
+    for (const pending of this.pendingProbes.values()) { clearTimeout(pending.timeout); pending.reject(new Error(reason)); }
+    this.pendingProbes.clear();
+  }
+
   closePendingGets(reason = 'Storage service closed') {
     for (const pending of this.pendingGets.values()) { clearTimeout(pending.timeout); pending.reject(new Error(reason)); }
     this.pendingGets.clear();
@@ -835,5 +930,62 @@ export class PeerStorageService {
     const sent = await this.sendStoreChunk(transport, socket, envelope, targetNodeId, requestFactory);
     return Object.freeze({ ...sent, alreadyPresent: false,
       framesSent: Math.ceil(envelope.length / this.partBytes), probeFailed });
+  }
+
+  /**
+   * Have/want probe over the wire (optimization cycle 5, opt-in):
+   * asks an authenticated peer whether it already holds chunkId with
+   * integrity verified. Rejects on timeout/close; callers fall back
+   * to sending. Only probe peers authorized for the content — the
+   * frame reveals the chunk hash.
+   */
+  async probePeerHas(transport, socket, peerNodeId, chunkId, { timeoutMs = 5_000 } = {}) {
+    if (!this.allowHaveWant) throw new TypeError('have/want probe not enabled');
+    await this.#assertIntegrity();
+    if (!SHA256.test(peerNodeId ?? '') || !SHA256.test(chunkId ?? '') ||
+        !Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 120_000 ||
+        !socket || typeof socket.once !== 'function' || typeof socket.off !== 'function') {
+      throw new TypeError('Invalid have/want probe request');
+    }
+    if (socket.destroyed || !socket.writable) throw new Error('Peer socket is not writable');
+    const requestId = randomBytes(16).toString('hex');
+    const key = `${peerNodeId}:${requestId}`;
+    return new Promise((outerResolve, outerReject) => {
+      let peerPending = 0;
+      for (const pendingKey of this.pendingProbes.keys()) {
+        if (pendingKey.startsWith(`${peerNodeId}:`)) peerPending++;
+      }
+      if (this.pendingProbes.size >= this.maxPendingGets ||
+          peerPending >= this.maxPendingGetsPerPeer) {
+        const error = new Error('Pending have/want probe capacity exceeded');
+        error.code = 'REA_PENDING_PROBE_CAPACITY';
+        outerReject(error); return;
+      }
+      const cleanup = () => socket.off('close', onClose);
+      const resolve = value => { cleanup(); outerResolve(value); };
+      const reject = error => { cleanup(); outerReject(error); };
+      const onClose = () => {
+        if (!this.pendingProbes.delete(key)) return;
+        clearTimeout(timeout);
+        reject(new Error('Peer connection closed before have/want probe completed'));
+      };
+      const timeout = setTimeout(() => {
+        this.pendingProbes.delete(key);
+        reject(new Error('Have/want probe timed out'));
+      }, timeoutMs);
+      timeout.unref?.();
+      this.pendingProbes.set(key, { chunkId, resolve, reject, timeout });
+      socket.once('close', onClose);
+      try { transport.send(socket, { type: 'HAVE_CHUNK', requestId, chunkId }); }
+      catch (error) { clearTimeout(timeout); this.pendingProbes.delete(key); reject(error); }
+    });
+  }
+
+  /** sendStoreChunkIfWanted wired to the wire probe (opt-in). */
+  async sendStoreChunkWithHaveWant(transport, socket, envelope, targetNodeId,
+    requestFactory, { timeoutMs = 5_000 } = {}) {
+    return this.sendStoreChunkIfWanted(transport, socket, envelope, targetNodeId,
+      requestFactory, { peerHas: chunkId =>
+        this.probePeerHas(transport, socket, targetNodeId, chunkId, { timeoutMs }) });
   }
 }

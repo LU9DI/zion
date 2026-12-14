@@ -562,6 +562,203 @@ export class FairResourceManager {
     return Object.freeze(shuffled.slice(0, Math.max(0, count)));
   }
 
+  // Persistence (optimization cycles 9+11): user credit/reservation/
+  // abuse counters/reputation AND the content/chunk anti-farm
+  // registry (owners, replicas credited, normalized hashes, storage
+  // commitments) survive restart, so dedup, replica credit and
+  // proof-of-possession audits keep working instead of resetting.
+  // Schema 1 (cycle 9, users only) still restores with empty registry.
+  exportState() {
+    const users = [...this.#users.values()]
+      .sort((a, b) => a.userId.localeCompare(b.userId))
+      .map(u => ({ userId: u.userId, newcomer: u.newcomer,
+        reliability: u.reliability, bandwidthKiBps: u.bandwidthKiBps,
+        accountAgeDays: u.accountAgeDays, reservedBytes: u.reservedBytes,
+        logicalUsedBytes: u.logicalUsedBytes, creditBytes: u.creditBytes,
+        reputationScore: u.reputationScore, reputationAt: u.reputationAt,
+        rateViolations: u.rateViolations,
+        safetyMaliciousEvents: u.safetyMaliciousEvents,
+        safetyQuarantineEvents: u.safetyQuarantineEvents,
+        popFailures: u.popFailures, duplicateBytes: u.duplicateBytes,
+        uploadedBytes: u.uploadedBytes, lastActivityAt: u.lastActivityAt,
+        buckets: Object.fromEntries(Object.entries(u.buckets)
+          .map(([op, b]) => [op, { tokens: b.tokens, at: b.at }])),
+        contents: [...u.contents].sort() }));
+    const normalizedByContent = new Map(
+      [...this.#normalized.entries()].map(([hash, id]) => [id, hash]));
+    const contents = [...this.#contents.values()]
+      .sort((a, b) => a.contentId.localeCompare(b.contentId))
+      .map(c => ({ contentId: c.contentId, owners: [...c.owners].sort(),
+        uniqueBytes: c.uniqueBytes, logicalBytes: c.logicalBytes,
+        normalizedHash: normalizedByContent.get(c.contentId) ?? null,
+        chunkHashes: [...c.chunkHashes],
+        targetReplicas: c.targetReplicas,
+        replicas: [...c.replicas.entries()].sort(([a], [b]) => a.localeCompare(b))
+          .map(([hostId, creditBytes]) => ({ hostId, creditBytes })),
+        commitment: c.commitment ? { ...c.commitment } : null }));
+    const chunks = [...this.#chunks.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([hash, bytes]) => ({ hash, bytes }));
+    return Object.freeze({ schema: 2, users: Object.freeze(users),
+      contents: Object.freeze(contents), chunks: Object.freeze(chunks),
+      storedBytes: this.storedBytes });
+  }
+  restoreState(state) {
+    if (this.#users.size > 0 || this.#contents.size > 0) {
+      throw new Error('fair state restore requires an empty manager');
+    }
+    const HEX64 = /^[a-f0-9]{64}$/;
+    const userFields = ['userId', 'newcomer', 'reliability', 'bandwidthKiBps',
+      'accountAgeDays', 'reservedBytes', 'logicalUsedBytes', 'creditBytes',
+      'reputationScore', 'reputationAt', 'rateViolations',
+      'safetyMaliciousEvents', 'safetyQuarantineEvents', 'popFailures',
+      'duplicateBytes', 'uploadedBytes', 'lastActivityAt', 'buckets'];
+    const intFields = ['reservedBytes', 'logicalUsedBytes', 'creditBytes',
+      'rateViolations', 'safetyMaliciousEvents', 'safetyQuarantineEvents',
+      'popFailures', 'duplicateBytes', 'uploadedBytes'];
+    const bad = () => { throw new TypeError('invalid fair state'); };
+    const exact = (v, fields) => !!v && typeof v === 'object' &&
+      !Array.isArray(v) && Reflect.ownKeys(v).length === fields.length &&
+      fields.every(f => Object.hasOwn(v, f));
+    if (!state || typeof state !== 'object' || Array.isArray(state) ||
+        ![1, 2].includes(state.schema) || !Array.isArray(state.users) ||
+        state.users.length > 100_000) bad();
+    const schema2 = state.schema === 2;
+    if (schema2 ? !exact(state, ['schema', 'users', 'contents', 'chunks', 'storedBytes']) ||
+        !Array.isArray(state.contents) || state.contents.length > 100_000 ||
+        !Array.isArray(state.chunks) || state.chunks.length > 1_000_000 ||
+        !Number.isSafeInteger(state.storedBytes) || state.storedBytes < 0 ||
+        state.storedBytes > this.capacityBytes
+      : !exact(state, ['schema', 'users'])) bad();
+    const fields = schema2 ? [...userFields, 'contents'] : userFields;
+    const seen = new Set(); let totalReserved = 0;
+    for (const u of state.users) {
+      if (!exact(u, fields) ||
+          typeof u.userId !== 'string' || !u.userId || u.userId.length > 256 ||
+          seen.has(u.userId) || typeof u.newcomer !== 'boolean' ||
+          !Number.isFinite(u.reliability) || u.reliability < 0 || u.reliability > 1 ||
+          !Number.isFinite(u.bandwidthKiBps) || u.bandwidthKiBps < 0 ||
+          !Number.isFinite(u.accountAgeDays) || u.accountAgeDays < 0 ||
+          !Number.isFinite(u.reputationScore) ||
+          u.reputationScore < -100 || u.reputationScore > 100 ||
+          !Number.isSafeInteger(u.reputationAt) || u.reputationAt < 0 ||
+          !Number.isSafeInteger(u.lastActivityAt) || u.lastActivityAt < 0 ||
+          intFields.some(f => !Number.isSafeInteger(u[f]) || u[f] < 0) ||
+          !u.buckets || typeof u.buckets !== 'object' || Array.isArray(u.buckets) ||
+          Object.entries(u.buckets).some(([op, b]) => !RATE_OPS.includes(op) ||
+            !exact(b, ['tokens', 'at']) ||
+            !Number.isFinite(b.tokens) || b.tokens < 0 ||
+            !Number.isSafeInteger(b.at) || b.at < 0) ||
+          (schema2 && (!Array.isArray(u.contents) ||
+            u.contents.some(id => typeof id !== 'string' || !HEX64.test(id)) ||
+            new Set(u.contents).size !== u.contents.length))) bad();
+      seen.add(u.userId); totalReserved += u.reservedBytes;
+    }
+    if (totalReserved > this.capacityBytes) bad();
+    // Registry cross-validation (schema 2): every derived number must
+    // recompute from the chunk table, so a tampered file cannot mint
+    // credit, shrink logical use or orphan chunks.
+    const chunks = new Map(); const contents = new Map();
+    const normalized = new Map();
+    if (schema2) {
+      let chunkBytesTotal = 0;
+      for (const c of state.chunks) {
+        if (!exact(c, ['hash', 'bytes']) || !HEX64.test(c.hash ?? '') ||
+            chunks.has(c.hash) || !Number.isSafeInteger(c.bytes) ||
+            c.bytes < 0 || c.bytes > 16 * 1024 * 1024) bad();
+        chunks.set(c.hash, c.bytes); chunkBytesTotal += c.bytes;
+      }
+      if (chunkBytesTotal !== state.storedBytes) bad();
+      const referenced = new Set(); let totalHashes = 0;
+      const ownedLogical = new Map(); const replicaCredit = new Map();
+      for (const c of state.contents) {
+        if (!exact(c, ['contentId', 'owners', 'uniqueBytes', 'logicalBytes',
+              'normalizedHash', 'chunkHashes', 'targetReplicas', 'replicas',
+              'commitment']) ||
+            !HEX64.test(c.contentId ?? '') || contents.has(c.contentId) ||
+            !Array.isArray(c.owners) || c.owners.length < 1 ||
+            new Set(c.owners).size !== c.owners.length ||
+            c.owners.some(id => !seen.has(id)) ||
+            !Number.isSafeInteger(c.uniqueBytes) || c.uniqueBytes < 0 ||
+            !Number.isSafeInteger(c.logicalBytes) || c.logicalBytes < 0 ||
+            !HEX64.test(c.normalizedHash ?? '') ||
+            normalized.has(c.normalizedHash) ||
+            !Array.isArray(c.chunkHashes) || c.chunkHashes.length < 1 ||
+            c.chunkHashes.length > 1_000_000 ||
+            c.chunkHashes.some(h => !chunks.has(h)) ||
+            !Number.isSafeInteger(c.targetReplicas) ||
+            c.targetReplicas < 0 || c.targetReplicas > 1_000_000 ||
+            !Array.isArray(c.replicas) ||
+            sha256(Buffer.from(c.chunkHashes.join(':'))) !== c.contentId) bad();
+        totalHashes += c.chunkHashes.length;
+        if (totalHashes > 2_000_000) bad();
+        const unique = new Map(c.chunkHashes.map(h => [h, chunks.get(h)]));
+        const occurrenceBytes = c.chunkHashes
+          .reduce((sum, h) => sum + chunks.get(h), 0);
+        if ([...unique.values()].reduce((a, b) => a + b, 0) !== c.uniqueBytes ||
+            c.logicalBytes > occurrenceBytes) bad();
+        if (c.commitment === null) {
+          if (occurrenceBytes !== 0 || c.logicalBytes !== 0) bad();
+        } else if (!exact(c.commitment, ['version', 'root', 'byteLength',
+              'leafSize', 'leafCount']) || c.commitment.version !== 1 ||
+            !HEX64.test(c.commitment.root ?? '') ||
+            c.commitment.byteLength !== occurrenceBytes ||
+            !Number.isSafeInteger(c.commitment.leafSize) ||
+            c.commitment.leafSize < 256 || c.commitment.leafSize > 65_536 ||
+            c.commitment.leafCount !==
+              Math.ceil(c.commitment.byteLength / c.commitment.leafSize)) bad();
+        const hosts = new Set();
+        for (const r of c.replicas) {
+          if (!exact(r, ['hostId', 'creditBytes']) || !seen.has(r.hostId) ||
+              hosts.has(r.hostId) || c.owners.includes(r.hostId) ||
+              r.creditBytes !== c.uniqueBytes) bad();
+          hosts.add(r.hostId);
+          replicaCredit.set(r.hostId,
+            (replicaCredit.get(r.hostId) ?? 0) + r.creditBytes);
+        }
+        for (const h of unique.keys()) referenced.add(h);
+        for (const ownerId of c.owners) {
+          ownedLogical.set(ownerId,
+            (ownedLogical.get(ownerId) ?? 0) + c.logicalBytes);
+        }
+        contents.set(c.contentId, { contentId: c.contentId,
+          owners: new Set(c.owners), uniqueBytes: c.uniqueBytes,
+          logicalBytes: c.logicalBytes, chunkHashes: [...c.chunkHashes],
+          targetReplicas: c.targetReplicas,
+          replicas: new Map(c.replicas.map(r => [r.hostId, r.creditBytes])),
+          commitment: c.commitment ? Object.freeze({ ...c.commitment }) : null });
+        normalized.set(c.normalizedHash, c.contentId);
+      }
+      if (referenced.size !== chunks.size) bad(); // no phantom chunks
+      for (const u of state.users) {
+        const owned = state.contents
+          .filter(c => c.owners.includes(u.userId))
+          .map(c => c.contentId).sort();
+        if (JSON.stringify([...u.contents].sort()) !== JSON.stringify(owned) ||
+            u.logicalUsedBytes < (ownedLogical.get(u.userId) ?? 0) ||
+            u.creditBytes < (replicaCredit.get(u.userId) ?? 0)) bad();
+      }
+    }
+    // Atomic: fully validated above; build into fresh maps, then swap.
+    const users = new Map();
+    for (const u of state.users) {
+      const { contents: owned, ...rest } = u;
+      users.set(u.userId, { ...rest,
+        buckets: Object.fromEntries(Object.entries(u.buckets)
+          .map(([op, b]) => [op, { ...b }])),
+        contents: new Set(schema2 ? owned : []),
+        policy: new FairSharePolicy({ maxPersonalBytes: this.maxPersonalBytes,
+          contributionRatio: this.contributionRatio,
+          contributionTtlMs: 30 * DAY_MS, now: this.now }) });
+    }
+    this.#users = users;
+    this.#contents = contents;
+    this.#chunks = chunks;
+    this.#normalized = normalized;
+    this.storedBytes = schema2 ? state.storedBytes : 0;
+    return users.size;
+  }
+
   userSnapshot(userId) {
     const user = this.#user(userId);
     return Object.freeze({ userId, newcomer: user.newcomer,

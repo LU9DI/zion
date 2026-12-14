@@ -1093,7 +1093,7 @@ export class ContentRevocationRegistry {
 export class ContentSafetyLayer {
   constructor(options = {}) {
     exactSubset(options, ['blocklist', 'quarantine', 'audit', 'revocations', 'maxBytes',
-      'allowedTypes', 'deniedTypes', 'containerInteriorScan'], 'content safety layer');
+      'allowedTypes', 'deniedTypes', 'containerInteriorScan', 'decisionCache'], 'content safety layer');
     if (options.containerInteriorScan !== undefined &&
         typeof options.containerInteriorScan !== 'boolean') {
       throw new TypeError('containerInteriorScan must be a boolean');
@@ -1106,6 +1106,15 @@ export class ContentSafetyLayer {
     const typePolicy = validateTypePolicy(options.allowedTypes, options.deniedTypes);
     this.allowedTypes = typePolicy.allowedTypes;
     this.deniedTypes = typePolicy.deniedTypes;
+    // Opt-in inspection cache (optimization cycle 8): only the pure
+    // inspectContent result is cached; blocklist/revocation/policy/
+    // quarantine/audit below run fresh on every call, so a hash added
+    // to the blocklist after caching still rejects immediately.
+    const decisionCache = options.decisionCache ?? null;
+    if (decisionCache !== null && typeof decisionCache.inspect !== 'function') {
+      throw new TypeError('decisionCache must expose inspect(content, options)');
+    }
+    this.decisionCache = decisionCache;
     this.blocklist = blocklist;
     this.quarantine = quarantine;
     this.audit = audit;
@@ -1117,7 +1126,10 @@ export class ContentSafetyLayer {
     let inspection = null;
     let policy;
     try {
-      inspection = inspectContent(buf, { fileName, declaredMimeType, maxBytes: this.maxBytes, containerInteriorScan: this.containerInteriorScan });
+      const inspectOptions = { fileName, declaredMimeType, maxBytes: this.maxBytes, containerInteriorScan: this.containerInteriorScan };
+      inspection = this.decisionCache
+        ? this.decisionCache.inspect(buf, inspectOptions)
+        : inspectContent(buf, inspectOptions);
       policy = evaluateSafetyPolicy(inspection, {
         blocklistHit: this.blocklist.has(buf),
         revokedHit: this.revocations?.isRevokedContent(buf) ?? false,
