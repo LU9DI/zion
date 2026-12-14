@@ -1,8 +1,15 @@
 import {
   createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey,
-  sign, verify, decapsulate, diffieHellman, encapsulate, generateKeyPairSync, hkdfSync, randomBytes,
+  sign, verify, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes,
 } from 'node:crypto';
+import nodeCrypto from 'node:crypto';
+// encapsulate/decapsulate do not exist on Node 20: a named import
+// would fail module load for every classical user, so read them off
+// the default export (undefined there; hybrid opt-in fails closed
+// via requireHybridKemSupport before any KEM call).
+const { encapsulate, decapsulate } = nodeCrypto;
 import { requireHybridKemSupport } from './file-key-sharing.js';
+import { requireMlDsaSupport } from './peer-security.js';
 
 const VERSION = 1;
 const MAX_MESSAGE_BYTES = 64 * 1024;
@@ -27,7 +34,19 @@ const HYBRID_ENVELOPE_FIELDS = [...ENVELOPE_FIELDS, 'recipientMlKemKeyId', 'kemC
 // to a fixed bucket so ciphertext length reveals only the bucket.
 const PADDING_BUCKETS = [256, 1024, 4096, 16384, 65536, 131072];
 const PADDING_ID = 'bucket-v1';
+// Dual sender signature (opt-in, docs/DUAL_SAFETY_WITNESS_CYCLES.md
+// cycle 1): Ed25519+ML-DSA-65 over the same canonical unsigned envelope.
+const DUAL_FIELDS = ['senderMlDsaPublicKeyPem', 'senderMlDsaKeyId', 'mlDsaSignature'];
+const MLDSA_SIGNATURE_BYTES = 3309;
+const MAX_MLDSA_KEY_PEM_CHARS = 4096;
+const MAX_MLDSA_SIGNATURE_CHARS = 4420;
 const ACK_FIELDS = ['version', 'recipientId', 'queueIds', 'createdAt', 'signature'];
+// Dual ack (opt-in): Ed25519+ML-DSA-65 over one canonical payload that
+// binds the protocol id and the ML-DSA key, so stripping/swapping the
+// ML-DSA fields breaks the Ed25519 signature too.
+const ACK_DUAL_PROTOCOL = 'zion-social-ack-v1-dual-ed25519-mldsa65';
+const ACK_DUAL_FIELDS = ['version', 'protocol', 'recipientId', 'queueIds', 'createdAt',
+  'recipientMlDsaPublicKeyPem', 'recipientMlDsaKeyId', 'signature', 'mlDsaSignature'];
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
   Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
@@ -71,9 +90,11 @@ function canonical(value) {
 }
 
 function unsignedEnvelope(envelope) {
-  const { signature: _signature, ...unsigned } = envelope;
+  const { signature: _signature, mlDsaSignature: _mlDsaSignature, ...unsigned } = envelope;
   return unsigned;
 }
+const isDualEnvelope = envelope => !!envelope && typeof envelope === 'object' &&
+  Object.hasOwn(envelope, 'mlDsaSignature');
 
 function deriveKey(privateKeyPem, publicKeyPem, salt) {
   const privateKey = createPrivateKey(privateKeyPem);
@@ -147,8 +168,9 @@ function verifyPayload(payload, signature, publicKeyPem) {
 function validEnvelopeShape(envelope) {
   const hybrid = envelope?.version === HYBRID_VERSION;
   const padded = !!envelope && typeof envelope === 'object' && Object.hasOwn(envelope, 'padding');
+  const dual = isDualEnvelope(envelope);
   const fields = [...(hybrid ? HYBRID_ENVELOPE_FIELDS : ENVELOPE_FIELDS),
-    ...(padded ? ['padding'] : [])];
+    ...(padded ? ['padding'] : []), ...(dual ? DUAL_FIELDS : [])];
   if (!exactFields(envelope, fields) ||
       (envelope.version !== VERSION && !hybrid)) return false;
   if (padded && envelope.padding !== PADDING_ID) return false;
@@ -171,8 +193,56 @@ function validEnvelopeShape(envelope) {
       { maxLength: padded ? PADDING_BUCKETS.at(-1) : MAX_MESSAGE_BYTES })) return false;
   if (padded && !PADDING_BUCKETS.includes(
       decodeCanonicalBase64(envelope.ciphertext)?.length)) return false;
-  return typeof envelope.signature === 'string' && envelope.signature.length <= MAX_SIGNATURE_CHARS &&
-    !!decodeCanonicalBase64(envelope.signature, { exactLength: 64 });
+  if (!(typeof envelope.signature === 'string' && envelope.signature.length <= MAX_SIGNATURE_CHARS &&
+    !!decodeCanonicalBase64(envelope.signature, { exactLength: 64 }))) return false;
+  if (!dual) return true;
+  const mlDsaPublicKey = publicKeyOfType(envelope.senderMlDsaPublicKeyPem, 'ml-dsa-65',
+    MAX_MLDSA_KEY_PEM_CHARS);
+  return !!mlDsaPublicKey && /^[a-f0-9]{64}$/.test(envelope.senderMlDsaKeyId ?? '') &&
+    keyIdOf(mlDsaPublicKey) === envelope.senderMlDsaKeyId &&
+    typeof envelope.mlDsaSignature === 'string' &&
+    envelope.mlDsaSignature.length <= MAX_MLDSA_SIGNATURE_CHARS &&
+    !!decodeCanonicalBase64(envelope.mlDsaSignature, { exactLength: MLDSA_SIGNATURE_BYTES });
+}
+// Both signatures over the canonical unsigned envelope (which binds the
+// ML-DSA public key + key id): stripping/swapping them breaks Ed25519 too.
+function verifyDualSignature(envelope) {
+  try {
+    const publicKey = publicKeyOfType(envelope.senderMlDsaPublicKeyPem, 'ml-dsa-65',
+      MAX_MLDSA_KEY_PEM_CHARS);
+    const decoded = decodeCanonicalBase64(envelope.mlDsaSignature,
+      { exactLength: MLDSA_SIGNATURE_BYTES });
+    return !!publicKey && !!decoded &&
+      verify(null, Buffer.from(canonical(unsignedEnvelope(envelope))), publicKey, decoded);
+  } catch { return false; }
+}
+// Gated migration: dual only with allow (require implies allow); ML-DSA
+// trust options on a non-dual envelope are an error, never ignored.
+function dualGate(envelope, { allowDualSignature = false, requireDualSignature = false,
+    trustedSenderMlDsaKeyId } = {}) {
+  if (typeof allowDualSignature !== 'boolean' ||
+      typeof requireDualSignature !== 'boolean') {
+    throw new TypeError('allowDualSignature/requireDualSignature must be booleans');
+  }
+  if (trustedSenderMlDsaKeyId !== undefined &&
+      !/^[a-f0-9]{64}$/.test(trustedSenderMlDsaKeyId ?? '')) {
+    throw new TypeError('trustedSenderMlDsaKeyId must be a SHA-256 hex digest');
+  }
+  const dual = isDualEnvelope(envelope);
+  if (dual && !allowDualSignature && !requireDualSignature) {
+    throw new Error('Dual-signature social message not allowed');
+  }
+  if (!dual && requireDualSignature) {
+    throw new Error('Dual-signature social message required');
+  }
+  if (!dual && trustedSenderMlDsaKeyId !== undefined) {
+    throw new Error('ML-DSA trust option supplied for a non-dual social message');
+  }
+  if (dual && trustedSenderMlDsaKeyId !== undefined &&
+      envelope.senderMlDsaKeyId !== trustedSenderMlDsaKeyId) {
+    throw new Error('Sender ML-DSA key does not match the trusted key id');
+  }
+  return dual;
 }
 
 export function generateSocialIdentityKeys() {
@@ -198,15 +268,36 @@ export function generateHybridSocialIdentityKeys() {
   });
 }
 
+/** Classical social keys plus an ML-DSA-65 pair for dual envelopes (opt-in). */
+export function generateDualSocialIdentityKeys() {
+  requireMlDsaSupport();
+  const classical = generateSocialIdentityKeys();
+  const { publicKey, privateKey } = generateKeyPairSync('ml-dsa-65');
+  return Object.freeze({
+    ...classical,
+    mlDsaPublicKeyPem: publicKey.export({ type: KEY_DER_TYPE, format: 'pem' }).toString(),
+    mlDsaPrivateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    mlDsaKeyId: keyIdOf(publicKey),
+  });
+}
+
 /** Encrypts a message for one recipient and signs its complete routing envelope. */
 export function encryptSocialMessage({
   senderId, recipientId, plaintext, senderSigningPrivateKeyPem,
   senderSigningPublicKeyPem, recipientEncryptionPublicKeyPem, recipientMlKemPublicKeyPem,
+  senderMlDsaPrivateKeyPem, senderMlDsaPublicKeyPem,
   padToBucket = false, id = randomBytes(16).toString('hex'),
   createdAt = Date.now(),
 }) {
   const hybrid = recipientMlKemPublicKeyPem !== undefined;
   if (hybrid) requireHybridKemSupport();
+  const dual = senderMlDsaPrivateKeyPem !== undefined ||
+    senderMlDsaPublicKeyPem !== undefined;
+  if (dual && (senderMlDsaPrivateKeyPem === undefined ||
+      senderMlDsaPublicKeyPem === undefined)) {
+    throw new TypeError('Dual signature requires both sender ML-DSA keys');
+  }
+  if (dual) requireMlDsaSupport();
   if (typeof padToBucket !== 'boolean') throw new TypeError('padToBucket must be a boolean');
   requiredString(senderId, 'senderId');
   requiredString(recipientId, 'recipientId');
@@ -223,6 +314,19 @@ export function encryptSocialMessage({
       !createPublicKey(signingPrivateKey).export({ type: KEY_DER_TYPE, format: 'der' })
         .equals(signingPublicKey.export({ type: KEY_DER_TYPE, format: 'der' }))) {
     throw new TypeError('Sender signing key pair must be a matching Ed25519 pair');
+  }
+  let senderMlDsaKeyId = null;
+  if (dual) {
+    const mlDsaPublicKey = publicKeyOfType(senderMlDsaPublicKeyPem, 'ml-dsa-65',
+      MAX_MLDSA_KEY_PEM_CHARS);
+    let mlDsaPrivateKey;
+    try { mlDsaPrivateKey = createPrivateKey(senderMlDsaPrivateKeyPem); }
+    catch { throw new TypeError('Sender ML-DSA key pair must be a matching ML-DSA-65 pair'); }
+    if (!mlDsaPublicKey || mlDsaPrivateKey.asymmetricKeyType !== 'ml-dsa-65' ||
+        !spkiDer(createPublicKey(mlDsaPrivateKey)).equals(spkiDer(mlDsaPublicKey))) {
+      throw new TypeError('Sender ML-DSA key pair must be a matching ML-DSA-65 pair');
+    }
+    senderMlDsaKeyId = keyIdOf(mlDsaPublicKey);
   }
   const recipientPublicKey = publicKeyOfType(recipientEncryptionPublicKeyPem, 'x25519');
   if (!recipientPublicKey) {
@@ -284,8 +388,14 @@ export function encryptSocialMessage({
       tag: cipher.getAuthTag().toString('base64'),
       ...(hybrid ? { recipientMlKemKeyId, kemCiphertext: kemCiphertext.toString('base64') } : {}),
       ...(padToBucket ? { padding: PADDING_ID } : {}),
+      ...(dual ? { senderMlDsaPublicKeyPem, senderMlDsaKeyId } : {}),
     };
     envelope.signature = signPayload(envelope, senderSigningPrivateKeyPem);
+    if (dual) {
+      envelope.mlDsaSignature = sign(null,
+        Buffer.from(canonical(unsignedEnvelope(envelope))),
+        createPrivateKey(senderMlDsaPrivateKeyPem)).toString('base64');
+    }
     return Object.freeze(envelope);
   } finally {
     key.fill(0);
@@ -293,38 +403,92 @@ export function encryptSocialMessage({
 }
 
 /** Verifies the signature and envelope dimensions without decrypting message content. */
-export function verifySocialEnvelopeSignature(envelope, { trustedSenderSigningPublicKeyPem } = {}) {
+export function verifySocialEnvelopeSignature(envelope, { trustedSenderSigningPublicKeyPem,
+    allowDualSignature, requireDualSignature, trustedSenderMlDsaKeyId } = {}) {
   try {
     if (!validEnvelopeShape(envelope)) return false;
+    const dual = dualGate(envelope,
+      { allowDualSignature, requireDualSignature, trustedSenderMlDsaKeyId });
     if (trustedSenderSigningPublicKeyPem && trustedSenderSigningPublicKeyPem !== envelope.senderSigningPublicKeyPem) return false;
-    return verifyPayload(unsignedEnvelope(envelope), envelope.signature, envelope.senderSigningPublicKeyPem);
+    if (!verifyPayload(unsignedEnvelope(envelope), envelope.signature,
+        envelope.senderSigningPublicKeyPem)) return false;
+    return !dual || verifyDualSignature(envelope);
   } catch { return false; }
 }
 
 /** Creates a recipient-signed acknowledgement for a bounded set of queue items. */
-export function createSocialMessageAcknowledgement({ recipientId, queueIds, recipientSigningPrivateKeyPem, createdAt = Date.now() }) {
+export function createSocialMessageAcknowledgement({ recipientId, queueIds, recipientSigningPrivateKeyPem, recipientMlDsaPrivateKeyPem, recipientMlDsaPublicKeyPem, createdAt = Date.now() }) {
   requiredString(recipientId, 'recipientId');
   if (!exactArray(queueIds) || queueIds.length < 1 || queueIds.length > 500 || queueIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id))) {
     throw new TypeError('queueIds must contain 1 to 500 valid queue identifiers');
   }
   if (!Number.isSafeInteger(createdAt) || createdAt < 0) throw new TypeError('createdAt must be a non-negative safe integer');
   const uniqueQueueIds = [...new Set(queueIds)].sort();
-  const payload = { version: VERSION, recipientId, queueIds: uniqueQueueIds, createdAt };
-  return Object.freeze({ ...payload, signature: signPayload(payload, recipientSigningPrivateKeyPem) });
+  const dual = recipientMlDsaPrivateKeyPem !== undefined ||
+    recipientMlDsaPublicKeyPem !== undefined;
+  if (!dual) {
+    const payload = { version: VERSION, recipientId, queueIds: uniqueQueueIds, createdAt };
+    return Object.freeze({ ...payload, signature: signPayload(payload, recipientSigningPrivateKeyPem) });
+  }
+  if (recipientMlDsaPrivateKeyPem === undefined ||
+      recipientMlDsaPublicKeyPem === undefined) {
+    throw new TypeError('recipient ML-DSA private and public keys must both be supplied');
+  }
+  requireMlDsaSupport();
+  const mlDsaPublicKey = publicKeyOfType(recipientMlDsaPublicKeyPem, 'ml-dsa-65',
+    MAX_MLDSA_KEY_PEM_CHARS);
+  let mlDsaPrivateKey;
+  try { mlDsaPrivateKey = createPrivateKey(recipientMlDsaPrivateKeyPem); }
+  catch { throw new TypeError('recipientMlDsaPrivateKeyPem is invalid'); }
+  if (!mlDsaPublicKey || mlDsaPrivateKey.asymmetricKeyType !== 'ml-dsa-65' ||
+      !spkiDer(createPublicKey(mlDsaPrivateKey)).equals(spkiDer(mlDsaPublicKey))) {
+    throw new TypeError('recipient ML-DSA keys must be a matching ML-DSA-65 pair');
+  }
+  const payload = { version: VERSION, protocol: ACK_DUAL_PROTOCOL, recipientId,
+    queueIds: uniqueQueueIds, createdAt,
+    recipientMlDsaPublicKeyPem, recipientMlDsaKeyId: keyIdOf(mlDsaPublicKey) };
+  const bytes = Buffer.from(canonical(payload));
+  return Object.freeze({ ...payload,
+    signature: signPayload(payload, recipientSigningPrivateKeyPem),
+    mlDsaSignature: sign(null, bytes, mlDsaPrivateKey).toString('base64') });
 }
 
 /** Verifies a recipient acknowledgement against a previously trusted profile key. */
-export function verifySocialMessageAcknowledgement(ack, { trustedRecipientSigningPublicKeyPem, now = Date.now(), maxAgeMs = 5 * 60 * 1000 } = {}) {
+export function verifySocialMessageAcknowledgement(ack, { trustedRecipientSigningPublicKeyPem, now = Date.now(), maxAgeMs = 5 * 60 * 1000, allowDualSignature = false, requireDualSignature = false, trustedRecipientMlDsaKeyId } = {}) {
   try {
-    if (!exactFields(ack, ACK_FIELDS) || ack.version !== VERSION) return false;
+    if (typeof allowDualSignature !== 'boolean' ||
+        typeof requireDualSignature !== 'boolean') return false;
+    if (trustedRecipientMlDsaKeyId !== undefined &&
+        !/^[a-f0-9]{64}$/.test(trustedRecipientMlDsaKeyId ?? '')) return false;
+    const dual = !!ack && typeof ack === 'object' && Object.hasOwn(ack, 'mlDsaSignature');
+    // Gated migration, mirroring the envelope: dual only with allow
+    // (require implies allow); ML-DSA trust options on a non-dual ack
+    // are rejected, never ignored.
+    if (dual && !allowDualSignature && !requireDualSignature) return false;
+    if (!dual && requireDualSignature) return false;
+    if (!dual && trustedRecipientMlDsaKeyId !== undefined) return false;
+    if (!exactFields(ack, dual ? ACK_DUAL_FIELDS : ACK_FIELDS) || ack.version !== VERSION) return false;
     if (!publicKeyOfType(trustedRecipientSigningPublicKeyPem, 'ed25519')) return false;
     requiredString(ack.recipientId, 'ack.recipientId');
     requiredString(ack.signature, 'ack.signature', MAX_SIGNATURE_CHARS);
     if (!exactArray(ack.queueIds) || ack.queueIds.length < 1 || ack.queueIds.length > 500 || ack.queueIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id))) return false;
     if (new Set(ack.queueIds).size !== ack.queueIds.length || [...ack.queueIds].sort().some((id, i) => id !== ack.queueIds[i])) return false;
     if (!Number.isSafeInteger(ack.createdAt) || ack.createdAt > now + 30_000 || now - ack.createdAt > maxAgeMs) return false;
-    const { signature, ...payload } = ack;
-    return verifyPayload(payload, signature, trustedRecipientSigningPublicKeyPem);
+    const { signature, mlDsaSignature, ...payload } = ack;
+    if (!verifyPayload(payload, signature, trustedRecipientSigningPublicKeyPem)) return false;
+    if (!dual) return true;
+    if (ack.protocol !== ACK_DUAL_PROTOCOL) return false;
+    if (trustedRecipientMlDsaKeyId !== undefined &&
+        ack.recipientMlDsaKeyId !== trustedRecipientMlDsaKeyId) return false;
+    const mlDsaPublicKey = publicKeyOfType(ack.recipientMlDsaPublicKeyPem, 'ml-dsa-65',
+      MAX_MLDSA_KEY_PEM_CHARS);
+    const decoded = typeof mlDsaSignature === 'string' &&
+      mlDsaSignature.length <= MAX_MLDSA_SIGNATURE_CHARS
+      ? decodeCanonicalBase64(mlDsaSignature, { exactLength: MLDSA_SIGNATURE_BYTES }) : null;
+    return !!mlDsaPublicKey && !!decoded &&
+      /^[a-f0-9]{64}$/.test(ack.recipientMlDsaKeyId ?? '') &&
+      keyIdOf(mlDsaPublicKey) === ack.recipientMlDsaKeyId &&
+      verify(null, Buffer.from(canonical(payload)), mlDsaPublicKey, decoded);
   } catch { return false; }
 }
 
@@ -332,6 +496,7 @@ export function verifySocialMessageAcknowledgement(ack, { trustedRecipientSignin
 export function decryptSocialMessage({
   envelope, recipientId, recipientEncryptionPrivateKeyPem, recipientMlKemPrivateKeyPem,
   trustedSenderSigningPublicKeyPem, requireHybrid = false, requirePadded = false,
+  allowDualSignature, requireDualSignature, trustedSenderMlDsaKeyId,
 }) {
   if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) throw new TypeError('envelope must be an object');
   if (envelope.version !== VERSION && envelope.version !== HYBRID_VERSION) {
@@ -351,6 +516,8 @@ export function decryptSocialMessage({
   if (hybrid) requireHybridKemSupport();
   if (typeof requirePadded !== 'boolean') throw new TypeError('requirePadded must be a boolean');
   if (requirePadded && envelope.padding === undefined) throw new Error('Padded social message required');
+  const dual = dualGate(envelope,
+    { allowDualSignature, requireDualSignature, trustedSenderMlDsaKeyId });
   if (!validEnvelopeShape(envelope)) throw new Error('Invalid Zion social message envelope');
   if (envelope.recipientId !== recipientId) throw new Error('Message is addressed to a different recipient');
   if (trustedSenderSigningPublicKeyPem && trustedSenderSigningPublicKeyPem !== envelope.senderSigningPublicKeyPem) {
@@ -358,6 +525,9 @@ export function decryptSocialMessage({
   }
   if (!verifyPayload(unsignedEnvelope(envelope), envelope.signature, envelope.senderSigningPublicKeyPem)) {
     throw new Error('Invalid sender signature');
+  }
+  if (dual && !verifyDualSignature(envelope)) {
+    throw new Error('Invalid sender ML-DSA signature');
   }
   let key;
   if (hybrid) {

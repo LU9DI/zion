@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { mlDsaSupported, skipWithoutMlDsa } from './helpers/pq-support.js';
 import assert from 'node:assert/strict';
 import {
   createDualNodeIdentity, createNodeIdentity, isMlDsaSupported, requireMlDsaSupport,
@@ -11,8 +12,8 @@ const flipB64 = (msg, field) => {
   return { ...msg, [field]: b.toString('base64') };
 };
 
-test('cycle2: dual roundtrip 50/50, overhead measured', () => {
-  assert.equal(isMlDsaSupported(), true);
+test('cycle2: dual roundtrip 50/50, overhead measured', skipWithoutMlDsa, () => {
+  assert.equal(isMlDsaSupported(), mlDsaSupported);
   let ok = 0;
   for (let i = 0; i < 50; i++) {
     const identity = createDualNodeIdentity();
@@ -44,7 +45,7 @@ test('cycle2: dual roundtrip 50/50, overhead measured', () => {
   assert.ok(signDual < 50 && verifyDual < 50);
 });
 
-test('cycle2: tamper and downgrade rejected 100%, classical intact', () => {
+test('cycle2: tamper and downgrade rejected 100%, classical intact', skipWithoutMlDsa, () => {
   const identity = createDualNodeIdentity();
   const other = createDualNodeIdentity();
   const now = Date.now();
@@ -78,4 +79,15 @@ test('cycle2: tamper and downgrade rejected 100%, classical intact', () => {
   assert.throws(() => requireMlDsaSupport(() => { throw new Error('absent'); }),
     err => err.code === 'ZION_MLDSA_UNSUPPORTED');
   assert.throws(() => signPeerMessageDual(classicalIdentity, { type: 'PING' }, { now }), /dual/);
+});
+
+test('dual feature-detect: opt-in fails closed without ML-DSA runtime', () => {
+  assert.throws(() => requireMlDsaSupport(() => false),
+    (e) => e?.code === 'ZION_MLDSA_UNSUPPORTED');
+  if (!mlDsaSupported) {
+    assert.throws(() => requireMlDsaSupport(),
+      (e) => e?.code === 'ZION_MLDSA_UNSUPPORTED');
+    assert.throws(() => createDualNodeIdentity(),
+      (e) => e?.code === 'ZION_MLDSA_UNSUPPORTED');
+  }
 });

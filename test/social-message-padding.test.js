@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { skipWithoutMlKem } from './helpers/pq-support.js';
 import assert from 'node:assert/strict';
 import { sign } from 'node:crypto';
 import {
@@ -18,7 +19,7 @@ const resign = (env, sender) => {
 const median = xs => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
 const bucketFor = n => [256, 1024, 4096, 16384, 65536, 131072].find(b => n + 4 <= b);
 
-test('cycle3: padded roundtrip 100/100, ciphertext constant per bucket', () => {
+test('cycle3: padded roundtrip 100/100, ciphertext constant per bucket', skipWithoutMlKem, () => {
   const sender = generateSocialIdentityKeys();
   const recipient = generateHybridSocialIdentityKeys();
   const lengths = [0, 1, 251, 252, 253, 1000, 4092, 4093, 20000, 65536];

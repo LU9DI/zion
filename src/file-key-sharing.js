@@ -1,7 +1,13 @@
 import {
   createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey,
-  decapsulate, diffieHellman, encapsulate, generateKeyPairSync, hkdfSync, randomBytes,
+  diffieHellman, generateKeyPairSync, hkdfSync, randomBytes,
 } from 'node:crypto';
+import nodeCrypto from 'node:crypto';
+// encapsulate/decapsulate do not exist on Node 20: a named import
+// would fail module load for every classical user, so read them off
+// the default export (undefined there; hybrid opt-in fails closed
+// via isHybridKemSupported/requireHybridKemSupport).
+const { encapsulate, decapsulate } = nodeCrypto;
 import { signPeerMessage, verifyPeerMessage } from './peer-security.js';
 
 const PROTOCOL = 'zion-file-key-envelope-v1';

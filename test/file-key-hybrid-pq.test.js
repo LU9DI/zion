@@ -4,6 +4,7 @@
 // fetched unverified: evidence is roundtrip + tamper + downgrade
 // against the Node/OpenSSL implementation.
 import test from 'node:test';
+import { mlKemSupported, skipWithoutMlDsa, skipWithoutMlKem } from './helpers/pq-support.js';
 import assert from 'node:assert/strict';
 import { createPublicKey, generateKeyPairSync, randomBytes, sign, verify }
   from 'node:crypto';
@@ -20,17 +21,22 @@ const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
 const spkiBytes = (pem) =>
   createPublicKey(pem).export({ type: 'spki', format: 'der' }).length;
 
-test('hybrid feature-detect: supported here, probe failure fail-closed', () => {
-  assert.equal(isHybridKemSupported(), true);
+test('hybrid feature-detect: runtime-detected, probe failure fail-closed', () => {
+  assert.equal(isHybridKemSupported(), mlKemSupported);
   assert.equal(isHybridKemSupported(() => true), true);
   assert.equal(isHybridKemSupported(() => false), false);
   assert.equal(isHybridKemSupported(() => { throw new Error('no ml-kem'); }), false);
   assert.throws(() => requireHybridKemSupport(() => false),
     (e) => e?.code === 'ZION_HYBRID_KEM_UNSUPPORTED');
-  requireHybridKemSupport(); // this runtime: must not throw
+  if (mlKemSupported) requireHybridKemSupport(); // capable runtime: no throw
+  else assert.throws(() => requireHybridKemSupport(),
+    (e) => e?.code === 'ZION_HYBRID_KEM_UNSUPPORTED');
+  if (!mlKemSupported) assert.throws(
+    () => generateHybridFileKeyRecipientIdentity(),
+    (e) => e?.code === 'ZION_HYBRID_KEM_UNSUPPORTED');
 });
 
-test('experiment: hybrid roundtrip 100/100 + overhead measured', () => {
+test('experiment: hybrid roundtrip 100/100 + overhead measured', skipWithoutMlKem, () => {
   const sender = createNodeIdentity();
   let ok = 0; const T = 100;
   const createMs = [], openMs = [], keygenMs = [];
@@ -113,7 +119,7 @@ test('controls: classical default is exactly v1, no KEM fields', () => {
     .fileKey.equals(fileKey));
 });
 
-test('controls: tamper re-signed by sender still rejected (combiner/GCM)', () => {
+test('controls: tamper re-signed by sender still rejected (combiner/GCM)', skipWithoutMlKem, () => {
   const sender = createNodeIdentity();
   const recipient = generateHybridFileKeyRecipientIdentity();
   const other = generateHybridFileKeyRecipientIdentity();
@@ -147,7 +153,7 @@ test('controls: tamper re-signed by sender still rejected (combiner/GCM)', () =>
   }
 });
 
-test('controls: downgrade and wrong keys rejected fail-closed', () => {
+test('controls: downgrade and wrong keys rejected fail-closed', skipWithoutMlKem, () => {
   const sender = createNodeIdentity();
   const recipient = generateHybridFileKeyRecipientIdentity();
   const other = generateHybridFileKeyRecipientIdentity();
@@ -195,7 +201,7 @@ test('controls: downgrade and wrong keys rejected fail-closed', () => {
     { cid, fileKey, recipientMlKemPublicKeyPem: 'not-a-key' }), /ML-KEM-768/);
 });
 
-test('evaluation: ML-DSA-65 sign/verify 20/20, tamper rejected, sizes', () => {
+test('evaluation: ML-DSA-65 sign/verify 20/20, tamper rejected, sizes', skipWithoutMlDsa, () => {
   let ok = 0; const T = 20;
   let sigBytes = 0, pkBytes = 0;
   for (let t = 0; t < T; t++) {

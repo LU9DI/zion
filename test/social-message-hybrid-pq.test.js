@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { mlKemSupported, skipWithoutMlKem } from './helpers/pq-support.js';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import {
@@ -36,8 +37,8 @@ function setup() {
   return { sender, recipient, base, hybridEnv, dec };
 }
 
-test('cycle1: hybrid social roundtrip 100/100, overhead measured', () => {
-  assert.equal(isHybridKemSupported(), true);
+test('cycle1: hybrid social roundtrip 100/100, overhead measured', skipWithoutMlKem, () => {
+  assert.equal(isHybridKemSupported(), mlKemSupported);
   const sender = generateSocialIdentityKeys();
   const texts = ['', 'a', 'olá PQ 🔐'.repeat(50), 'x'.repeat(4096)];
   let ok = 0;
@@ -72,7 +73,7 @@ test('cycle1: hybrid social roundtrip 100/100, overhead measured', () => {
   assert.ok(encH < 50 && decH < 50);
 });
 
-test('cycle1: tamper (incl. re-signed) and wrong keys rejected 100%', () => {
+test('cycle1: tamper (incl. re-signed) and wrong keys rejected 100%', skipWithoutMlKem, () => {
   const { sender, recipient, hybridEnv, dec } = setup();
   const other = generateHybridSocialIdentityKeys();
   const eph = generateKeyPairSync('x25519').publicKey.export({ type: 'spki', format: 'pem' }).toString();
@@ -96,7 +97,7 @@ test('cycle1: tamper (incl. re-signed) and wrong keys rejected 100%', () => {
     recipientMlKemPrivateKeyPem: recipient.mlKemPrivateKeyPem }));
 });
 
-test('cycle1: downgrade rejected 100%, classical default intact', () => {
+test('cycle1: downgrade rejected 100%, classical default intact', skipWithoutMlKem, () => {
   const { sender, recipient, base, hybridEnv, dec } = setup();
   const classical = encryptSocialMessage(base);
   assert.equal(classical.version, 1);
@@ -119,4 +120,15 @@ test('cycle1: downgrade rejected 100%, classical default intact', () => {
   assert.equal(verifySocialEnvelopeSignature(stripped), false);
   assert.throws(() => requireHybridKemSupport(() => false),
     err => err.code === 'ZION_HYBRID_KEM_UNSUPPORTED');
+});
+
+test('hybrid social feature-detect: opt-in fails closed without ML-KEM runtime', () => {
+  assert.throws(() => requireHybridKemSupport(() => false),
+    (e) => e?.code === 'ZION_HYBRID_KEM_UNSUPPORTED');
+  if (!mlKemSupported) {
+    assert.throws(() => requireHybridKemSupport(),
+      (e) => e?.code === 'ZION_HYBRID_KEM_UNSUPPORTED');
+    assert.throws(() => generateHybridSocialIdentityKeys(),
+      (e) => e?.code === 'ZION_HYBRID_KEM_UNSUPPORTED');
+  }
 });
