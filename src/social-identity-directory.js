@@ -149,25 +149,49 @@ export function createSocialIdentityRegistrationDual({ username, signingPrivateK
     proof: sign(null, bytes, signingPrivateKey).toString('base64'),
     mlDsaProof: sign(null, bytes, mlDsaPrivateKey).toString('base64') });
 }
+/**
+ * Cheap shape pre-check (optimization cycle 2): field set, types,
+ * length bounds, id formats and freshness only — no key parsing, no
+ * hashing, no signature work. Anything this rejects, full dual
+ * verification also rejects; it exists so malformed floods are turned
+ * away before the expensive ML-DSA SPKI parse/verify. Same boolean
+ * for every failure (no oracle distinguishing shape from crypto).
+ */
+export function dualRegistrationShapeOk(registration, { now, maxAgeMs = MAX_PROOF_AGE_MS } = {}) {
+  if (!exactFields(registration, DUAL_REGISTRATION_FIELDS) || registration.version !== 2) return false;
+  if (typeof registration.username !== 'string' || !USERNAME.test(registration.username)) return false;
+  if (typeof registration.signingPublicKeyPem !== 'string' ||
+      registration.signingPublicKeyPem.length > MAX_KEY_PEM_CHARS ||
+      typeof registration.encryptionPublicKeyPem !== 'string' ||
+      registration.encryptionPublicKeyPem.length > MAX_KEY_PEM_CHARS ||
+      typeof registration.mlDsaPublicKeyPem !== 'string' ||
+      registration.mlDsaPublicKeyPem.length > MAX_MLDSA_KEY_PEM_CHARS) return false;
+  if (typeof registration.mlDsaKeyId !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(registration.mlDsaKeyId) ||
+      typeof registration.identityId !== 'string' ||
+      !/^zion:[a-f0-9]{64}$/.test(registration.identityId)) return false;
+  if (!Number.isSafeInteger(registration.createdAt) || registration.createdAt < 0) return false;
+  if (now !== undefined &&
+      (registration.createdAt > now + 30_000 || now - registration.createdAt > maxAgeMs)) return false;
+  // Exact canonical base64 lengths: 64 B -> 88 chars, 3309 B -> 4412.
+  if (typeof registration.proof !== 'string' || registration.proof.length !== 88 ||
+      typeof registration.mlDsaProof !== 'string' ||
+      registration.mlDsaProof.length !== 4412) return false;
+  return true;
+}
 function verifyDualRegistration(registration, { now, maxAgeMs }) {
   try {
-    if (!exactFields(registration, DUAL_REGISTRATION_FIELDS) || registration.version !== 2) return false;
-    validUsername(registration.username);
+    if (!dualRegistrationShapeOk(registration, { now, maxAgeMs })) return false;
+    const proof = decodeCanonicalProof(registration.proof);
+    if (!proof) return false;
+    const mlDsaProof = Buffer.from(registration.mlDsaProof, 'base64');
+    if (mlDsaProof.length !== MLDSA_SIGNATURE_BYTES ||
+        mlDsaProof.toString('base64') !== registration.mlDsaProof) return false;
     const signingPublicKey = publicKeyOfType(registration.signingPublicKeyPem, 'signingPublicKeyPem', 'ed25519');
     publicKeyOfType(registration.encryptionPublicKeyPem, 'encryptionPublicKeyPem', 'x25519');
     const mlDsaPub = mlDsaPublicKey(registration.mlDsaPublicKeyPem);
     if (registration.mlDsaKeyId !== mlDsaKeyIdOf(registration.mlDsaPublicKeyPem)) return false;
     if (registration.identityId !== identityId(registration.signingPublicKeyPem)) return false;
-    if (!Number.isSafeInteger(registration.createdAt) || registration.createdAt < 0) return false;
-    if (now !== undefined &&
-        (registration.createdAt > now + 30_000 || now - registration.createdAt > maxAgeMs)) return false;
-    const proof = decodeCanonicalProof(registration.proof);
-    if (!proof) return false;
-    if (typeof registration.mlDsaProof !== 'string' ||
-        registration.mlDsaProof.length > MAX_MLDSA_PROOF_CHARS) return false;
-    const mlDsaProof = Buffer.from(registration.mlDsaProof, 'base64');
-    if (mlDsaProof.length !== MLDSA_SIGNATURE_BYTES ||
-        mlDsaProof.toString('base64') !== registration.mlDsaProof) return false;
     const bytes = Buffer.from(canonical(dualRegistrationPayload(registration)));
     return verify(null, bytes, signingPublicKey, proof) &&
       verify(null, bytes, mlDsaPub, mlDsaProof);

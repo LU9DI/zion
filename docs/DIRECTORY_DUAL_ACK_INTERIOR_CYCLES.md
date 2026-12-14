@@ -147,3 +147,30 @@ opt-in off keeps today's interior blindness by operator choice.
 ## Verdicts
 
 (appended after measuring; thresholds above are not edited afterwards)
+
+### Measured verdicts (Node v24.22.1)
+
+- Cycle 1 PASS: directory matrix 8/8 (v2 pinned dual 202, downgrade
+  400, wrong ML-DSA key 400, tampered ML-DSA sig 400, stripped 400,
+  v1 plain 202, v1 dual 400, dual+hybrid 202 and listed); off-mode
+  legacy control as specified; inbox require/forbid/any + load
+  enforcement; construction guards throw. One existing inbox test
+  updated for the deliberate wire change (version-2 hybrid envelopes
+  now stored opaquely; version 3 still rejected). Commit 38038aa.
+- Cycle 2 PASS: dual ack roundtrip/gating, tamper matrix 100%
+  rejected, node directory ack matrix (v2 plain/wrong-key 400 not
+  removed, dual 200 removes; v1 dual 400, plain 200), off-mode
+  legacy. Overhead: ack JSON 245B -> 7621B; median dual verify
+  ~0.87ms. Commit 18d022e.
+- Cycle 3 PASS: interior corpus benign 140 FP=0 (0.00%), hostile 140
+  FN=0; default control admits 140/140 interior-hostile (the residual
+  the opt-in closes) with benign FP=0; prior corpora unchanged
+  (0/42, 0/254+0/271, 0/120+0/120); zip-bomb/entry-cap/malformed-CAB
+  bounded. Two fixes during measurement: HTML/PHP embedded
+  signatures and PE detection via e_lfanew (stub bytes vary).
+  Commit 627ce23.
+- CI note: validate.yml runs Node 20 without ML-KEM/ML-DSA; PQ tests
+  now skip cleanly there (25 skipped / 32 classical+safety+fail-closed
+  pass under forced-unsupported simulation) and
+  encapsulate/decapsulate are read off the node:crypto default export
+  so module load cannot fail on Node 20. Commit 9bd2701.
