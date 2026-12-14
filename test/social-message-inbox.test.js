@@ -63,7 +63,9 @@ test('invalid, oversized, and stale envelopes are rejected', async t => {
   const f = await fixture({ now: () => 20_000, ttlMs: 10_000 });
   t.after(() => rm(f.dir, { recursive: true, force: true }));
   await assert.rejects(f.inbox.enqueue(envelope('old', 'bob', 'alice', 1_000)), /timestamp/);
-  await assert.rejects(f.inbox.enqueue({ ...envelope('bad'), version: 2 }), /version/);
+  await assert.rejects(f.inbox.enqueue({ ...envelope('bad', 'bob', 'alice', 20_000), version: 3 }), /version/);
+  // Version 2 (hybrid KEM) envelopes are stored opaquely under the same bounds.
+  assert.equal((await f.inbox.enqueue({ ...envelope('hybrid', 'bob', 'alice', 20_000), version: 2 })).accepted, true);
   await assert.rejects(f.inbox.enqueue(envelope('huge', 'bob', 'alice', 20_000) && { ...envelope('huge', 'bob', 'alice', 20_000), ciphertext: 'x'.repeat(92_000), signature: 's'.repeat(8_000) }), /maximum size/);
 });
 

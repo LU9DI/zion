@@ -70,15 +70,29 @@ function boundedIntegerParam(params, name, fallback, min, max) {
 export class SocialMessageNode {
   constructor(options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
-      Reflect.ownKeys(options).some(k => !['inbox','filePath','bearerToken','host','port','allowRemoteBinding','authorizeSender','authorizeRecipient','verifyEnvelope','verifyAcknowledgement','identityDirectory','authorizeInboxAccess','sessionAuthority','maxRequestsPerMinute'].includes(k))) throw new TypeError('Unknown social message node option');
+      Reflect.ownKeys(options).some(k => !['inbox','filePath','bearerToken','host','port','allowRemoteBinding','authorizeSender','authorizeRecipient','verifyEnvelope','verifyAcknowledgement','identityDirectory','authorizeInboxAccess','sessionAuthority','maxRequestsPerMinute','dualSignaturePolicy'].includes(k))) throw new TypeError('Unknown social message node option');
     const { inbox, filePath, bearerToken, host = '127.0.0.1', port = 0, allowRemoteBinding = false,
     authorizeSender = async () => false, authorizeRecipient = async () => false,
-    verifyEnvelope = verifySocialEnvelopeSignature, verifyAcknowledgement, identityDirectory = null, authorizeInboxAccess = async () => false, sessionAuthority = null, maxRequestsPerMinute = 120 } = options;
+    verifyEnvelope = verifySocialEnvelopeSignature, verifyAcknowledgement, identityDirectory = null, authorizeInboxAccess = async () => false, sessionAuthority = null, maxRequestsPerMinute = 120, dualSignaturePolicy = 'off' } = options;
     if (!inbox && !filePath) throw new TypeError('inbox or filePath is required');
     if (typeof bearerToken !== 'string' || Buffer.byteLength(bearerToken) < 32 || Buffer.byteLength(bearerToken) > 4096) throw new TypeError('bearerToken must contain 32-4096 bytes');
     if (typeof authorizeSender !== 'function' || typeof authorizeRecipient !== 'function' || typeof verifyEnvelope !== 'function' || typeof authorizeInboxAccess !== 'function' || (verifyAcknowledgement !== undefined && typeof verifyAcknowledgement !== 'function')) throw new TypeError('authorization and verification callbacks are required');
     if (identityDirectory !== null && (typeof identityDirectory.getById !== 'function' || typeof identityDirectory.getByUsername !== 'function')) throw new TypeError('identityDirectory must expose getById and getByUsername');
     if (sessionAuthority !== null && (!(sessionAuthority instanceof SocialSessionAuthority) || !identityDirectory)) throw new TypeError('sessionAuthority requires a SocialSessionAuthority and identityDirectory');
+    // Directory dual policy (opt-in): the sender/recipient directory
+    // record decides dual vs plain per identity, so a v2-registered
+    // identity cannot downgrade to Ed25519-only at this node. Custom
+    // verification callbacks could ignore the policy, so they are
+    // refused in this mode instead of becoming a silent bypass.
+    if (!['off', 'directory'].includes(dualSignaturePolicy)) throw new TypeError("dualSignaturePolicy must be 'off' or 'directory'");
+    if (dualSignaturePolicy === 'directory') {
+      if (!identityDirectory) throw new TypeError('dualSignaturePolicy directory requires identityDirectory');
+      if (options.verifyEnvelope !== undefined || options.verifyAcknowledgement !== undefined) {
+        throw new TypeError('dualSignaturePolicy directory forbids custom verifyEnvelope/verifyAcknowledgement callbacks');
+      }
+      if (inbox?.dualEnvelopePolicy === 'forbid') throw new TypeError('dualSignaturePolicy directory conflicts with a forbid dualEnvelopePolicy inbox');
+    }
+    this.dualSignaturePolicy = dualSignaturePolicy;
     // Plain HTTP: bearer/session tokens are only safe on loopback or behind a
     // trusted TLS ingress the operator explicitly opts into, mirroring the
     // inactivity HTTP APIs. Silently accepting 0.0.0.0 exposed tokens in clear.
@@ -100,7 +114,22 @@ export class SocialMessageNode {
     this.verifyAcknowledgement = verifyAcknowledgement ?? (identityDirectory
       ? async ack => {
           const profile = await identityDirectory.getById(ack?.recipientId);
-          return Boolean(profile && verifySocialMessageAcknowledgement(ack, { trustedRecipientSigningPublicKeyPem: profile.signingPublicKeyPem }));
+          if (!profile) return false;
+          if (dualSignaturePolicy !== 'directory') {
+            return verifySocialMessageAcknowledgement(ack, { trustedRecipientSigningPublicKeyPem: profile.signingPublicKeyPem });
+          }
+          // Directory mode: v2 recipient must ack dual under the pinned
+          // ML-DSA key; v1 recipient must ack non-dual.
+          return profile.version === 2
+            ? ack?.recipientMlDsaPublicKeyPem === profile.mlDsaPublicKeyPem &&
+              ack?.recipientMlDsaKeyId === profile.mlDsaKeyId &&
+              verifySocialMessageAcknowledgement(ack, {
+                trustedRecipientSigningPublicKeyPem: profile.signingPublicKeyPem,
+                requireDualSignature: true,
+                trustedRecipientMlDsaKeyId: profile.mlDsaKeyId })
+            : verifySocialMessageAcknowledgement(ack, {
+                trustedRecipientSigningPublicKeyPem: profile.signingPublicKeyPem,
+                allowDualSignature: false });
         }
       : async () => false);
     this.maxRequestsPerMinute = maxRequestsPerMinute;
@@ -217,7 +246,19 @@ export class SocialMessageNode {
           ? Boolean(await this.identityDirectory.getById(envelope?.recipientId))
           : await this.authorizeRecipient({ recipientId: envelope?.recipientId, token, envelope });
         if (!recipientAllowed) return send(res, 403, { error: 'recipient_forbidden' });
-        if (!this.verifyEnvelope(envelope)) return send(res, 400, { error: 'invalid_signature' });
+        const envelopeVerified = this.dualSignaturePolicy === 'directory'
+          ? Boolean(senderProfile && (senderProfile.version === 2
+            ? envelope?.senderMlDsaPublicKeyPem === senderProfile.mlDsaPublicKeyPem &&
+              envelope?.senderMlDsaKeyId === senderProfile.mlDsaKeyId &&
+              verifySocialEnvelopeSignature(envelope, {
+                trustedSenderSigningPublicKeyPem: senderProfile.signingPublicKeyPem,
+                requireDualSignature: true,
+                trustedSenderMlDsaKeyId: senderProfile.mlDsaKeyId })
+            : verifySocialEnvelopeSignature(envelope, {
+                trustedSenderSigningPublicKeyPem: senderProfile.signingPublicKeyPem,
+                allowDualSignature: false })))
+          : this.verifyEnvelope(envelope);
+        if (!envelopeVerified) return send(res, 400, { error: 'invalid_signature' });
         const result = await this.inbox.enqueue(envelope);
         return send(res, result.duplicate ? 200 : 202, result);
       }
