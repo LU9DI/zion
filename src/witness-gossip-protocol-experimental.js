@@ -369,12 +369,29 @@ export function createReleaseAuditEpochAnchorCheckpoint(
     signature: sign(null, anchorBytes(anchor, subject, epoch, count),
       signer.privateKey).toString('base64') };
 }
-function parseAnchorCheckpoint(checkpoint, anchorPublicKey) {
+// Anchor keys: singular (original) or a list during key rotation --
+// a checkpoint must verify under a listed key whose id matches its
+// `anchor` field. Listing a previous key keeps trusting it until
+// callers drop it; rotation is explicit, never implicit.
+const anchorKeyList = (anchorPublicKey, anchorPublicKeys) => {
+  if (anchorPublicKey !== null && anchorPublicKeys !== null) return null;
+  if (anchorPublicKeys !== null)
+    return Array.isArray(anchorPublicKeys) &&
+      anchorPublicKeys.length >= 1 && anchorPublicKeys.length <= 16
+      ? anchorPublicKeys : null;
+  return anchorPublicKey === null ? [] : [anchorPublicKey];
+};
+function parseAnchorCheckpoint(checkpoint, anchorKeys) {
   const bad = () => {
     throw new Error('invalid release audit epoch anchor checkpoint'); };
+  const keys = Array.isArray(anchorKeys) ? anchorKeys : [anchorKeys];
+  let anchorPublicKey = null;
+  try {
+    anchorPublicKey = keys.find((k) => k && checkpoint &&
+      keyId(k) === checkpoint.anchor) ?? null;
+  } catch { bad(); }
   if (!anchorPublicKey || !checkpoint || checkpoint.v !== 1 ||
       checkpoint.kind !== ANCHOR_KIND ||
-      checkpoint.anchor !== keyId(anchorPublicKey) ||
       !validAnchorFields(checkpoint.subject, checkpoint.epoch,
         checkpoint.count) ||
       typeof checkpoint.signature !== 'string') bad();
@@ -392,14 +409,16 @@ function parseAnchorCheckpoint(checkpoint, anchorPublicKey) {
 }
 export function verifyReleaseAuditEpochAnchorCheckpoint(checkpoint,
     anchorPublicKey) {
-  try { parseAnchorCheckpoint(checkpoint, anchorPublicKey); return true; }
+  try { parseAnchorCheckpoint(checkpoint,
+    Array.isArray(anchorPublicKey) ? anchorPublicKey
+      : [anchorPublicKey]); return true; }
   catch { return false; }
 }
 // subject -> {epoch, count}; duplicate subjects throw (ambiguous floor).
-function parseAnchorFloors(checkpoints, anchorPublicKey) {
+function parseAnchorFloors(checkpoints, anchorKeys) {
   const floors = new Map();
   for (const cp of checkpoints) {
-    const f = parseAnchorCheckpoint(cp, anchorPublicKey);
+    const f = parseAnchorCheckpoint(cp, anchorKeys);
     if (floors.has(f.subject))
       throw new Error('invalid release audit epoch anchor checkpoint');
     floors.set(f.subject, f);
@@ -458,15 +477,16 @@ function parseAttesterState(state, cosigner, maxHeadsPerEpoch) {
 }
 export function createReleaseAuditAttester(cosigner,
     { requireEpochNonce = true, maxHeadsPerEpoch = 1024,
-      state = null, anchorPublicKey = null,
+      state = null, anchorPublicKey = null, anchorPublicKeys = null,
       anchorCheckpoint = null } = {}) {
+  const anchorKeys = anchorKeyList(anchorPublicKey, anchorPublicKeys);
   if (!cosigner?.privateKey || !cosigner?.publicKey ||
       !Number.isSafeInteger(maxHeadsPerEpoch) || maxHeadsPerEpoch < 1 ||
-      maxHeadsPerEpoch > 65536 ||
-      (anchorPublicKey === null) !== (anchorCheckpoint === null))
+      maxHeadsPerEpoch > 65536 || anchorKeys === null ||
+      (anchorKeys.length === 0) !== (anchorCheckpoint === null))
     throw new Error('invalid release audit attester parameters');
   const floor = anchorCheckpoint === null ? null
-    : parseAnchorCheckpoint(anchorCheckpoint, anchorPublicKey);
+    : parseAnchorCheckpoint(anchorCheckpoint, anchorKeys);
   if (floor && floor.subject !== keyId(cosigner.publicKey))
     throw new Error('invalid release audit epoch anchor checkpoint');
   const restored = state === null ? { lastEpoch: null, heads: new Map() }
@@ -643,20 +663,22 @@ function parseGuardState(state, { maxNoncesPerEpoch, maxOperators,
 export function createReleaseAuditFreshnessGuard(
     { maxNoncesPerEpoch = 1024, maxOperators = 64,
       state = null, stateSigner = null, anchorPublicKey = null,
-      anchorCheckpoints = null } = {}) {
+      anchorPublicKeys = null, anchorCheckpoints = null } = {}) {
+  const anchorKeys = anchorKeyList(anchorPublicKey, anchorPublicKeys);
   if (!Number.isSafeInteger(maxNoncesPerEpoch) || maxNoncesPerEpoch < 1 ||
       maxNoncesPerEpoch > 65536 ||
       !Number.isSafeInteger(maxOperators) || maxOperators < 1 ||
       maxOperators > 1024 ||
       (stateSigner !== null &&
         (!stateSigner?.privateKey || !stateSigner?.publicKey)) ||
-      (anchorPublicKey === null) !== (anchorCheckpoints === null) ||
+      anchorKeys === null ||
+      (anchorKeys.length === 0) !== (anchorCheckpoints === null) ||
       (anchorCheckpoints !== null &&
         (!Array.isArray(anchorCheckpoints) ||
           anchorCheckpoints.length > 1024)))
     throw new Error('invalid freshness guard parameters');
   const floors = anchorCheckpoints === null ? new Map()
-    : parseAnchorFloors(anchorCheckpoints, anchorPublicKey);
+    : parseAnchorFloors(anchorCheckpoints, anchorKeys);
   const tracked = state === null ? new Map()
     : parseGuardState(state, { maxNoncesPerEpoch, maxOperators,
         stateSigner }); // operator -> {epoch, nonces:Set}

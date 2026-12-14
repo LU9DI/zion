@@ -1745,3 +1745,137 @@ both file wrappers, no API change; defaults unchanged. Residual:
 rebuild-throws fallback keeps advanced instance with verdict withheld;
 crash between advance and persist unchanged; single-process. Opt-in;
 no network/policy claim.
+
+## Cycle: state-file conflict detection (CAS) (thresholds fixed BEFORE running)
+
+Residual repeated every persistence cycle: single-process only. Two
+live file-backed guards/attesters on the same state path (or a
+restored backup overwriting the file mid-run) silently lost-update:
+the staler instance's next auto-persist overwrites the newer state,
+dropping consumed nonces/heads and reopening replay. Candidate, same
+state-file module, no API change: the store remembers the checksum
+(or absence) it last loaded/saved as its baseline; `save` re-reads
+the file and throws `ZION_WITNESS_STATE_CONFLICT` -- file untouched --
+iff the on-disk envelope no longer matches that baseline. A store
+that never loaded/saved keeps today's blind first save (anchor
+minting, rollback-attack fixtures). Guard `verify` withholds with
+`state-conflict` (distinct from `state-persist-failed`) and rolls
+back in memory as before; attester withholds the signature; import
+throws. Defaults unchanged; witness opt-in. Pass iff: (i) randomized
+conflict invariant 100/100 (seeded: store A loads, external store B
+saves a different state, A's save always conflicts and the file still
+holds B's state; A's own successive saves without external writes
+always succeed); (ii) controls exact at 31/18 distinguishing: two
+live guard files on one path, B verifies epoch 8 fresh, A (opened
+cold before B) verifying epoch 7 gets `state-conflict` not fresh,
+snapshot rolled back, reopened guard rejects epoch 7 `stale-epoch`
+and epoch-8 replay; file deleted after load -> save conflicts
+(deletion is an external change, not a cold start); file created
+after a null load -> save conflicts; corrupt external replacement ->
+conflict/corrupt throw, never overwrite. Residual pre-declared:
+check-then-rename is not atomic -- a writer racing inside that
+window can still lost-update (detection, not a lock); recovery is
+reopen/import, live resync is a later cycle; blind first save
+unchanged. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized conflict invariant 100/100
+(external advance always conflicts, external state intact, own
+successive saves succeed); controls exact at 31/18 (two live guard
+files: staler gets `state-conflict`, rolled back, reopened rejects
+stale-7/replay-8; deletion/creation after load conflicts, corrupt
+replacement throws corrupt, blind first save unchanged). Integrated
+in the state-file store (baseline checksum) + guard `state-conflict`
+verdict; defaults unchanged. Residual: check-then-rename race window
+remains (detection, not a lock); recovery is reopen/import. Opt-in;
+no network/policy claim.
+
+## Cycle: anchor key rotation (thresholds fixed BEFORE running)
+
+Residual: exactly one anchor public key is accepted everywhere, so
+rotating a compromised/retired anchor signer means deleting the
+checkpoint file (reopening the rollback window) or stranding every
+guard/attester on the old key; `refreshReleaseAuditEpochAnchorFile`
+under a new signer throws mismatch against the old checkpoint.
+Candidate opt-in, defaults unchanged: guard/attester (and file
+wrappers) accept `anchorPublicKeys` (array, in addition to the
+existing singular `anchorPublicKey`); each checkpoint must verify
+under one listed key whose id matches the checkpoint's `anchor`
+field, duplicate subjects across keys still throw.
+`refreshReleaseAuditEpochAnchorFile` accepts
+`previousAnchorPublicKeys`: an existing checkpoint verifying under
+the new signer or any previous key (subject must match) is the
+monotonic floor for the refresh, and the refreshed checkpoint is
+saved under the new signer -- rotation never lowers the floor.
+Pass iff: (i) randomized mixed-key floor invariant 100/100 (seeded
+floor epoch, checkpoint signed by old or new key, guard configured
+with both keys: cold below-floor bundle `stale-epoch`, at-floor
+bundle fresh); (ii) controls exact at 31/18 distinguishing: refresh
+rotation old->new at equal floor rewrites under the new key
+(`updated:true`, verifies under new, not old), downgrade during
+rotation refused byte-identical, foreign-key existing checkpoint
+still throws untouched even with previous keys listed, guard with
+only the new key rejects an old-key checkpoint (rotation is
+explicit, not implicit trust), duplicate subject signed by both
+keys throws, attester file with both keys refuses below an old-key
+floor and signs at it. Residual pre-declared: listing a previous
+key keeps trusting it until removed -- rotation completes only when
+callers drop the old key; a compromised old key can still mint
+floors while listed (denial of service / false floor, as before);
+checkpoint freshness still out of band. Verdict only after
+measurement.
+Verdict: **PASS** pre-fixed: randomized mixed-key floor invariant
+100/100 (old- or new-signed floor: below stale, at floor fresh);
+controls exact at 31/18 (equal-floor rotation rewrites under new
+key, downgrade during rotation refused byte-identical, foreign
+checkpoint throws untouched, new-key-only guard rejects old
+checkpoint, duplicate subject across keys throws, attester file
+honors old-key floor with both keys listed). Integrated opt-in
+`anchorPublicKeys` on guard/attester/file wrappers +
+`previousAnchorPublicKeys` on anchor refresh; defaults unchanged.
+Residual: previous key trusted until dropped from the list;
+compromised old key can mint floors while listed. Opt-in; no
+network/policy claim.
+
+## Cycle: live resync after state-file conflict (thresholds fixed BEFORE running)
+
+Residual from the conflict cycle: recovery from `state-conflict`
+was reopen/import by hand, and a hand-rolled reload-then-merge can
+forget that a failed merge must not leave the store baseline
+pointing at the unmerged on-disk state (the next persist would then
+CAS-pass and lost-update it anyway). Candidate opt-in, both file
+wrappers gain `resync()`: load the wrapper's own state file
+(missing/corrupt/wrong-kind throws -- never a cold start),
+monotonic-merge it into the live instance, persist the merged
+state. Any resync failure poisons the wrapper fail-closed:
+subsequent persists throw `ZION_WITNESS_STATE_CONFLICT` (guard
+verdict withheld as `state-conflict`, attestation withheld) until a
+resync succeeds or the caller reopens -- a failed resync can never
+be followed by an overwrite of the state it failed to merge.
+Defaults unchanged; witness opt-in. Pass iff: (i) randomized
+conflict-resync invariant 100/100 (seeded live vs external guard
+states on one path: stale instance's import conflicts and rolls
+back, `resync()` merges, retry import lands at max/union, reopened
+file holds exactly that); (ii) controls exact at 31/18
+distinguishing: guard B verifies epoch 8, A conflicts on epoch 7,
+`A.resync()`, then A rejects epoch 7 `stale-epoch` and epoch-8
+replay, accepts a different epoch-8 nonce, reopened guard rejects
+both epoch-8 nonces; attester pair likewise (conflict withholds,
+resync, stale refused, same-head idempotent); poison control:
+state file deleted, `resync()` throws, next verify withheld
+`state-conflict` with snapshot unchanged instead of recreating the
+file from staler memory. Residual pre-declared: resync trusts the
+state file exactly as open does (signed state / anchor floor are
+the authenticity checks); a writer racing resync re-conflicts and
+re-poisons, retry is caller's loop; still detection, not a lock.
+Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized conflict-resync invariant
+100/100 (conflict+rollback, resync merge, retry at max/union,
+reopened file exact); controls exact at 31/18 (guard resync:
+stale-7/replay-8 rejected, second epoch-8 nonce fresh, both
+retained after reopen; attester resync: stale refused, same-head
+idempotent; deleted file: resync throws, verify withheld
+`state-conflict`, file not recreated). Integrated opt-in `resync()`
+on both file wrappers with fail-closed poison on failure; defaults
+unchanged. Full release-audit suite 85/85 after the three cycles.
+Residual: resync trusts the state file as open does; racing writer
+re-conflicts/re-poisons; detection, not a lock. Opt-in; no
+network/policy claim.

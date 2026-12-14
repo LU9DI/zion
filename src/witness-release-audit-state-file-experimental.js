@@ -36,6 +36,9 @@ const corrupt = (message) => Object.assign(new Error(message),
 const tooLarge = () => Object.assign(
   new Error('release audit state file exceeds configured limit'),
   { code: 'ZION_WITNESS_STATE_TOO_LARGE' });
+const conflict = () => Object.assign(
+  new Error('release audit state file changed since load'),
+  { code: 'ZION_WITNESS_STATE_CONFLICT' });
 
 export function createReleaseAuditStateFileStore(path,
     { maxBytes = 4 * 1024 * 1024 } = {}) {
@@ -44,15 +47,44 @@ export function createReleaseAuditStateFileStore(path,
       maxBytes > 64 * 1024 * 1024)
     throw new TypeError('invalid release audit state file store');
   const file = resolve(path);
+  // Baseline: checksum (or null for absent) last loaded/saved by
+  // THIS store; undefined until first load/save (blind first save
+  // keeps anchor-minting semantics). Once known, save refuses to
+  // overwrite an externally changed/deleted/created file instead of
+  // silently lost-updating a newer state (conflict detection, not a
+  // lock: check-then-rename still has a race window, see docs).
+  let baseline;
+  const readEnvelope = () => {
+    let bytes;
+    try { bytes = readBoundedFileSync(file, maxBytes); }
+    catch (error) {
+      if (error?.code === 'ENOENT') return null;
+      if (error?.code === 'REA_FILE_TOO_LARGE') throw tooLarge();
+      throw corrupt('release audit state file unreadable');
+    }
+    let parsed;
+    try { parsed = JSON.parse(bytes.toString('utf8')); }
+    catch { throw corrupt('release audit state file is not valid JSON'); }
+    if (!parsed || parsed.v !== 1 || parsed.kind !== ENVELOPE_KIND ||
+        !validStateShape(parsed.state) ||
+        typeof parsed.checksum !== 'string' ||
+        checksumOf(parsed.state) !== parsed.checksum)
+      throw corrupt('release audit state file failed integrity check');
+    return parsed;
+  };
   return Object.freeze({
     path: file,
     save(state) {
       if (!validStateShape(state))
         throw new TypeError('invalid release audit state');
+      const checksum = checksumOf(state);
       const bytes = Buffer.from(JSON.stringify({ v: 1,
-        kind: ENVELOPE_KIND, state,
-        checksum: checksumOf(state) }) + '\n');
+        kind: ENVELOPE_KIND, state, checksum }) + '\n');
       if (bytes.length > maxBytes) throw tooLarge();
+      if (baseline !== undefined) {
+        const current = readEnvelope(); // corrupt throws, no overwrite
+        if ((current?.checksum ?? null) !== baseline) throw conflict();
+      }
       const dir = dirname(file);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       const temp = resolve(dir,
@@ -72,26 +104,14 @@ export function createReleaseAuditStateFileStore(path,
         try { unlinkSync(temp); } catch {}
         throw error;
       }
+      baseline = checksum;
     },
     // null only when the file does not exist; present-but-invalid
     // always throws (fail-closed, never a silent cold start).
     load() {
-      let bytes;
-      try { bytes = readBoundedFileSync(file, maxBytes); }
-      catch (error) {
-        if (error?.code === 'ENOENT') return null;
-        if (error?.code === 'REA_FILE_TOO_LARGE') throw tooLarge();
-        throw corrupt('release audit state file unreadable');
-      }
-      let parsed;
-      try { parsed = JSON.parse(bytes.toString('utf8')); }
-      catch { throw corrupt('release audit state file is not valid JSON'); }
-      if (!parsed || parsed.v !== 1 || parsed.kind !== ENVELOPE_KIND ||
-          !validStateShape(parsed.state) ||
-          typeof parsed.checksum !== 'string' ||
-          checksumOf(parsed.state) !== parsed.checksum)
-        throw corrupt('release audit state file failed integrity check');
-      return parsed.state;
+      const parsed = readEnvelope();
+      baseline = parsed?.checksum ?? null;
+      return parsed?.state ?? null;
     },
   });
 }
@@ -129,20 +149,27 @@ const loadImportFile = (path, kind, maxBytes) => {
 
 export function openReleaseAuditFreshnessGuardFile(
     { statePath = null, store = null, anchorPaths = [],
-      anchorPublicKey = null, stateSigner = null,
+      anchorPublicKey = null, anchorPublicKeys = null, stateSigner = null,
       maxNoncesPerEpoch = undefined, maxOperators = undefined,
       maxBytes = undefined } = {}) {
   if (!Array.isArray(anchorPaths) ||
-      (anchorPaths.length > 0) !== (anchorPublicKey !== null))
+      (anchorPaths.length > 0) !==
+        (anchorPublicKey !== null || anchorPublicKeys !== null))
     throw new TypeError('invalid release audit guard file options');
   const stateStore = storeFor(statePath, store, maxBytes);
   const anchorCheckpoints = anchorPaths.length
     ? anchorPaths.map((p) => loadAnchorFile(p, maxBytes)) : null;
   const makeGuard = (state) => createReleaseAuditFreshnessGuard({
     maxNoncesPerEpoch, maxOperators, state, stateSigner,
-    anchorPublicKey, anchorCheckpoints });
+    anchorPublicKey, anchorPublicKeys, anchorCheckpoints });
   let guard = makeGuard(stateStore.load());
-  const persist = () => stateStore.save(guard.exportState());
+  // Poisoned after a failed resync: persists refuse (conflict) until
+  // a resync succeeds, so unmerged on-disk state is never overwritten.
+  let poisoned = false;
+  const persist = () => {
+    if (poisoned) throw conflict();
+    stateStore.save(guard.exportState());
+  };
   // Transactional persist: on failure rebuild from the pre-state so a
   // retry after recovery is not burned as replay. Empty pre-state
   // rebuilds cold (state:null) to preserve anchor-floor semantics; if
@@ -158,12 +185,25 @@ export function openReleaseAuditFreshnessGuardFile(
     try { persist(); } catch (error) { rollback(pre); throw error; }
     return snapshot;
   };
+  const resync = () => {
+    let state;
+    try {
+      state = stateStore.load();
+      if (state === null ||
+          state.kind !== 'zion-release-audit-freshness-guard')
+        throw corrupt('release audit state resync file missing/mismatch');
+    } catch (error) { poisoned = true; throw error; }
+    poisoned = false;
+    try { return importState(state); }
+    catch (error) { poisoned = true; throw error; }
+  };
   return Object.freeze({
     store: stateStore,
     snapshot: () => guard.snapshot(),
     exportState: () => guard.exportState(),
     persist,
     importState,
+    resync,
     importStateFile(path) {
       return importState(loadImportFile(path,
         'zion-release-audit-freshness-guard', maxBytes));
@@ -173,10 +213,11 @@ export function openReleaseAuditFreshnessGuardFile(
       const result = guard.verify(bundle, witnessPublicKeys,
         expectedContext);
       if (!result.fresh) return result;
-      try { persist(); } catch {
+      try { persist(); } catch (error) {
         rollback(pre);
         return { ...result, valid: false, fresh: false,
-          error: 'state-persist-failed' };
+          error: error?.code === 'ZION_WITNESS_STATE_CONFLICT'
+            ? 'state-conflict' : 'state-persist-failed' };
       }
       return result;
     },
@@ -185,19 +226,24 @@ export function openReleaseAuditFreshnessGuardFile(
 
 export function openReleaseAuditAttesterFile(
     { statePath = null, store = null, anchorPath = null,
-      anchorPublicKey = null, cosigner,
+      anchorPublicKey = null, anchorPublicKeys = null, cosigner,
       requireEpochNonce = undefined, maxHeadsPerEpoch = undefined,
       maxBytes = undefined } = {}) {
-  if ((anchorPath !== null) !== (anchorPublicKey !== null))
+  if ((anchorPath !== null) !==
+      (anchorPublicKey !== null || anchorPublicKeys !== null))
     throw new TypeError('invalid release audit attester file options');
   const stateStore = storeFor(statePath, store, maxBytes);
   const anchorCheckpoint = anchorPath === null ? null
     : loadAnchorFile(anchorPath, maxBytes);
   const makeAttester = (state) => createReleaseAuditAttester(cosigner, {
     requireEpochNonce, maxHeadsPerEpoch, state, anchorPublicKey,
-    anchorCheckpoint });
+    anchorPublicKeys, anchorCheckpoint });
   let attester = makeAttester(stateStore.load());
-  const persist = () => stateStore.save(attester.exportState());
+  let poisoned = false; // see guard wrapper: failed resync fail-closed
+  const persist = () => {
+    if (poisoned) throw conflict();
+    stateStore.save(attester.exportState());
+  };
   const rollback = (pre) => {
     try { attester = makeAttester(pre.epoch === null ? null : pre); }
     catch { /* keep advanced instance, signature still withheld */ }
@@ -208,12 +254,24 @@ export function openReleaseAuditAttesterFile(
     try { persist(); } catch (error) { rollback(pre); throw error; }
     return snapshot;
   };
+  const resync = () => {
+    let state;
+    try {
+      state = stateStore.load();
+      if (state === null || state.kind !== 'zion-release-audit-attester')
+        throw corrupt('release audit state resync file missing/mismatch');
+    } catch (error) { poisoned = true; throw error; }
+    poisoned = false;
+    try { return importState(state); }
+    catch (error) { poisoned = true; throw error; }
+  };
   return Object.freeze({
     store: stateStore,
     snapshot: () => attester.snapshot(),
     exportState: () => attester.exportState(),
     persist,
     importState,
+    resync,
     importStateFile(path) {
       return importState(loadImportFile(path,
         'zion-release-audit-attester', maxBytes));
@@ -253,7 +311,10 @@ export function releaseAuditAnchorFloorFromSnapshot(snapshot, subject) {
 
 export function refreshReleaseAuditEpochAnchorFile(
     { anchorPath, signer, subject, epoch, count,
-      maxBytes = undefined } = {}) {
+      previousAnchorPublicKeys = [], maxBytes = undefined } = {}) {
+  if (!Array.isArray(previousAnchorPublicKeys) ||
+      previousAnchorPublicKeys.length > 16)
+    throw new TypeError('invalid release audit epoch anchor refresh');
   const checkpoint = createReleaseAuditEpochAnchorCheckpoint(
     { signer, subject, epoch, count }); // validates signer/fields
   const store = createReleaseAuditStateFileStore(anchorPath, { maxBytes });
@@ -262,8 +323,14 @@ export function refreshReleaseAuditEpochAnchorFile(
     store.save(checkpoint);
     return Object.freeze({ checkpoint, updated: true });
   }
+  // Rotation: existing checkpoint may verify under the new signer or
+  // a listed previous key; either way it is the monotonic floor and
+  // the refreshed checkpoint is saved under the new signer.
+  const signedByNew = verifyReleaseAuditEpochAnchorCheckpoint(
+    existing, signer.publicKey);
   if (existing.kind !== 'zion-release-audit-epoch-anchor' ||
-      !verifyReleaseAuditEpochAnchorCheckpoint(existing, signer.publicKey) ||
+      (!signedByNew && !verifyReleaseAuditEpochAnchorCheckpoint(
+        existing, previousAnchorPublicKeys)) ||
       existing.subject !== subject)
     throw corrupt('release audit epoch anchor checkpoint file mismatch');
   if (epoch < existing.epoch ||
@@ -271,7 +338,7 @@ export function refreshReleaseAuditEpochAnchorFile(
     throw Object.assign(
       new Error('release audit epoch anchor refresh would lower floor'),
       { code: 'ZION_WITNESS_ANCHOR_DOWNGRADE' });
-  if (epoch === existing.epoch && count === existing.count)
+  if (epoch === existing.epoch && count === existing.count && signedByNew)
     return Object.freeze({ checkpoint: existing, updated: false });
   store.save(checkpoint);
   return Object.freeze({ checkpoint, updated: true });
