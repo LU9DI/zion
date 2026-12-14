@@ -2481,3 +2481,252 @@ Clear`; defaults unchanged. Residual: sync block, latency up to
 intervalMs, clear+matching is poll-time truth, never recovers or
 deletes a stuck journal, same-host only. Opt-in; no network/
 policy claim.
+
+## Cycle: read-only journal inspection (thresholds fixed BEFORE running)
+
+Residual from journal recovery/wait-clear: an operator facing a
+pending journal (or a JOURNAL_PENDING/CONFLICT) has no supported
+way to learn WHICH entries already landed, which are still at the
+expected pre-state, and which diverged -- recovery is the only
+probe, and it mutates (roll-forward) or throws CONFLICT without
+naming the divergent entry. Candidate opt-in, defaults unchanged:
+exported `inspectReleaseAuditStateJournal(journalPath, { maxBytes })`
+reads the VERIFIED journal and every entry's verified envelope and
+returns frozen `{ present, journalPath, txid, entries, counts,
+recoverable }`; absent journal -> `present:false, txid:null,
+entries:[], counts:{applied:0,pending:0,divergent:0},
+recoverable:false`. Each entry frozen `{ path, kind, status,
+currentChecksum, expectedChecksum, hasExpected, newChecksum }`
+(state contents NOT exposed) where status mirrors recovery
+preflight exactly: `applied` iff current == newChecksum; else
+`pending` iff no expected was recorded or current ==
+expectedChecksum (absent file = checksum null counts as a value);
+else `divergent` (recovery would throw CONFLICT). `recoverable`
+iff present and divergent == 0. Inspection NEVER mutates: no lock
+files, no tmp, no mkdir, journal and state files byte-identical
+after, even on divergent. Corrupt journal or state file throws
+CORRUPT fail-closed (never reported as divergent); invalid
+path/maxBytes -> TypeError. Pass iff: (i) randomized invariant
+100/100 (seeded 2..4 entries, seeded per-entry status: statuses,
+counts, currentChecksums, recoverable exact; journal+files
+byte-identical across inspection; prediction exact -- recoverable
+=> recovery then succeeds with applied == pending-count and
+alreadyApplied == applied-count, divergent > 0 => recovery throws
+CONFLICT and journal is kept); (ii) controls exact distinguishing:
+absent journal shape above; no-expected entry advanced elsewhere
+-> pending not divergent; absent file with expected null ->
+pending, with expected checksum -> divergent; corrupt journal and
+corrupt state -> CORRUPT with bytes unchanged; invalid args ->
+TypeError. Residual pre-declared: snapshot is NOT atomic (a live
+committer/recovery can change entries between reads; re-inspect or
+use `lock` on the mutating side -- inspection itself takes no lock
+so it can run while a writer holds one); checksums/kind only, no
+authenticity claim beyond the journal checksum; same-host only.
+Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized journal-inspection
+invariant 100/100 (entries seen applied 95 / pending 104 /
+divergent 106; statuses/counts/checksums exact, journal+files
+byte-identical, no lock/tmp created, recoverable/divergent
+prediction of recovery outcome exact 100/100); controls exact
+(absent shape; no-expected-elsewhere pending; absent-file
+expected-null pending vs expected-checksum divergent; corrupt
+journal/state CORRUPT bytes unchanged; invalid TypeError).
+Integrated opt-in `inspectReleaseAuditStateJournal`; defaults
+unchanged. Residual: non-atomic snapshot vs live committer,
+checksums/kind only, same-host only. Opt-in; no network/policy
+claim.
+
+## Cycle: txid-guarded journal recovery (thresholds fixed BEFORE running)
+
+Residual from inspection: inspect -> decide -> recover is racy in
+one specific way -- between inspection and recovery the inspected
+transaction can finish and a DIFFERENT transaction be prepared at
+the same journal path; an unguarded recover then roll-forwards a
+transaction the operator never inspected. Candidate opt-in,
+defaults unchanged: `recoverReleaseAuditStateJournal(journalPath,
+{ expectedTxid = null, lock, maxBytes })`; when set it must be
+32-hex (else TypeError). Present journal with txid != expectedTxid
+throws `ZION_WITNESS_STATE_JOURNAL_TXID_MISMATCH` (carrying
+`expectedTxid`/`actualTxid`), mutating nothing: journal and every
+state file byte-identical, journal kept. The check runs on the
+pre-lock read AND again on the re-read under the journal+state
+locks, so a swap between the two reads is also refused (without
+`lock`, the pre-lock check still applies; the residual race is the
+documented no-lock one). Absent journal + expectedTxid keeps the
+existing idempotent `{ recovered:false, txid:null, ... }` (the
+inspected tx already finished is not an error). Without
+expectedTxid, recovery behaves exactly as before. Pass iff: (i)
+randomized invariant 100/100 (seeded 2..4 files, seeded crash
+prefix, seeded mode: correct txid -> recovers with exact
+applied/alreadyApplied; wrong txid -> MISMATCH with exact
+expected/actual, bytes identical, then correct txid recovers
+exact; swapped journal -- inspected tx recovered by another path
+and a new tx prepared at same path -- recover with the OLD txid
+-> MISMATCH, new journal kept, files at new pre-state); (ii)
+controls exact distinguishing: absent+expectedTxid idempotent
+false; invalid expectedTxid (non-hex/short/non-string) TypeError
+before any mutation; corrupt journal + expectedTxid -> CORRUPT
+(not mismatch); unguarded recover of the swapped journal succeeds
+(default intact). Residual pre-declared: txid is an identifier,
+not a capability/authenticity proof (directory writer can forge
+it, same trust as journal checksum); swap-race fully closed only
+with `lock` on both sides; same-host only. Verdict only after
+measurement.
+Verdict: **PASS** pre-fixed: randomized txid-guarded recovery
+invariant 100/100 (modes 33 correct-txid exact / 38 wrong-txid
+MISMATCH bytes-identical then correct recovers / 29 swapped-
+journal old-txid refused, new tx untouched); controls exact
+(absent+expectedTxid idempotent false; invalid txid TypeError
+pre-mutation; corrupt CORRUPT not mismatch). Also integrated:
+`commitReleaseAuditStateFilesJournaled` now guards its internal
+recovery with the just-prepared txid. Defaults unchanged.
+Residual: txid is identifier not capability; swap-race fully
+closed only with `lock` both sides; same-host only. Opt-in; no
+network/policy claim.
+
+## Cycle: wait-for-journal-clear stop-on-divergent (thresholds fixed BEFORE running)
+
+Residual from wait-clear + inspection: a follower waiting on a
+DIVERGENT journal waits the full timeout for a clear that can
+never happen without operator intervention (recovery would throw
+CONFLICT), and the timeout result cannot distinguish "still
+recovering" from "stuck divergent". Candidate opt-in, defaults
+unchanged: `waitForReleaseAuditStateJournalClear(journalPath,
+{ manifest, timeoutMs, intervalMs, maxBytes,
+stopOnDivergent = false })`. Every return gains frozen
+`inspection` (the C16 classification of the journal at the final
+poll; absent shape when clear) and `stoppedOnDivergent` boolean --
+additive fields only. With `stopOnDivergent:true`, each poll
+classifies the pending journal and returns promptly (not at
+timeout) with `ready:false, journalPending:true,
+stoppedOnDivergent:true`, exact manifest `pending`, and the
+inspection naming divergent entries, as soon as divergent > 0.
+Pending/applied-only journals never early-stop. Without the flag,
+timing and ready semantics are exactly as before; the timeout
+return still carries the final inspection. Corrupt journal throws
+as before; with the flag (or at timeout inspection) a corrupt
+journal-entry state file also throws CORRUPT fail-closed.
+Non-boolean stopOnDivergent -> TypeError. Pass iff: (i)
+randomized invariant 100/100 (seeded 2..4 files, seeded mode:
+divergent+stop -> elapsed < timeout/2, stopped true, divergent/
+pending exact; divergent without stop -> elapsed >= timeout-20ms,
+stopped false, inspection divergent exact; pending-only+stop ->
+full timeout, stopped false, inspection recoverable with exact
+applied/pending; recovered+stop -> ready, inspection absent);
+(ii) controls exact distinguishing: child recovers a pending-only
+journal after ~300ms with stopOnDivergent -> ready only after
+>=250ms (no early stop on pending); corrupt entry state + stop
+-> CORRUPT; invalid flag -> TypeError. Residual pre-declared:
+classification per poll costs one verified read per journal entry
+(opt-in only); inspection is poll-time truth, a divergent entry
+could in principle be repaired by an operator mid-wait and the
+early return would need a re-wait; sync polling, same-host only.
+Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized stop-on-divergent
+invariant 100/100 (modes 29 divergent+stop early <timeout/2 /
+30 divergent-no-stop full timeout / 13 pending-only+stop full
+timeout recoverable / 28 recovered ready inspection-absent;
+divergent/pending/applied counts exact); controls exact (child
+pending recovery ~300ms with stop -> ready >=250ms, no early
+stop; corrupt entry state + stop CORRUPT; invalid flag
+TypeError). Integrated opt-in `stopOnDivergent` + additive
+`inspection`/`stoppedOnDivergent` on every wait-clear return;
+default timing/semantics unchanged. Residual: per-poll
+classification cost opt-in only, poll-time truth (operator repair
+mid-wait needs re-wait), sync polling, same-host only. Opt-in;
+no network/policy claim.
+
+## Cycle: journal error diagnostics (thresholds fixed BEFORE running)
+
+Residual from inspection/txid-guard: the two errors an operator
+actually hits first are opaque -- prepare over a pending journal
+throws JOURNAL_PENDING without naming the pending txid or whether
+it is recoverable, and recovery over a divergent journal throws
+CONFLICT without naming WHICH entries diverged (preflight stops at
+the first), forcing a separate inspect round-trip and, for
+CONFLICT, giving no proof the divergent set is complete.
+Candidate opt-in, defaults/codes unchanged, additive error fields
+only: (a) JOURNAL_PENDING from prepare gains `journalTxid` and
+frozen `inspection` (the read-only classification of the EXISTING
+journal) when that journal parses; a corrupt existing journal
+still throws JOURNAL_PENDING (never overwritten) with
+`journalTxid:null, inspection:null`; if classification itself hits
+a corrupt entry state, txid is still named and inspection is null.
+(b) CONFLICT from journal recovery preflight now scans ALL entries
+before throwing and gains `journalTxid`, frozen `divergentPaths`
+(every divergent entry, sorted-path order) and frozen `counts`
+{applied,pending,divergent}; journal and every state file stay
+byte-identical, journal kept. Non-journal CONFLICT (store save,
+multi-file commit, prepare preflight) gains no fields. Pass iff:
+(i) randomized invariant 100/100 (seeded 2..4 files, seeded mode:
+divergent recovery -> CONFLICT with exact txid/divergentPaths/
+counts, bytes identical, journal kept; prepare over pending ->
+JOURNAL_PENDING with exact txid/inspection counts+statuses, bytes
+identical, second tx never written; recoverable journal ->
+recovery succeeds exact applied/alreadyApplied, no error);
+(ii) controls exact distinguishing: corrupt existing journal ->
+JOURNAL_PENDING txid/inspection null, bytes identical; corrupt
+entry state under pending journal -> JOURNAL_PENDING txid named,
+inspection null; plain store-save CONFLICT has no journal fields.
+Residual pre-declared: diagnostics are a snapshot under the
+prepare/recovery locks only for the paths those locks cover (a
+pending journal naming other paths is classified unlocked);
+checksums/kind only, no authenticity claim; same-host only.
+Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized journal-error-diagnostics
+invariant 100/100 (modes 23 divergent-recovery CONFLICT exact
+txid/divergentPaths/counts bytes-identical / 37 prepare-over-
+pending JOURNAL_PENDING exact txid/inspection / 40 recoverable
+exact recovery); controls exact (corrupt journal pending null
+diagnostics untouched; corrupt entry state txid named inspection
+null; plain store CONFLICT bare). Integrated additive error
+fields only; codes/defaults unchanged. Residual: diagnostics
+snapshot unlocked for paths outside the caller's locks, checksums/
+kind only, same-host only. Opt-in; no network/policy claim.
+
+## Cycle: wait-for-journal-clear expected-txid (thresholds fixed BEFORE running)
+
+Residual from wait-clear + txid-guard: a follower that inspected
+tx A and waits for its clear cannot tell "A still pending" from
+"A finished and a DIFFERENT tx B is now pending at the same path"
+-- unguarded, it waits out B (or times out) and its inspection
+silently describes B; resyncing on a later clear may import B's
+state while believing it waited only for A. Candidate opt-in,
+defaults unchanged: `waitForReleaseAuditStateJournalClear
+(journalPath, { manifest, timeoutMs, intervalMs, maxBytes,
+stopOnDivergent, expectedTxid = null })`; expectedTxid must be
+32-hex else TypeError before polling. Every return gains additive
+`stoppedOnTxidChange` boolean. When a poll sees a pending journal
+whose txid != expectedTxid, return promptly (not at timeout) with
+`ready:false, journalPending:true, stoppedOnTxidChange:true`,
+exact manifest `pending`, and the inspection of the NEW journal;
+this takes precedence over stopOnDivergent (the follower's tx is
+gone either way). Matching txid, absent journal, ready and timeout
+semantics are exactly as before (absent + manifest mismatch keeps
+waiting: A may not have landed yet). Without expectedTxid, timing
+and semantics are exactly as before, stoppedOnTxidChange always
+false. Corrupt journal throws CORRUPT as before. Pass iff:
+(i) randomized invariant 100/100 (seeded 2..4 files, seeded mode:
+swapped journal + expectedTxid=old -> elapsed < timeout/2,
+stoppedOnTxidChange true, inspection txid = new tx, pending exact;
+swapped without expectedTxid -> full timeout, stopped false,
+inspection txid = new tx; matching pending + expectedTxid -> full
+timeout, stopped false, inspection txid = expected; recovered +
+expectedTxid -> ready exact states, stopped false);
+(ii) controls exact distinguishing: child recovers the matching
+journal after ~300ms -> ready only after >=250ms, no txid stop;
+invalid expectedTxid (non-hex/short/non-string) -> TypeError;
+corrupt journal + expectedTxid -> CORRUPT. Residual pre-declared:
+txid is an identifier, not a capability; a swap-and-swap-back
+between polls is invisible (poll-time truth); sync polling,
+same-host only. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized wait-clear expected-txid
+invariant 100/100 (modes 25 swapped+guard early stop inspection=
+new tx / 29 swapped unguarded full timeout / 22 matching pending
+full timeout / 24 recovered ready exact); controls exact (child
+matching recovery ~300ms ready >=250ms no stop; invalid txid
+TypeError; corrupt CORRUPT). Integrated opt-in `expectedTxid` +
+additive `stoppedOnTxidChange`; defaults unchanged. Residual:
+txid identifier not capability, swap-and-back between polls
+invisible, sync polling, same-host only. Opt-in; no
+network/policy claim.

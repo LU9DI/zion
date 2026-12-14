@@ -456,9 +456,25 @@ export function commitReleaseAuditStateFiles(entries,
 // only -- no rollback claim. Journal checksum detects corruption,
 // not forgery by a directory writer (same trust as state files).
 const JOURNAL_KIND = 'zion-release-audit-state-journal';
-const journalPending = () => Object.assign(
-  new Error('release audit state journal already pending'),
-  { code: 'ZION_WITNESS_STATE_JOURNAL_PENDING' });
+// JOURNAL_PENDING diagnostics (additive): name the pending txid and
+// its read-only classification when the existing journal parses, so
+// the operator need not re-inspect; corrupt existing journal still
+// blocks prepare (never overwritten) with null diagnostics.
+const journalPending = (journalFile, maxBytes) => {
+  let journalTxid = null, inspection = null;
+  try {
+    const existing = readJournal(journalFile, maxBytes);
+    if (existing !== null) {
+      journalTxid = existing.txid;
+      try { inspection = classifyJournal(journalFile, existing,
+        maxBytes); } catch { inspection = null; }
+    }
+  } catch { /* corrupt journal: pending, diagnostics null */ }
+  return Object.assign(
+    new Error('release audit state journal already pending'),
+    { code: 'ZION_WITNESS_STATE_JOURNAL_PENDING',
+      journalTxid, inspection });
+};
 const journalMaxBytes = (maxBytes) =>
   Math.min(128 * 1024 * 1024, maxBytes * 8 + 65536);
 const validJournalPath = (journalPath, prepared) =>
@@ -523,7 +539,7 @@ export function prepareReleaseAuditStateJournal(entries,
     let exists = true;
     try { lstatSync(journalFile); }
     catch (e) { if (e?.code === 'ENOENT') exists = false; else throw e; }
-    if (exists) throw journalPending(); // never overwrite a pending tx
+    if (exists) throw journalPending(journalFile, maxBytes);
     for (const e of sortedByFile(prepared)) { // preflight, no writes yet
       const current = readEnvelopeAt(e.file, maxBytes);
       if (e.expected !== undefined &&
@@ -544,24 +560,38 @@ export function prepareReleaseAuditStateJournal(entries,
   });
 }
 export function recoverReleaseAuditStateJournal(journalPath,
-    { lock = null, maxBytes = 4 * 1024 * 1024 } = {}) {
+    { lock = null, maxBytes = 4 * 1024 * 1024,
+      expectedTxid = null } = {}) {
   if (typeof journalPath !== 'string' || !journalPath.trim() ||
-      !validLockOpts(lock) || !validMaxBytes(maxBytes))
+      !validLockOpts(lock) || !validMaxBytes(maxBytes) ||
+      (expectedTxid !== null &&
+        !/^[0-9a-f]{32}$/.test(expectedTxid ?? '')))
     throw new TypeError('invalid release audit state journal');
   const journalFile = resolve(journalPath);
+  // Txid guard (opt-in): refuse to roll-forward a transaction other
+  // than the inspected one (inspect->recover swap at same path).
+  const checkTxid = (journal) => {
+    if (expectedTxid !== null && journal.txid !== expectedTxid)
+      throw Object.assign(
+        new Error('release audit state journal txid mismatch'),
+        { code: 'ZION_WITNESS_STATE_JOURNAL_TXID_MISMATCH',
+          expectedTxid, actualTxid: journal.txid });
+  };
   // Parse before locking to learn the entry paths (lock order needs
   // them); re-read under the locks so the applied journal is the
   // one the locks actually protect.
   const first = readJournal(journalFile, maxBytes);
-  if (first === null)
+  if (first === null) // absent + expectedTxid: already finished, ok
     return Object.freeze({ recovered: false, txid: null,
       applied: 0, alreadyApplied: 0 });
+  checkTxid(first);
   const prepared = first.entries.map((e) => ({ file: e.path }));
   return withJournalLocks(journalFile, prepared, lock, () => {
     const journal = readJournal(journalFile, maxBytes);
     if (journal === null) // a concurrent recover finished first
       return Object.freeze({ recovered: false, txid: null,
         applied: 0, alreadyApplied: 0 });
+    checkTxid(journal); // swap between reads is refused too
     const plan = journal.entries.map((e) => {
       const { bytes } = envelopeBytes(e.state, maxBytes);
       return { file: e.path, bytes, checksum: e.newChecksum,
@@ -570,15 +600,22 @@ export function recoverReleaseAuditStateJournal(journalPath,
     // Preflight all: conflict/corrupt leaves every file and the
     // journal untouched, so the operator can inspect and retry.
     let alreadyApplied = 0;
-    const todo = [];
+    const todo = [], divergentPaths = [];
     for (const e of sortedByFile(plan)) {
       const current = readEnvelopeAt(e.file, maxBytes);
       const cur = current?.checksum ?? null;
       if (cur === e.checksum) alreadyApplied++;
       else if (e.expected === undefined || cur === e.expected)
         todo.push(e);
-      else throw conflict();
+      else divergentPaths.push(e.file);
     }
+    // Scan-all preflight: CONFLICT names every divergent entry
+    // (additive fields); nothing written, journal kept.
+    if (divergentPaths.length > 0)
+      throw Object.assign(conflict(), { journalTxid: journal.txid,
+        divergentPaths: Object.freeze(divergentPaths),
+        counts: Object.freeze({ applied: alreadyApplied,
+          pending: todo.length, divergent: divergentPaths.length }) });
     for (const e of todo) atomicWriteEnvelope(e.file, e.bytes);
     unlinkSync(journalFile);
     const dirFd = openSync(dirname(journalFile), 'r');
@@ -589,12 +626,51 @@ export function recoverReleaseAuditStateJournal(journalPath,
 }
 export function commitReleaseAuditStateFilesJournaled(entries, opts = {}) {
   const prepared = prepareReleaseAuditStateJournal(entries, opts);
+  // Guard recovery with the just-prepared txid: if the journal was
+  // swapped between prepare and recover, refuse the foreign tx.
   const recovered = recoverReleaseAuditStateJournal(
-    opts.journalPath, opts);
+    opts.journalPath, { ...opts, expectedTxid: prepared.txid });
   return Object.freeze({ txid: prepared.txid,
     applied: recovered.applied,
     alreadyApplied: recovered.alreadyApplied,
     entries: prepared.entries });
+}
+
+// Read-only journal inspection (opt-in): classify every entry
+// applied/pending/divergent with recovery-preflight semantics,
+// without mutating anything (no locks/tmp/mkdir), so an operator
+// can decide recover vs escalate before roll-forward. Snapshot is
+// not atomic vs a live committer; corrupt journal/state throws.
+function classifyJournal(journalFile, journal, maxBytes) {
+  const counts = { applied: 0, pending: 0, divergent: 0 };
+  if (journal === null)
+    return Object.freeze({ present: false, journalPath: journalFile,
+      txid: null, entries: Object.freeze([]),
+      counts: Object.freeze(counts), recoverable: false });
+  const entries = journal.entries.map((e) => {
+    const current = readEnvelopeAt(e.path, maxBytes); // corrupt throws
+    const currentChecksum = current?.checksum ?? null;
+    const status = currentChecksum === e.newChecksum ? 'applied'
+      : (!e.hasExpected || currentChecksum === e.expectedChecksum)
+        ? 'pending' : 'divergent';
+    counts[status]++;
+    return Object.freeze({ path: e.path, kind: e.state.kind, status,
+      currentChecksum, expectedChecksum: e.expectedChecksum,
+      hasExpected: e.hasExpected, newChecksum: e.newChecksum });
+  });
+  return Object.freeze({ present: true, journalPath: journalFile,
+    txid: journal.txid, entries: Object.freeze(entries),
+    counts: Object.freeze(counts),
+    recoverable: counts.divergent === 0 });
+}
+export function inspectReleaseAuditStateJournal(journalPath,
+    { maxBytes = 4 * 1024 * 1024 } = {}) {
+  if (typeof journalPath !== 'string' || !journalPath.trim() ||
+      !validMaxBytes(maxBytes))
+    throw new TypeError('invalid release audit state journal inspect');
+  const journalFile = resolve(journalPath);
+  return classifyJournal(journalFile,
+    readJournal(journalFile, maxBytes), maxBytes);
 }
 
 // Follower wait-for-journal-clear (opt-in, sync polling): ready
@@ -602,14 +678,24 @@ export function commitReleaseAuditStateFilesJournaled(entries, opts = {}) {
 // matches, so a follower never resyncs while a recovery still owns
 // the transaction (all-renamed-but-journal-pending included).
 // Corrupt journal/state throws fail-closed; never recovers/deletes.
+// Returns carry the final-poll journal `inspection`; opt-in
+// stopOnDivergent returns promptly on a divergent journal (a clear
+// that can never happen without operator intervention) instead of
+// burning the full timeout. Opt-in expectedTxid returns promptly
+// when the pending journal is a DIFFERENT transaction than the
+// inspected one (it finished; a successor now owns the path).
 export function waitForReleaseAuditStateJournalClear(journalPath,
     { manifest = null, timeoutMs = 30000, intervalMs = 100,
-      maxBytes = 4 * 1024 * 1024 } = {}) {
+      maxBytes = 4 * 1024 * 1024, stopOnDivergent = false,
+      expectedTxid = null } = {}) {
   if (typeof journalPath !== 'string' || !journalPath.trim() ||
       !validMaxBytes(maxBytes) ||
       !Number.isSafeInteger(timeoutMs) || timeoutMs < 0 ||
       timeoutMs > 600000 || !Number.isSafeInteger(intervalMs) ||
       intervalMs < 1 || intervalMs > 5000 ||
+      typeof stopOnDivergent !== 'boolean' ||
+      (expectedTxid !== null &&
+        !/^[0-9a-f]{32}$/.test(expectedTxid ?? '')) ||
       (manifest !== null && (!Array.isArray(manifest) ||
         manifest.length < 1 || manifest.length > 8)))
     throw new TypeError('invalid release audit state journal wait');
@@ -625,8 +711,8 @@ export function waitForReleaseAuditStateJournalClear(journalPath,
     throw new TypeError('duplicate release audit state manifest path');
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const journalPendingNow =
-      readJournal(journalFile, maxBytes) !== null; // corrupt throws
+    const journal = readJournal(journalFile, maxBytes); // corrupt throws
+    const journalPendingNow = journal !== null;
     const states = [], pending = [];
     for (const e of entries) {
       const parsed = readEnvelopeAt(e.file, maxBytes); // corrupt throws
@@ -637,12 +723,30 @@ export function waitForReleaseAuditStateJournalClear(journalPath,
     }
     if (!journalPendingNow && pending.length === 0)
       return Object.freeze({ ready: true, journalPending: false,
-        states: Object.freeze(states) });
+        states: Object.freeze(states),
+        inspection: classifyJournal(journalFile, null, maxBytes),
+        stoppedOnDivergent: false, stoppedOnTxidChange: false });
+    if (expectedTxid !== null && journalPendingNow &&
+        journal.txid !== expectedTxid)
+      return Object.freeze({ ready: false, journalPending: true,
+        pending: Object.freeze(pending),
+        inspection: classifyJournal(journalFile, journal, maxBytes),
+        stoppedOnDivergent: false, stoppedOnTxidChange: true });
+    if (stopOnDivergent && journalPendingNow) {
+      const inspection = classifyJournal(journalFile, journal,
+        maxBytes); // corrupt entry state throws fail-closed
+      if (inspection.counts.divergent > 0)
+        return Object.freeze({ ready: false, journalPending: true,
+          pending: Object.freeze(pending), inspection,
+          stoppedOnDivergent: true, stoppedOnTxidChange: false });
+    }
     const remaining = deadline - Date.now();
     if (remaining <= 0)
       return Object.freeze({ ready: false,
         journalPending: journalPendingNow,
-        pending: Object.freeze(pending) });
+        pending: Object.freeze(pending),
+        inspection: classifyJournal(journalFile, journal, maxBytes),
+        stoppedOnDivergent: false, stoppedOnTxidChange: false });
     sleepSync(Math.min(intervalMs, remaining));
   }
 }

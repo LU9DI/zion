@@ -68,13 +68,20 @@ function decryptChunk(envelope, key) {
  */
 export class ZionClient {
   constructor(options = {}) {
-    const { storageAdapter, moderationRegistry = null, blacklistSha256 = [], chunkBytes = DEFAULT_CHUNK_BYTES, maxFileBytes = DEFAULT_MAX_FILE_BYTES } = exactOptions(options, ['storageAdapter', 'moderationRegistry', 'blacklistSha256', 'chunkBytes', 'maxFileBytes'], 'Zion client');
+    const { storageAdapter, moderationRegistry = null, blacklistSha256 = [], contentSafety = null, chunkBytes = DEFAULT_CHUNK_BYTES, maxFileBytes = DEFAULT_MAX_FILE_BYTES } = exactOptions(options, ['storageAdapter', 'moderationRegistry', 'blacklistSha256', 'contentSafety', 'chunkBytes', 'maxFileBytes'], 'Zion client');
     validateAdapter(storageAdapter);
     if (!Number.isSafeInteger(chunkBytes) || chunkBytes < 1 || chunkBytes > 16 * 1024 * 1024) throw new RangeError('chunkBytes must be from 1 byte to 16 MiB');
     if (!Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1 || maxFileBytes > 2 * 1024 * 1024 * 1024) throw new RangeError('maxFileBytes must be from 1 byte to 2 GiB');
     this.storageAdapter = storageAdapter;
     this.moderationRegistry = moderationRegistry;
     this.blacklistSha256 = [...blacklistSha256];
+    // Opt-in Content Safety Layer (docs/CONTENT_SAFETY_LAYER.md); null = default intact.
+    if (contentSafety !== null &&
+        (typeof contentSafety?.inspectBeforeEncryption !== 'function' ||
+         typeof contentSafety?.rescanAfterDecryption !== 'function')) {
+      throw new TypeError('contentSafety must implement inspectBeforeEncryption/rescanAfterDecryption');
+    }
+    this.contentSafety = contentSafety;
     this.chunkBytes = chunkBytes;
     this.maxFileBytes = maxFileBytes;
   }
@@ -94,11 +101,24 @@ export class ZionClient {
   }
 
   async upload(input, options = {}) {
-    const { blacklistSha256 = this.blacklistSha256 } = exactOptions(options, ['blacklistSha256'], 'Zion client upload');
+    const { blacklistSha256 = this.blacklistSha256, fileName, declaredMimeType } = exactOptions(options, ['blacklistSha256', 'fileName', 'declaredMimeType'], 'Zion client upload');
     const content = Buffer.isBuffer(input) ? Buffer.from(input) : Buffer.from(input);
     if (content.length > this.maxFileBytes) throw Object.assign(new RangeError('file-size-limit'), { code: 'ZION_FILE_SIZE_LIMIT' });
     const screening = screenContentHashLocally(content, { blacklistSha256, maxBytes: this.maxFileBytes });
     if (!screening.accepted) throw Object.assign(new Error(`content-rejected:${screening.reason}`), { code: 'ZION_CONTENT_REJECTED', reason: screening.reason });
+    if (this.contentSafety) {
+      // Pre-encryption admission: quarantine/reject never reaches the
+      // storage adapter (no chunks, no CID/manifest, nothing replicable).
+      const safety = this.contentSafety.inspectBeforeEncryption(content, { fileName, declaredMimeType });
+      if (safety.decision === 'quarantine') {
+        throw Object.assign(new Error(`content-quarantined:${safety.reasons.join(',')}`),
+          { code: 'ZION_CONTENT_QUARANTINED', reasons: safety.reasons, quarantineId: safety.quarantineId });
+      }
+      if (safety.decision !== 'admit') {
+        throw Object.assign(new Error(`content-rejected:${safety.reasons.join(',')}`),
+          { code: 'ZION_CONTENT_REJECTED', reasons: safety.reasons });
+      }
+    }
 
     const fileKey = randomBytes(32);
     const chunkEntries = [];
@@ -142,10 +162,11 @@ export class ZionClient {
   }
 
   async download(options = {}) {
-    const { cid, manifest, fileKey } = exactOptions(options, ['cid', 'manifest', 'fileKey'], 'Zion client download');
+    const { cid, manifest, fileKey, fileName, declaredMimeType } = exactOptions(options, ['cid', 'manifest', 'fileKey', 'fileName', 'declaredMimeType'], 'Zion client download');
     if (!manifest || manifest.schemaVersion !== 1 || manifest.protocol !== 'zion-client-encrypted-chunks-v1' || !Array.isArray(manifest.chunks)) throw new Error('invalid-manifest');
     if (calculateCid(manifest) !== manifest.cid || cid !== undefined && cid !== manifest.cid) throw new Error('manifest-cid-mismatch');
     if (this.moderationRegistry?.isBlocked(manifest.cid)) throw Object.assign(new Error('content-blocked-by-gateway-policy'), { code: 'ZION_CONTENT_BLOCKED' });
+    if (this.contentSafety?.isRevokedCid?.(manifest.cid)) throw Object.assign(new Error('content-revoked-locally'), { code: 'ZION_CONTENT_REVOKED' });
     if (!Number.isSafeInteger(manifest.plaintextBytes) || manifest.plaintextBytes < 0 || manifest.plaintextBytes > this.maxFileBytes || manifest.chunks.length !== manifest.chunkCount) throw new Error('manifest-bounds-invalid');
     const key = Buffer.from(fileKey ?? '', 'base64');
     if (key.length !== 32) { key.fill(0); throw new Error('invalid-file-key'); }
@@ -164,7 +185,18 @@ export class ZionClient {
         parts.push(plaintext);
       }
       if (total !== manifest.plaintextBytes) throw new Error('manifest-total-length-mismatch');
-      return Buffer.concat(parts, total);
+      const plaintext = Buffer.concat(parts, total);
+      if (this.contentSafety) {
+        // Receiver rescan post-decryption, before releasing content.
+        const safety = this.contentSafety.rescanAfterDecryption(plaintext, { fileName, declaredMimeType });
+        if (!safety.release) {
+          plaintext.fill(0);
+          throw Object.assign(new Error(`content-withheld:${safety.reasons.join(',')}`),
+            { code: safety.decision === 'quarantine' ? 'ZION_CONTENT_QUARANTINED' : 'ZION_CONTENT_REJECTED',
+              reasons: safety.reasons, quarantineId: safety.quarantineId });
+        }
+      }
+      return plaintext;
     } finally { key.fill(0); }
   }
 
