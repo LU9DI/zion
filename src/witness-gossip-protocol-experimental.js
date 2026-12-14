@@ -256,6 +256,9 @@ const releaseAuditHeadBytes = (head) => Buffer.from(head.contextHash
 // Context binding: a signed head attests one run shape (n, k,
 // operator, checkpoint set), not any run sharing signers. Canonical
 // hash over validated fields only; null on malformed context.
+// Optional epoch+nonce (both or neither) bind freshness identity:
+// legacy contexts hash exactly as before; epoch/nonce contexts use a
+// v2 payload so the two can never collide.
 export function releaseAuditContextHash(context) {
   try {
     if (!context || context.v !== 1 ||
@@ -267,11 +270,19 @@ export function releaseAuditContextHash(context) {
         !context.checkpoints.length || context.checkpoints.length > 4 ||
         context.checkpoints.some((c) => !Number.isSafeInteger(c?.size) ||
           c.size < 0 || typeof c?.root !== 'string' ||
-          Buffer.from(c.root, 'base64').length !== 32))
+          Buffer.from(c.root, 'base64').length !== 32) ||
+        (context.epoch === undefined) !== (context.nonce === undefined) ||
+        (context.epoch !== undefined &&
+          (!Number.isSafeInteger(context.epoch) || context.epoch < 0 ||
+           typeof context.nonce !== 'string' ||
+           !/^[0-9a-f]{32,64}$/.test(context.nonce) ||
+           context.nonce.length % 2 !== 0)))
       return null;
-    return createHash('sha256').update(JSON.stringify([context.n, context.k,
-      context.operator,
-      context.checkpoints.map((c) => [c.size, c.root])])).digest('hex');
+    const base = [context.n, context.k, context.operator,
+      context.checkpoints.map((c) => [c.size, c.root])];
+    return createHash('sha256').update(JSON.stringify(
+      context.epoch === undefined ? base
+        : ['v2', ...base, context.epoch, context.nonce])).digest('hex');
   } catch { return null; }
 }
 export function verifyReleaseAuditHeadQuorum(head, signatures,
@@ -335,6 +346,126 @@ export function attestReleaseAuditHead({ records, head, context = null,
   } catch { return null; }
 }
 
+// Anti-rollback attester: stateful wrapper over the verified
+// attestation. State advances only on a signature actually issued,
+// so a forged transcript cannot poison the epoch window. Refuses
+// stale epochs and a different head under an attested epoch+nonce
+// (operator equivocation within an epoch); same-head re-attestation
+// is idempotent. Opt-in persistence: exportState()/restore via
+// {state}, always signed by the cosigner key, strict fail-closed
+// validation, so a restart no longer forgets. Replacing state with
+// an older validly signed snapshot is undetected without an external
+// epoch checkpoint (see docs).
+const ATTESTER_STATE_KIND = 'zion-release-audit-attester';
+const attesterStateBytes = (witness, epoch, heads) => Buffer.from(
+  `${ATTESTER_STATE_KIND}-state-v1\n${JSON.stringify([witness, epoch, heads])}\n`);
+function parseAttesterState(state, cosigner, maxHeadsPerEpoch) {
+  const bad = () => { throw new Error('invalid release audit attester state'); };
+  const witness = keyId(cosigner.publicKey);
+  if (!state || state.v !== 1 || state.kind !== ATTESTER_STATE_KIND ||
+      state.witness !== witness ||
+      !(state.epoch === null ||
+        (Number.isSafeInteger(state.epoch) && state.epoch >= 0)) ||
+      !Array.isArray(state.heads) ||
+      state.heads.length > maxHeadsPerEpoch ||
+      (state.epoch === null && state.heads.length !== 0) ||
+      typeof state.signature !== 'string') bad();
+  const heads = new Map();
+  for (const entry of state.heads) {
+    if (!Array.isArray(entry) || entry.length !== 2 ||
+        typeof entry[0] !== 'string' ||
+        !/^[0-9a-f]{32,64}$/.test(entry[0]) || entry[0].length % 2 !== 0 ||
+        typeof entry[1] !== 'string' || !/^[0-9a-f]{64}$/.test(entry[1]) ||
+        heads.has(entry[0])) bad();
+    heads.set(entry[0], entry[1]);
+  }
+  const canonical = [...heads.entries()].sort(([a], [b]) => (a < b ? -1 : 1));
+  try {
+    if (!verify(null, attesterStateBytes(witness, state.epoch, canonical),
+        cosigner.publicKey, Buffer.from(state.signature, 'base64'))) bad();
+  } catch (e) {
+    if (e.message === 'invalid release audit attester state') throw e;
+    bad();
+  }
+  return { lastEpoch: state.epoch, heads };
+}
+export function createReleaseAuditAttester(cosigner,
+    { requireEpochNonce = true, maxHeadsPerEpoch = 1024,
+      state = null } = {}) {
+  if (!cosigner?.privateKey || !cosigner?.publicKey ||
+      !Number.isSafeInteger(maxHeadsPerEpoch) || maxHeadsPerEpoch < 1 ||
+      maxHeadsPerEpoch > 65536)
+    throw new Error('invalid release audit attester parameters');
+  const restored = state === null ? { lastEpoch: null, heads: new Map() }
+    : parseAttesterState(state, cosigner, maxHeadsPerEpoch);
+  let lastEpoch = restored.lastEpoch;
+  let heads = restored.heads; // nonce -> head hash, current epoch only
+  return Object.freeze({
+    attest({ records, head, context = null } = {}) {
+      try {
+        if (requireEpochNonce && context?.epoch === undefined) return null;
+        const epoch = context?.epoch;
+        if (epoch !== undefined && lastEpoch !== null && epoch < lastEpoch)
+          return null;
+        if (epoch !== undefined && epoch === lastEpoch &&
+            heads.has(context.nonce) && heads.get(context.nonce) !== head?.hash)
+          return null;
+        if (epoch !== undefined && epoch === lastEpoch &&
+            !heads.has(context.nonce) && heads.size >= maxHeadsPerEpoch)
+          return null;
+        const att = attestReleaseAuditHead({ records, head, context, cosigner });
+        if (!att) return null;
+        if (epoch !== undefined) {
+          if (lastEpoch === null || epoch > lastEpoch) heads = new Map();
+          lastEpoch = epoch;
+          heads.set(context.nonce, head.hash);
+        }
+        return att;
+      } catch { return null; }
+    },
+    snapshot() {
+      return { epoch: lastEpoch, attested: heads.size };
+    },
+    // Monotonic merge of a signed checkpoint state: higher epoch
+    // replaces, equal epoch unions heads, lower epoch is ignored
+    // (an old signed snapshot cannot roll a live attester back).
+    // Atomic: same nonce bound to a different head, or cap overflow,
+    // throws with live state untouched.
+    importState(state) {
+      const incoming = parseAttesterState(state, cosigner,
+        maxHeadsPerEpoch);
+      if (incoming.lastEpoch === null ||
+          (lastEpoch !== null && incoming.lastEpoch < lastEpoch))
+        return this.snapshot();
+      if (lastEpoch === null || incoming.lastEpoch > lastEpoch) {
+        lastEpoch = incoming.lastEpoch;
+        heads = new Map(incoming.heads);
+        return this.snapshot();
+      }
+      const merged = new Map(heads);
+      for (const [nonce, hash] of incoming.heads) {
+        if (merged.has(nonce) && merged.get(nonce) !== hash)
+          throw new Error('invalid release audit attester state');
+        merged.set(nonce, hash);
+      }
+      if (merged.size > maxHeadsPerEpoch)
+        throw new Error('invalid release audit attester state');
+      heads = merged;
+      return this.snapshot();
+    },
+    exportState() {
+      const witness = keyId(cosigner.publicKey);
+      const sorted = [...heads.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : 1));
+      return { v: 1, kind: ATTESTER_STATE_KIND, witness,
+        epoch: lastEpoch, heads: sorted,
+        signature: sign(null,
+          attesterStateBytes(witness, lastEpoch, sorted),
+          cosigner.privateKey).toString('base64') };
+    },
+  });
+}
+
 // Offline audit bundle: one JSON-safe object + one verifier, so an
 // operator cannot forget the context or roster-size check. Roster
 // authenticity and run freshness remain out of band (see docs).
@@ -366,6 +497,133 @@ export function verifyReleaseAuditBundle(bundle, witnessPublicKeys,
       released: bundle.records.filter((r) => r.decision === 'released').length,
       error: null };
   } catch { return invalid('bundle-error'); }
+}
+
+// Monotonic freshness guard: stateful verifier wrapper. State
+// advances only on a fully valid epoch/nonce-bound bundle, so a
+// tampered future-epoch bundle cannot poison the window. Opt-in
+// persistence: exportState()/restore via {state} (strict, fail-closed
+// validation; optionally signed with {stateSigner}) so a restart no
+// longer forgets. First-seen epoch is still trusted, and replacing
+// state with an older validly signed snapshot is not detected
+// without an external epoch checkpoint (see docs).
+const GUARD_STATE_KIND = 'zion-release-audit-freshness-guard';
+const guardStateBytes = (operators) => Buffer.from(
+  `${GUARD_STATE_KIND}-state-v1\n${JSON.stringify(operators)}\n`);
+function parseGuardState(state, { maxNoncesPerEpoch, maxOperators,
+    stateSigner }) {
+  const bad = () => { throw new Error('invalid freshness guard state'); };
+  if (!state || state.v !== 1 || state.kind !== GUARD_STATE_KIND ||
+      !Array.isArray(state.operators) ||
+      state.operators.length > maxOperators) bad();
+  const tracked = new Map();
+  for (const o of state.operators) {
+    if (!o || typeof o.operator !== 'string' || !o.operator ||
+        o.operator.length > 1024 || tracked.has(o.operator) ||
+        !Number.isSafeInteger(o.epoch) || o.epoch < 0 ||
+        !Array.isArray(o.nonces) || !o.nonces.length ||
+        o.nonces.length > maxNoncesPerEpoch ||
+        o.nonces.some((n) => typeof n !== 'string' ||
+          !/^[0-9a-f]{32,64}$/.test(n) || n.length % 2 !== 0) ||
+        new Set(o.nonces).size !== o.nonces.length) bad();
+    tracked.set(o.operator, { epoch: o.epoch, nonces: new Set(o.nonces) });
+  }
+  const canonical = [...tracked.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([operator, t]) => ({ operator, epoch: t.epoch,
+      nonces: [...t.nonces].sort() }));
+  if (stateSigner) {
+    // Signed restore: signature must be present and verify under the
+    // configured signer over the canonical (sorted) state.
+    try {
+      if (state.signer !== keyId(stateSigner.publicKey) ||
+          typeof state.signature !== 'string' ||
+          !verify(null, guardStateBytes(canonical), stateSigner.publicKey,
+            Buffer.from(state.signature, 'base64'))) bad();
+    } catch (e) {
+      if (e.message === 'invalid freshness guard state') throw e;
+      bad();
+    }
+  } else if (state.signature !== undefined || state.signer !== undefined) {
+    bad(); // signed state without its signer: refuse, never ignore
+  }
+  return tracked;
+}
+export function createReleaseAuditFreshnessGuard(
+    { maxNoncesPerEpoch = 1024, maxOperators = 64,
+      state = null, stateSigner = null } = {}) {
+  if (!Number.isSafeInteger(maxNoncesPerEpoch) || maxNoncesPerEpoch < 1 ||
+      maxNoncesPerEpoch > 65536 ||
+      !Number.isSafeInteger(maxOperators) || maxOperators < 1 ||
+      maxOperators > 1024 ||
+      (stateSigner !== null &&
+        (!stateSigner?.privateKey || !stateSigner?.publicKey)))
+    throw new Error('invalid freshness guard parameters');
+  const tracked = state === null ? new Map()
+    : parseGuardState(state, { maxNoncesPerEpoch, maxOperators,
+        stateSigner }); // operator -> {epoch, nonces:Set}
+  const reject = (v, error) => ({ ...v, valid: false, fresh: false, error });
+  return Object.freeze({
+    verify(bundle, witnessPublicKeys, expectedContext = null) {
+      const v = verifyReleaseAuditBundle(bundle, witnessPublicKeys,
+        expectedContext);
+      if (!v.valid) return reject(v, v.error);
+      const { operator, epoch, nonce } = bundle.context;
+      if (epoch === undefined) return reject(v, 'epoch-nonce-required');
+      const cur = tracked.get(operator);
+      if (!cur && tracked.size >= maxOperators)
+        return reject(v, 'operator-window-full');
+      if (cur && epoch < cur.epoch) return reject(v, 'stale-epoch');
+      if (cur && epoch === cur.epoch && cur.nonces.has(nonce))
+        return reject(v, 'replay-nonce');
+      if (cur && epoch === cur.epoch && cur.nonces.size >= maxNoncesPerEpoch)
+        return reject(v, 'nonce-window-full');
+      if (!cur || epoch > cur.epoch)
+        tracked.set(operator, { epoch, nonces: new Set([nonce]) });
+      else cur.nonces.add(nonce);
+      return { ...v, fresh: true, epoch };
+    },
+    snapshot() {
+      return [...tracked.entries()].map(([operator, t]) =>
+        ({ operator, epoch: t.epoch, nonces: t.nonces.size }));
+    },
+    // Monotonic merge of a checkpoint state: per operator the higher
+    // epoch wins, equal epoch unions nonces, lower epoch is ignored
+    // (importing an old snapshot never rolls the window back).
+    // Atomic: cap overflow throws with live state untouched.
+    importState(state) {
+      const incoming = parseGuardState(state,
+        { maxNoncesPerEpoch, maxOperators, stateSigner });
+      const merged = new Map([...tracked.entries()].map(([op, t]) =>
+        [op, { epoch: t.epoch, nonces: new Set(t.nonces) }]));
+      for (const [op, t] of incoming) {
+        const cur = merged.get(op);
+        if (!cur || t.epoch > cur.epoch)
+          merged.set(op, { epoch: t.epoch, nonces: new Set(t.nonces) });
+        else if (t.epoch === cur.epoch)
+          for (const n of t.nonces) cur.nonces.add(n);
+      }
+      if (merged.size > maxOperators ||
+          [...merged.values()].some((t) => t.nonces.size > maxNoncesPerEpoch))
+        throw new Error('invalid freshness guard state');
+      tracked.clear();
+      for (const [op, t] of merged) tracked.set(op, t);
+      return this.snapshot();
+    },
+    exportState() {
+      const operators = [...tracked.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : 1))
+        .map(([operator, t]) => ({ operator, epoch: t.epoch,
+          nonces: [...t.nonces].sort() }));
+      const out = { v: 1, kind: GUARD_STATE_KIND, operators };
+      if (stateSigner) {
+        out.signer = keyId(stateSigner.publicKey);
+        out.signature = sign(null, guardStateBytes(operators),
+          stateSigner.privateKey).toString('base64');
+      }
+      return out;
+    },
+  });
 }
 
 // One full protocol execution. views[i] is the checkpoint the operator
@@ -406,7 +664,10 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
     recoveryReleaseAuditQuorumSign = false,
     recoveryReleaseAuditContextBind = false,
     recoveryReleaseAuditVerifiedAttest = false,
-    recoveryReleaseAuditBundle = false } = {}) {
+    recoveryReleaseAuditBundle = false,
+    recoveryReleaseAuditEpochNonce = false,
+    releaseAuditEpoch = null, releaseAuditNonce = null,
+    releaseAuditAttesters = null } = {}) {
   if (!Array.isArray(nodes) || nodes.length < 2 || nodes.length > 64 ||
       !Array.isArray(views) || views.length !== nodes.length ||
       !Array.isArray(checkpoints) || !checkpoints.length || checkpoints.length > 4 ||
@@ -426,6 +687,15 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
       !Array.isArray(healChurnIndices) ||
       healChurnIndices.some((i) => !Number.isSafeInteger(i) || i < 0 || i >= nodes.length))
     throw new Error('invalid protocol inputs');
+  if (releaseAuditAttesters !== null &&
+      !(releaseAuditAttesters instanceof Map))
+    throw new Error('invalid protocol inputs: attesters');
+  if (recoveryReleaseAuditEpochNonce &&
+      (!Number.isSafeInteger(releaseAuditEpoch) || releaseAuditEpoch < 0 ||
+       typeof releaseAuditNonce !== 'string' ||
+       !/^[0-9a-f]{32,64}$/.test(releaseAuditNonce) ||
+       releaseAuditNonce.length % 2 !== 0))
+    throw new Error('invalid protocol inputs: epoch/nonce');
   const parameters = validateWitnessGossipParameters(
     { n: nodes.length, fanout, rounds, ...config });
   if (!parameters.ok)
@@ -761,7 +1031,8 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
         const conflict = !wrongView && nodes[i].knowsConflict(cp);
         const record = (recoveryReleaseAudit || recoveryReleaseAuditChain ||
           recoveryReleaseAuditQuorumSign || recoveryReleaseAuditContextBind ||
-          recoveryReleaseAuditVerifiedAttest || recoveryReleaseAuditBundle) ? {
+          recoveryReleaseAuditVerifiedAttest || recoveryReleaseAuditBundle ||
+          recoveryReleaseAuditEpochNonce) ? {
           checkpoint: { size: cp.size,
             root: Buffer.from(cp.root).toString('base64') },
           witness: nodes[i].id, phase1Entries: entries.length -
@@ -813,7 +1084,7 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
   let releaseAuditAttestRefusals = 0;
   if (recoveryReleaseAuditChain || recoveryReleaseAuditQuorumSign ||
       recoveryReleaseAuditContextBind || recoveryReleaseAuditVerifiedAttest ||
-      recoveryReleaseAuditBundle) {
+      recoveryReleaseAuditBundle || recoveryReleaseAuditEpochNonce) {
     let prevHash = RELEASE_AUDIT_GENESIS;
     releaseAudit.forEach((record, seq) => {
       record.seq = seq; record.prevHash = prevHash;
@@ -821,26 +1092,35 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
       prevHash = record.hash;
     });
     releaseAuditHead = { count: releaseAudit.length, hash: prevHash };
-    if (recoveryReleaseAuditContextBind || recoveryReleaseAuditBundle) {
+    if (recoveryReleaseAuditContextBind || recoveryReleaseAuditBundle ||
+        recoveryReleaseAuditEpochNonce) {
       releaseAuditContext = { v: 1, n: nodes.length, k: config.k,
         operator: keyId(operatorKeyPair.publicKey),
         checkpoints: checkpoints.map((cp) => ({ size: cp.size,
-          root: Buffer.from(cp.root).toString('base64') })) };
+          root: Buffer.from(cp.root).toString('base64') })),
+        ...(recoveryReleaseAuditEpochNonce
+          ? { epoch: releaseAuditEpoch, nonce: releaseAuditNonce } : {}) };
       releaseAuditHead.contextHash =
         releaseAuditContextHash(releaseAuditContext);
     }
     if (recoveryReleaseAuditQuorumSign || recoveryReleaseAuditContextBind ||
-        recoveryReleaseAuditVerifiedAttest || recoveryReleaseAuditBundle) {
+        recoveryReleaseAuditVerifiedAttest || recoveryReleaseAuditBundle ||
+        recoveryReleaseAuditEpochNonce) {
       // Attesters are available opted-in witnesses (cosigners and
       // abstainers alike attest the transcript, not the checkpoint);
       // certificate-entry-only signing collapses in split views,
       // where honest witnesses abstain (measured, see docs).
       for (const node of nodes) {
         if (!node.optedIn || !node.available) continue;
-        if (recoveryReleaseAuditVerifiedAttest || recoveryReleaseAuditBundle) {
-          const att = attestReleaseAuditHead({ records: releaseAudit,
-            head: releaseAuditHead, context: releaseAuditContext,
-            cosigner: node.cosigner });
+        if (recoveryReleaseAuditVerifiedAttest || recoveryReleaseAuditBundle ||
+            recoveryReleaseAuditEpochNonce) {
+          const attester = releaseAuditAttesters?.get(node.id);
+          const att = attester
+            ? attester.attest({ records: releaseAudit,
+                head: releaseAuditHead, context: releaseAuditContext })
+            : attestReleaseAuditHead({ records: releaseAudit,
+                head: releaseAuditHead, context: releaseAuditContext,
+                cosigner: node.cosigner });
           if (att) releaseAuditHeadSignatures.push(att);
           else releaseAuditAttestRefusals++;
         } else releaseAuditHeadSignatures.push({ witness: node.id,

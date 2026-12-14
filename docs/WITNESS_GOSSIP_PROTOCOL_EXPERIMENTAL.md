@@ -1184,3 +1184,286 @@ Integrated opt-in `recoveryReleaseAuditBundle` +
 unchanged. Residual: bundle is evidence, not freshness; roster
 authenticity out of band; malicious-attester bound applies.
 Opt-in, in-memory; no network/persistence/policy claim.
+
+## Cycle: epoch/nonce-bound release audit context (thresholds fixed BEFORE running)
+
+Residual last cycles: context binds run parameters, not freshness --
+two identical-parameter runs share a context, so an old bundle
+replays as current. Candidate opt-in
+`recoveryReleaseAuditEpochNonce` + `releaseAuditEpoch` (safe integer
+>=0) + `releaseAuditNonce` (32-64 lowercase hex chars): implies
+context-bind; context carries epoch+nonce and
+`releaseAuditContextHash` binds them (legacy contexts without them
+hash exactly as before, old bundles still verify; epoch without
+nonce, nonce without epoch, or malformed values hash to null).
+Flag on with missing/malformed epoch/nonce throws (fail-closed, no
+silent unbound run). Decision logic unchanged; defaults unchanged
+(no epoch/nonce fields); witness opt-in. Regime as bundle cycle at
+31/18 (bound=10,target=28,floor=8,T=23, fanout=2, rounds=6,
+malicious=0.25 echo+withhold, partition 0.5, unavailable 0.30, heal
+churn 0.40, minPeers=11, sweep+early-stop) plus bundle+epoch/nonce,
+fresh seed, paired epoch-on vs epoch-off identical specs/seeds,
+40 single + 120 split. Pass iff: paired honest-quorum and
+conflicting-quorum counts exactly equal on vs off; bundle valid
+after JSON round-trip every trial (expected context incl.
+epoch/nonce); replay rejection exact every trial: expected context
+with epoch+1, and with a different nonce, each invalid; attest
+refusals 0 every trial; conflict<0.01, detection>=0.95; controls
+exact: (i) distinguishing pool=23=T: exactly 8 releases, honest 21,
+bundle valid, context epoch/nonce as supplied; (ii) tampered
+context epoch, tampered nonce, epoch-only context, nonce-only
+context, malformed nonce each invalid/null; flag on with missing
+or malformed epoch/nonce throws; (iii) epoch off: context has no
+epoch/nonce, bundle valid, releases unchanged. Residual
+pre-declared: binding is not freshness by itself -- the verifier
+must supply the expected epoch/nonce (or track monotonicity);
+operator can reuse a nonce across runs; malicious attesters count
+toward k. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: paired quorum on=off=1.000 (40 single),
+conflict on=off=0<0.01 (120 split), detection 1.000, bundle valid
+160/160, epoch+1 and different-nonce replay rejected 160/160, attest
+refusals 0; controls exact (distinguishing pool=23 exactly 8
+releases honest 21 epoch/nonce as supplied; tampered epoch/nonce,
+epoch-only, nonce-only, malformed nonce/epoch each invalid/null;
+flag-on missing/malformed throws; epoch off no epoch/nonce fields,
+bundle valid, releases unchanged; legacy context hash unchanged).
+Integrated opt-in `recoveryReleaseAuditEpochNonce` +
+`releaseAuditEpoch`/`releaseAuditNonce`; defaults unchanged.
+Residual: binding is not freshness -- verifier must supply expected
+epoch/nonce or track monotonicity; operator nonce reuse possible;
+malicious attesters count toward k. Opt-in, in-memory; no
+network/persistence/policy claim.
+
+## Cycle: monotonic freshness guard for audit bundles (thresholds fixed BEFORE running)
+
+Residual last cycle: epoch/nonce binding is not freshness -- a
+verifier who does not know the expected epoch/nonce accepts a
+replayed old bundle. Candidate exported opt-in
+`createReleaseAuditFreshnessGuard({maxNoncesPerEpoch=1024,
+maxOperators=64})` -> {verify(bundle,witnessPublicKeys,
+expectedContext?), snapshot()}: wraps `verifyReleaseAuditBundle`
+(state advances only on a fully valid bundle), requires epoch+nonce
+in context, tracks per operator the highest epoch seen and the
+nonces accepted at that epoch. Accepts epoch>highest (nonce set
+resets) or epoch==highest with an unseen nonce; rejects
+epoch<highest (`stale-epoch`), repeated nonce at the highest epoch
+(`replay-nonce`), unbound context (`epoch-nonce-required`), a full
+same-epoch nonce window (`nonce-window-full`, fail-closed forcing
+epoch advance), and operators beyond the cap
+(`operator-window-full`). Snapshot exposes counts only. Decision
+logic and defaults unchanged; witness opt-in. Regime as epoch cycle
+at 31/18, fresh seed, 30 single trials presented to one guard in
+strictly increasing epoch order, each immediately replayed once and
+(for t>0) the previous bundle re-presented as stale. Pass iff:
+fresh acceptance 30/30; replay rejection 30/30 with
+`replay-nonce`; stale rejection 29/29 with `stale-epoch`; honest
+quorum rate >=0.90; attest refusals 0; controls exact:
+(i) distinguishing bundle accepted fresh, replay rejected, older
+epoch rejected, newer epoch same nonce accepted (window reset);
+(ii) tampered bundle at epoch 99 rejected and does not advance
+state (genuine next epoch still accepted); unbound (no epoch)
+bundle rejected `epoch-nonce-required`; (iii) maxNoncesPerEpoch=2:
+third distinct nonce at same epoch rejected `nonce-window-full`,
+epoch+1 then accepted; maxOperators=1 second operator rejected.
+Residual pre-declared: guard state is in-memory (restart forgets;
+persistence is the caller's), first-seen epoch is trusted (no
+wall-clock), a fresh guard accepts an old bundle once. Verdict only
+after measurement.
+Verdict: **PASS** pre-fixed: fresh acceptance 30/30 (epochs
+100..129 in sequence), replay rejection 30/30 `replay-nonce`, stale
+rejection 29/29 `stale-epoch`, quorum 1.000>=0.90, attest refusals
+0; controls exact (distinguishing fresh/replay/stale/newer-epoch-
+same-nonce; tampered epoch-99 bundle rejected without advancing
+state, genuine epoch 8 then accepted; unbound rejected
+`epoch-nonce-required`; maxNoncesPerEpoch=2 third nonce
+`nonce-window-full` then epoch+1 accepted; maxOperators=1 second
+operator `operator-window-full`). Integrated opt-in
+`createReleaseAuditFreshnessGuard`; defaults unchanged. Residual:
+guard state in-memory (restart forgets), first-seen epoch trusted,
+fresh guard accepts an old bundle once. Opt-in, in-memory; no
+network/persistence/policy claim.
+
+## Cycle: anti-rollback release audit attester (thresholds fixed BEFORE running)
+
+Residual last cycles: freshness is verifier-side only -- honest
+witnesses will still attest a stale-epoch run, and two different
+heads under the same epoch+nonce (operator equivocation within an
+epoch) both collect honest signatures. Candidate exported opt-in
+`createReleaseAuditAttester(cosigner,{requireEpochNonce=true})` ->
+{attest({records,head,context}), snapshot()}: wraps
+`attestReleaseAuditHead` (state advances only on a signature it
+actually issues), refuses unbound context when required, refuses
+epoch below the highest attested epoch, refuses a different head
+hash under an already-attested epoch+nonce, allows idempotent
+re-attestation of the same head, same-epoch different-nonce runs,
+and epoch advance (per-epoch map resets, capped fail-closed).
+In-run integration: optional `releaseAuditAttesters` Map
+(witnessId -> attester); listed witnesses attest through it,
+refusals counted in `releaseAuditAttestRefusals` as before.
+Defaults unchanged (no attesters = prior path); witness opt-in.
+Regime as epoch cycle at 31/18, fresh seed, 20 sequences reusing
+one attester set for all honest witnesses across three runs with
+identical randomized specs: epoch 7, then stale epoch 6, then
+epoch 8. Pass iff: epoch-7 bundle valid 20/20; stale epoch-6
+bundle invalid with `head-quorum` 20/20 (honest signatures withheld,
+only malicious remain, below k=18 under the bound) and attest
+refusals >0 every stale run; epoch-8 bundle valid 20/20; honest
+quorum rate >=0.90 in epoch-7 runs; controls exact:
+(i) distinguishing epoch 7 with attesters: 8 releases, bundle
+valid, refusals 0; stale epoch 6 rerun: refusals exactly 21
+(all honest), signatures exactly 10 (malicious), bundle invalid
+`head-quorum`; (ii) unit attester: same head re-attest signs,
+different head same epoch+nonce null, lower epoch null, unbound
+context null (requireEpochNonce default), legacy context signs
+with requireEpochNonce:false; (iii) no attesters: releases and
+bundle unchanged. Residual pre-declared: attester state in-memory
+(restart forgets; persistence is the caller's, same class as
+cosigner anti-rollback state), malicious attesters sign anything
+(bound assumption), first-seen epoch trusted. Verdict only after
+measurement.
+Verdict: **PASS** pre-fixed: epoch-7 bundle valid 20/20, stale
+epoch-6 bundle invalid `head-quorum` 20/20 (mean honest refusals
+22.95/run, only malicious signatures remain below k=18), epoch-8
+bundle valid 20/20, quorum 1.000>=0.90; controls exact
+(distinguishing epoch 7: 8 releases bundle valid refusals 0; stale
+epoch 6: refusals exactly 21, signatures exactly 10, invalid
+`head-quorum`; unit: same-head re-attest signs, different head same
+epoch+nonce null, lower epoch null, unbound null by default, legacy
+signs with requireEpochNonce:false; no attesters unchanged).
+Integrated opt-in `createReleaseAuditAttester` +
+`releaseAuditAttesters`; defaults unchanged. Residual: attester
+state in-memory (restart forgets), malicious attesters sign
+anything (bound), first-seen epoch trusted. Opt-in, in-memory; no
+network/persistence/policy claim.
+
+## Cycle: persistent freshness guard state (thresholds fixed BEFORE running)
+
+Residual last cycles: guard state is in-memory -- a verifier restart
+forgets accepted epoch/nonces, so a replayed bundle is accepted once
+again. Candidate opt-in: `createReleaseAuditFreshnessGuard({state,
+stateSigner})` + `guard.exportState()`: JSON-safe versioned state
+`{v:1,kind,operators:[{operator,epoch,nonces}]}` (sorted,
+deterministic); restore validates strictly (shape, caps
+maxOperators/maxNoncesPerEpoch, duplicate operators/nonces, epoch and
+nonce formats) and throws on any malformed state instead of silently
+starting fresh (fail-closed). With `stateSigner` (ed25519 keypair)
+export is signed over the canonical state and restore requires a
+valid signature from that signer; unsigned state is rejected when a
+signer is configured, signed state is rejected without one. Defaults
+unchanged (no state = prior in-memory guard); witness opt-in. Regime
+31/18 as epoch cycle, fresh seed, 20 randomized specs: bundles at
+epochs 7, 6, 8; guard accepts 7, exports, a NEW guard restores from
+the JSON round-tripped state (simulated restart), then replays 7,
+presents stale 6, then 8. Pass iff: epoch-7 fresh 20/20; after
+restore replay rejected `replay-nonce` 20/20; stale rejected
+`stale-epoch` 20/20; epoch-8 fresh 20/20; honest quorum >=0.90;
+controls exact: (i) distinguishing bundle accepted, export/restore,
+replay rejected, snapshot preserved; (ii) malformed states throw
+(wrong kind/version, duplicate operator, duplicate nonce, bad nonce,
+negative epoch, over-cap operators/nonces, non-array); (iii) signed
+export restores with signer, tampered signed state throws, unsigned
+state throws when signer configured, signed state throws without
+signer; (iv) empty-state export restores to empty guard. Residual
+pre-declared: unsigned state is only as trustworthy as caller
+storage; a signed OLD state can still replace a newer one after
+restart (rollback to a validly signed snapshot -- needs an external
+epoch checkpoint/anchor, not claimed); first-seen epoch still
+trusted. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: epoch-7 fresh 20/20 (valid bundle, so
+k=18 head quorum met), after JSON export/restore replay rejected
+`replay-nonce` 20/20, stale rejected `stale-epoch` 20/20, epoch-8
+fresh 20/20; controls exact (snapshot preserved across restore,
+empty round-trip; malformed/duplicate/bad-format/over-cap states all
+throw; signed restore ok, tampered/unsigned-with-signer/
+signed-without-signer/wrong-signer all throw). Integrated opt-in
+`exportState` + `{state,stateSigner}` on the freshness guard;
+defaults unchanged. Residual: unsigned state trusts caller storage;
+older validly signed snapshot rollback undetected without external
+epoch checkpoint; first-seen epoch trusted. Opt-in; no
+network/policy claim.
+
+## Cycle: persistent anti-rollback attester state (thresholds fixed BEFORE running)
+
+Residual: attester state is in-memory -- a witness restart forgets
+the highest attested epoch and epoch+nonce->head bindings, so it
+will attest a stale epoch or an equivocating head again. Candidate
+opt-in: `createReleaseAuditAttester(cosigner,{state})` +
+`attester.exportState()`: JSON-safe `{v:1,kind,witness,epoch,
+heads:[[nonce,headHash]]}` (sorted) always signed by the cosigner
+key over the canonical state; restore verifies witness id matches
+the cosigner, signature verifies, shapes/caps/duplicates strict,
+and throws on any malformed/tampered/foreign state instead of
+starting fresh. Defaults unchanged; witness opt-in. Regime 31/18,
+fresh seed, 20 randomized specs reusing honest attesters: epoch 7
+run, export every honest attester, restore into NEW attesters
+(simulated witness restart), stale epoch 6, then epoch 8. Pass iff:
+epoch-7 bundle valid 20/20; stale epoch-6 bundle invalid
+`head-quorum` 20/20 with refusals >0 every stale run; epoch-8 bundle
+valid 20/20; honest quorum >=0.90 epoch-7; controls exact:
+(i) distinguishing epoch 7 valid refusals 0, restart, stale epoch 6
+refusals exactly 21 signatures exactly 10 invalid `head-quorum`,
+epoch 8 valid; (ii) unit: restored attester refuses different head
+same epoch+nonce and lower epoch, idempotent same head signs,
+snapshot preserved, empty state round-trips; (iii) tampered state,
+foreign-witness state, bad nonce/hash, duplicate nonce, over-cap
+heads, epoch-null-with-heads all throw. Residual pre-declared:
+replacing state with an older validly signed snapshot after restart
+is undetected without an external epoch checkpoint; malicious
+attesters sign anything (bound); first-seen epoch trusted. Verdict
+only after measurement.
+Verdict: **PASS** pre-fixed: epoch-7 bundle valid 20/20 quorum
+1.000>=0.90, after export/restore restart stale epoch-6 bundle
+invalid `head-quorum` 20/20 (mean honest refusals 22.7/run),
+epoch-8 valid 20/20; controls exact (distinguishing restart: stale
+refusals exactly 21, signatures exactly 10; unit equivocation/stale
+refused, idempotent, empty round-trip; tampered/foreign/malformed/
+duplicate/over-cap states all throw). Integrated opt-in
+`exportState` + `{state}` on the attester, always cosigner-signed;
+defaults unchanged. Residual: older validly signed snapshot rollback
+undetected without external epoch checkpoint; malicious attesters
+sign anything (bound); first-seen epoch trusted. Opt-in; no
+network/policy claim.
+
+## Cycle: monotonic state merge / epoch checkpoint import (thresholds fixed BEFORE running)
+
+Residual last cycles: persistence is restore-at-construction only --
+importing a checkpoint into a live guard/attester (e.g. syncing a
+newer state file, or an attacker replaying an older signed snapshot
+at a running process) has no safe path; naive replace would roll
+back the epoch window. Candidate opt-in: `guard.importState(state)`
+and `attester.importState(state)`: same strict/signed validation as
+restore, then monotonic merge -- per operator (guard) / overall
+(attester) the higher epoch wins wholesale, equal epoch unions
+nonces/heads, lower epoch is ignored (never rolls back). Merge is
+atomic: cap overflow (operators/nonces/heads) or, for the attester,
+same nonce bound to a different head hash throws and leaves live
+state byte-identical. Returns the post-merge snapshot. Defaults
+unchanged; witness opt-in. Pass iff: (i) randomized guard merge
+invariant 200/200 (seeded): merged epoch per operator = max of the
+two, nonces = union at equal epoch else the higher epoch's set,
+epoch never decreases; (ii) controls exact at 31/18 distinguishing:
+live guard at epoch 8 importing epoch-7 state still rejects epoch-8
+replay `replay-nonce` and epoch-7 `stale-epoch`; two same-epoch
+guards with different nonces merge and both replays then reject;
+live attester at epoch 8 importing signed epoch-7 state still
+refuses epoch-7 attestation; same-epoch attesters with different
+nonces merge (snapshot attested=2, equivocation on either nonce
+refused); conflicting-head merge throws with export unchanged;
+over-cap merge throws with export unchanged (guard and attester);
+tampered import throws. Residual pre-declared: merge cannot help a
+cold restart handed only an old snapshot (still needs external
+epoch anchor); unsigned guard state trusts caller storage unless
+stateSigner set. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized guard merge invariant
+200/200 (epoch=max, union at equal epoch, never decreases);
+controls exact (live guard epoch 8 + epoch-7 import: replay
+`replay-nonce`, stale `stale-epoch`; same-epoch union both replays
+rejected; higher-epoch import advances; live attester epoch 8 +
+signed epoch-7 import still refuses epoch 7; same-epoch attester
+union attested=2 with equivocation refused; conflicting-head and
+over-cap merges throw with export byte-identical, guard and
+attester; tampered import throws). Integrated opt-in
+`importState` on guard and attester; defaults unchanged. Residual:
+cold restart with only an old snapshot still needs an external epoch
+anchor; unsigned guard state trusts caller storage unless
+stateSigner set. Opt-in; no network/policy claim.
