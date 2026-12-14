@@ -46,13 +46,41 @@ function assertBoundedEnvelopeValue(value, depth = 0, budget = { nodes: 0, chars
   }
 }
 
-function validateEnvelope(envelope, now, maxTtlMs) {
+const DUAL_ENVELOPE_FIELDS = ['senderMlDsaPublicKeyPem', 'senderMlDsaKeyId', 'mlDsaSignature'];
+function validateDualEnvelopeFields(envelope, dualEnvelopePolicy) {
+  const present = DUAL_ENVELOPE_FIELDS.filter(field => Object.hasOwn(envelope, field));
+  if (dualEnvelopePolicy === 'forbid' && present.length > 0) {
+    throw new TypeError('dual-signature envelope fields are forbidden by inbox policy');
+  }
+  if (dualEnvelopePolicy !== 'require') return;
+  // Shape only: the inbox is an opaque store and never verifies
+  // signatures, but a require-policy queue must not silently hold
+  // plain/partial/malformed dual envelopes a downgrade could hide in.
+  if (present.length !== DUAL_ENVELOPE_FIELDS.length) {
+    throw new TypeError('dual-signature envelope required by inbox policy');
+  }
+  nonEmpty(envelope.senderMlDsaPublicKeyPem, 'envelope.senderMlDsaPublicKeyPem', 4096);
+  if (!/^[a-f0-9]{64}$/.test(envelope.senderMlDsaKeyId ?? '')) {
+    throw new TypeError('envelope.senderMlDsaKeyId must be a SHA-256 hex digest');
+  }
+  const signature = typeof envelope.mlDsaSignature === 'string' &&
+    envelope.mlDsaSignature.length <= 4420
+    ? Buffer.from(envelope.mlDsaSignature, 'base64') : null;
+  if (!signature || signature.length !== 3309 ||
+      signature.toString('base64') !== envelope.mlDsaSignature) {
+    throw new TypeError('envelope.mlDsaSignature must be a canonical ML-DSA-65 signature');
+  }
+}
+function validateEnvelope(envelope, now, maxTtlMs, dualEnvelopePolicy = 'any') {
   // A non-finite/fractional clock makes every window comparison below false,
   // which would wave any envelope through and persist a queuedAt the load
   // schema rejects forever. Fail closed on the clock itself.
   if (!Number.isSafeInteger(now) || now < 0) throw new TypeError('Invalid inbox clock timestamp');
   if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) throw new TypeError('envelope must be an object');
-  if (envelope.version !== 1) throw new TypeError('unsupported envelope version');
+  // Version 2 is the hybrid-KEM envelope: opaque here, signature/KEM
+  // verification is the caller's (node) job before enqueue.
+  if (envelope.version !== 1 && envelope.version !== 2) throw new TypeError('unsupported envelope version');
+  validateDualEnvelopeFields(envelope, dualEnvelopePolicy);
   nonEmpty(envelope.id, 'envelope.id');
   nonEmpty(envelope.senderId, 'envelope.senderId');
   nonEmpty(envelope.recipientId, 'envelope.recipientId');
@@ -86,10 +114,12 @@ export class SocialMessageInbox {
   #envelopeKeys = new Set();
 
   constructor(options = {}) {
-    const known = ['filePath', 'now', 'ttlMs', 'maxMessages', 'maxPerRecipient', 'maxBytes'];
+    const known = ['filePath', 'now', 'ttlMs', 'maxMessages', 'maxPerRecipient', 'maxBytes', 'dualEnvelopePolicy'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
         Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown social message inbox option');
-    const { filePath, now = () => Date.now(), ttlMs = DEFAULT_TTL_MS, maxMessages = 10_000, maxPerRecipient = 500, maxBytes = 64 * 1024 * 1024 } = options;
+    const { filePath, now = () => Date.now(), ttlMs = DEFAULT_TTL_MS, maxMessages = 10_000, maxPerRecipient = 500, maxBytes = 64 * 1024 * 1024, dualEnvelopePolicy = 'any' } = options;
+    if (!['any', 'require', 'forbid'].includes(dualEnvelopePolicy)) throw new TypeError("dualEnvelopePolicy must be 'any', 'require' or 'forbid'");
+    this.dualEnvelopePolicy = dualEnvelopePolicy;
     if (typeof filePath !== 'string' || filePath.length === 0) throw new TypeError('filePath is required');
     if (typeof now !== 'function' || !Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 90 * 24 * 60 * 60 * 1000 || !Number.isSafeInteger(maxMessages) || maxMessages < 1 || maxMessages > 1_000_000 || !Number.isSafeInteger(maxPerRecipient) || maxPerRecipient < 1 || maxPerRecipient > 1_000_000 || !Number.isSafeInteger(maxBytes) || maxBytes < MAX_ENVELOPE_BYTES || maxBytes > 1024 * 1024 * 1024) throw new RangeError('invalid inbox limits');
     this.filePath = resolve(filePath);
@@ -119,7 +149,7 @@ export class SocialMessageInbox {
       }
       this.#records = parsed.records.filter(record => record.queuedAt >= now - this.ttlMs && Number.isSafeInteger(record.envelope?.createdAt) && record.envelope.createdAt >= now - this.ttlMs);
       for (const record of this.#records) {
-        validateEnvelope(record.envelope, now, this.ttlMs);
+        validateEnvelope(record.envelope, now, this.ttlMs, this.dualEnvelopePolicy);
         if (this.#recordBytes.has(record.queueId) || this.#envelopeKeys.has(`${record.envelope.senderId}\0${record.envelope.id}`)) {
           throw new Error('duplicate inbox record');
         }
@@ -138,7 +168,7 @@ export class SocialMessageInbox {
     // One validated sample for both the window check and queuedAt, so the
     // persisted record always mirrors the load schema (safe integer >= 0).
     const queuedAt = this.#nowMs();
-    validateEnvelope(envelope, queuedAt, this.ttlMs);
+    validateEnvelope(envelope, queuedAt, this.ttlMs, this.dualEnvelopePolicy);
     return this.#mutate(() => {
       if (this.#envelopeKeys.has(`${envelope.senderId}\0${envelope.id}`)) {
         const duplicate = this.#records.find(r => r.envelope.senderId === envelope.senderId && r.envelope.id === envelope.id);

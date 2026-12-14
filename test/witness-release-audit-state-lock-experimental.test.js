@@ -1366,3 +1366,586 @@ test('experiment: randomized wait-for-journal-clear invariant 100', () => {
     JSON.stringify({ invariantOk: ok, trials: T, modes }));
   assert.equal(ok, T);
 });
+
+// --- Cycle 16: read-only journal inspection ---
+import { unlinkSync } from 'node:fs';
+import { inspectReleaseAuditStateJournal }
+  from '../src/witness-release-audit-state-file-experimental.js';
+
+test('controls: journal inspection absent/no-expected/corrupt', () => {
+  const d = dir(), jp = join(d, 'tx.journal');
+  const absent = inspectReleaseAuditStateJournal(jp);
+  assert.deepEqual({ present: absent.present, txid: absent.txid,
+    entries: [...absent.entries], counts: { ...absent.counts },
+    recoverable: absent.recoverable },
+    { present: false, txid: null, entries: [],
+      counts: { applied: 0, pending: 0, divergent: 0 },
+      recoverable: false });
+  assert.ok(Object.isFrozen(absent) && Object.isFrozen(absent.counts));
+  // No-expected advanced elsewhere -> pending; absent-file expected
+  // null -> pending; absent-file expected checksum -> divergent.
+  const p1 = join(d, 'a.json'), p2 = join(d, 'b.json'),
+    p3 = join(d, 'c.json');
+  const s1 = createReleaseAuditStateFileStore(p1, { lock: LOCK });
+  s1.save(stateOf(1));
+  const s3 = createReleaseAuditStateFileStore(p3, { lock: LOCK });
+  s3.save(stateOf(3));
+  prepareReleaseAuditStateJournal([
+    { path: p1, state: stateOf(10) }, // no expected
+    { path: p2, state: stateOf(11), expectedChecksum: null },
+    { path: p3, state: stateOf(12),
+      expectedChecksum: s3.checksum() }],
+    { journalPath: jp, lock: LOCK });
+  createReleaseAuditStateFileStore(p1).save(stateOf(99));
+  const before = [jp, p1, p3].map((p) => readFileSync(p));
+  const listing = readdirSync(d).sort();
+  let r = inspectReleaseAuditStateJournal(jp);
+  assert.deepEqual(r.entries.map((e) => e.status),
+    ['pending', 'pending', 'pending']);
+  assert.equal(r.recoverable, true);
+  assert.deepEqual([jp, p1, p3].map((p) => readFileSync(p)), before);
+  assert.deepEqual(readdirSync(d).sort(), listing); // no lock/tmp
+  assert.ok(r.entries.every((e) => Object.isFrozen(e) &&
+    !('state' in e) && e.kind === stateOf(0).kind));
+  // Divergent: p3 moves off expected (not to target).
+  createReleaseAuditStateFileStore(p3).save(stateOf(77));
+  r = inspectReleaseAuditStateJournal(jp);
+  assert.deepEqual(r.entries.map((e) => e.status),
+    ['pending', 'pending', 'divergent']);
+  assert.deepEqual({ ...r.counts },
+    { applied: 0, pending: 2, divergent: 1 });
+  assert.equal(r.recoverable, false);
+  // Absent file whose expected was a checksum -> divergent.
+  unlinkSync(p3);
+  r = inspectReleaseAuditStateJournal(jp);
+  assert.equal(r.entries[2].status, 'divergent');
+  assert.equal(r.entries[2].currentChecksum, null);
+  createReleaseAuditStateFileStore(p3).save(stateOf(77));
+  // Corrupt state -> CORRUPT, not divergent; bytes unchanged.
+  writeFileSync(p1, '{"torn"');
+  const torn = readFileSync(p1), jBefore = readFileSync(jp);
+  assert.throws(() => inspectReleaseAuditStateJournal(jp),
+    (e) => e?.code === 'ZION_WITNESS_STATE_CORRUPT');
+  assert.deepEqual(readFileSync(p1), torn);
+  assert.deepEqual(readFileSync(jp), jBefore);
+  writeFileSync(jp, '{"torn"');
+  assert.throws(() => inspectReleaseAuditStateJournal(jp),
+    (e) => e?.code === 'ZION_WITNESS_STATE_CORRUPT');
+  for (const bad of [[42], [''], [jp, { maxBytes: 10 }],
+      [jp, { maxBytes: 'x' }]])
+    assert.throws(() => inspectReleaseAuditStateJournal(...bad),
+      TypeError);
+});
+
+// EXPERIMENT -- thresholds pre-fixed in docs (committed before running).
+test('experiment: randomized journal inspection invariant 100', () => {
+  let s = 20281438 >>> 0;
+  const rand = () => (s = (s * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+  let ok = 0; const seen = { applied: 0, pending: 0, divergent: 0 };
+  const T = 100;
+  for (let t = 0; t < T; t++) {
+    const d = dir(), jp = join(d, 'tx.journal');
+    const n = 2 + Math.floor(rand() * 3); // 2..4 files
+    const base = Math.floor(rand() * 40);
+    const paths = Array.from({ length: n }, (_, i) =>
+      join(d, `s${i}.json`));
+    const stores = paths.map((p) =>
+      createReleaseAuditStateFileStore(p, { lock: LOCK }));
+    stores.forEach((st, i) => st.save(stateOf(base + i)));
+    const prepared = prepareReleaseAuditStateJournal(
+      paths.map((p, i) => ({ path: p, state: stateOf(base + 10 + i),
+        expectedChecksum: stores[i].checksum() })),
+      { journalPath: jp, lock: LOCK });
+    const want = paths.map(() =>
+      ['applied', 'pending', 'divergent'][Math.floor(rand() * 3)]);
+    const curChecksum = paths.map((p, i) => {
+      if (want[i] === 'applied') {
+        const st = createReleaseAuditStateFileStore(p);
+        st.save(stateOf(base + 10 + i)); return st.checksum();
+      }
+      if (want[i] === 'divergent') {
+        const st = createReleaseAuditStateFileStore(p);
+        st.save(stateOf(base + 90 + i)); return st.checksum();
+      }
+      return stores[i].checksum();
+    });
+    want.forEach((w) => seen[w]++);
+    const counts = { applied: 0, pending: 0, divergent: 0 };
+    want.forEach((w) => counts[w]++);
+    const bytesBefore = [jp, ...paths].map((p) => readFileSync(p));
+    const listing = readdirSync(d).sort();
+    const r = inspectReleaseAuditStateJournal(jp);
+    const bytesAfter = [jp, ...paths].map((p) => readFileSync(p));
+    let prediction = false;
+    if (counts.divergent === 0) {
+      const rec = recoverReleaseAuditStateJournal(jp, { lock: LOCK });
+      prediction = rec.recovered && rec.txid === prepared.txid &&
+        rec.applied === counts.pending &&
+        rec.alreadyApplied === counts.applied && !existsSync(jp);
+    } else {
+      try { recoverReleaseAuditStateJournal(jp, { lock: LOCK }); }
+      catch (e) {
+        prediction = e?.code === 'ZION_WITNESS_STATE_CONFLICT' &&
+          existsSync(jp);
+      }
+    }
+    if (r.present && r.txid === prepared.txid &&
+        r.recoverable === (counts.divergent === 0) &&
+        JSON.stringify(r.counts) === JSON.stringify(counts) &&
+        r.entries.every((e, i) => e.status === want[i] &&
+          e.currentChecksum === curChecksum[i] &&
+          e.expectedChecksum === stores[i].checksum() &&
+          e.newChecksum === prepared.entries[i].checksum) &&
+        bytesBefore.every((b, i) => b.equals(bytesAfter[i])) &&
+        JSON.stringify(readdirSync(d).sort()) ===
+          JSON.stringify(counts.divergent === 0
+            ? listing.filter((x) => x !== 'tx.journal') : listing) &&
+        prediction) ok++;
+  }
+  console.log('witness-release-audit-state-journal-inspect',
+    JSON.stringify({ invariantOk: ok, trials: T, seen }));
+  assert.equal(ok, T);
+});
+
+// --- Cycle 17: txid-guarded journal recovery ---
+test('controls: txid-guarded recovery mismatch/absent/corrupt', () => {
+  const d = dir(), jp = join(d, 'tx.journal');
+  const paths = ['a.json', 'b.json'].map((n) => join(d, n));
+  const stores = paths.map((p) =>
+    createReleaseAuditStateFileStore(p, { lock: LOCK }));
+  stores.forEach((st, i) => st.save(stateOf(i + 1)));
+  const prepared = prepareReleaseAuditStateJournal(
+    paths.map((p, i) => ({ path: p, state: stateOf(10 + i),
+      expectedChecksum: stores[i].checksum() })),
+    { journalPath: jp, lock: LOCK });
+  const inspected = inspectReleaseAuditStateJournal(jp);
+  assert.equal(inspected.txid, prepared.txid);
+  const wrong = '0'.repeat(32) === prepared.txid
+    ? '1'.repeat(32) : '0'.repeat(32);
+  const before = [jp, ...paths].map((p) => readFileSync(p));
+  assert.throws(() => recoverReleaseAuditStateJournal(jp,
+    { lock: LOCK, expectedTxid: wrong }),
+    (e) => e?.code === 'ZION_WITNESS_STATE_JOURNAL_TXID_MISMATCH' &&
+      e.expectedTxid === wrong && e.actualTxid === prepared.txid);
+  assert.deepEqual([jp, ...paths].map((p) => readFileSync(p)), before);
+  for (const bad of ['xyz', '0'.repeat(31), 42, 'A'.repeat(32)])
+    assert.throws(() => recoverReleaseAuditStateJournal(jp,
+      { expectedTxid: bad }), TypeError);
+  assert.deepEqual([jp, ...paths].map((p) => readFileSync(p)), before);
+  const rec = recoverReleaseAuditStateJournal(jp,
+    { lock: LOCK, expectedTxid: inspected.txid });
+  assert.deepEqual({ recovered: rec.recovered, applied: rec.applied,
+    alreadyApplied: rec.alreadyApplied },
+    { recovered: true, applied: 2, alreadyApplied: 0 });
+  // Absent + expectedTxid: idempotent, not an error.
+  assert.equal(recoverReleaseAuditStateJournal(jp,
+    { lock: LOCK, expectedTxid: inspected.txid }).recovered, false);
+  // Corrupt + expectedTxid -> CORRUPT, not mismatch.
+  writeFileSync(jp, '{"torn"');
+  assert.throws(() => recoverReleaseAuditStateJournal(jp,
+    { expectedTxid: inspected.txid }),
+    (e) => e?.code === 'ZION_WITNESS_STATE_CORRUPT');
+});
+
+// EXPERIMENT -- thresholds pre-fixed in docs (committed before running).
+test('experiment: randomized txid-guarded recovery invariant 100', () => {
+  let s = 20281439 >>> 0;
+  const rand = () => (s = (s * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+  let ok = 0; const modes = [0, 0, 0]; const T = 100;
+  for (let t = 0; t < T; t++) {
+    const d = dir(), jp = join(d, 'tx.journal');
+    const n = 2 + Math.floor(rand() * 3); // 2..4 files
+    const mode = Math.floor(rand() * 3); modes[mode]++;
+    const base = Math.floor(rand() * 40);
+    const prefix = Math.floor(rand() * (n + 1));
+    const paths = Array.from({ length: n }, (_, i) =>
+      join(d, `s${i}.json`));
+    const stores = paths.map((p) =>
+      createReleaseAuditStateFileStore(p, { lock: LOCK }));
+    stores.forEach((st, i) => st.save(stateOf(base + i)));
+    const prepared = prepareReleaseAuditStateJournal(
+      paths.map((p, i) => ({ path: p, state: stateOf(base + 10 + i),
+        expectedChecksum: stores[i].checksum() })),
+      { journalPath: jp, lock: LOCK });
+    for (let i = 0; i < prefix; i++)
+      createReleaseAuditStateFileStore(paths[i])
+        .save(stateOf(base + 10 + i));
+    const atTarget = () => paths.every((p, i) =>
+      createReleaseAuditStateFileStore(p)
+        .load().operators[0].epoch === base + 10 + i);
+    if (mode === 0) { // correct txid recovers exact
+      const rec = recoverReleaseAuditStateJournal(jp,
+        { lock: LOCK, expectedTxid: prepared.txid });
+      if (rec.recovered && rec.applied === n - prefix &&
+          rec.alreadyApplied === prefix && !existsSync(jp) &&
+          atTarget()) ok++;
+    } else if (mode === 1) { // wrong txid: mismatch, bytes intact
+      const wrong = prepared.txid.startsWith('0')
+        ? '1' + prepared.txid.slice(1)
+        : '0' + prepared.txid.slice(1);
+      const before = [jp, ...paths].map((p) => readFileSync(p));
+      let mismatch = false;
+      try { recoverReleaseAuditStateJournal(jp,
+        { lock: LOCK, expectedTxid: wrong }); }
+      catch (e) { mismatch =
+        e?.code === 'ZION_WITNESS_STATE_JOURNAL_TXID_MISMATCH' &&
+        e.actualTxid === prepared.txid; }
+      const intact = before.every((b, i) =>
+        b.equals(readFileSync([jp, ...paths][i])));
+      const rec = recoverReleaseAuditStateJournal(jp,
+        { lock: LOCK, expectedTxid: prepared.txid });
+      if (mismatch && intact && rec.applied === n - prefix &&
+          rec.alreadyApplied === prefix && atTarget()) ok++;
+    } else { // swapped journal: old txid refused, new tx untouched
+      recoverReleaseAuditStateJournal(jp, { lock: LOCK });
+      const stores2 = paths.map((p) =>
+        createReleaseAuditStateFileStore(p, { lock: LOCK }));
+      stores2.forEach((st) => st.load());
+      const prepared2 = prepareReleaseAuditStateJournal(
+        paths.map((p, i) => ({ path: p,
+          state: stateOf(base + 20 + i),
+          expectedChecksum: stores2[i].checksum() })),
+        { journalPath: jp, lock: LOCK });
+      let mismatch = false;
+      try { recoverReleaseAuditStateJournal(jp,
+        { lock: LOCK, expectedTxid: prepared.txid }); }
+      catch (e) { mismatch =
+        e?.code === 'ZION_WITNESS_STATE_JOURNAL_TXID_MISMATCH' &&
+        e.actualTxid === prepared2.txid; }
+      if (mismatch && existsSync(jp) && atTarget() &&
+          inspectReleaseAuditStateJournal(jp).txid ===
+            prepared2.txid) ok++;
+    }
+  }
+  console.log('witness-release-audit-state-journal-txid-guard',
+    JSON.stringify({ invariantOk: ok, trials: T, modes }));
+  assert.equal(ok, T);
+});
+
+// --- Cycle 18: wait-for-journal-clear stop-on-divergent ---
+test('controls: stop-on-divergent pending child, corrupt, invalid',
+  async () => {
+    const d = dir(), jp = join(d, 'tx.journal');
+    const paths = ['a.json', 'b.json'].map((n) => join(d, n));
+    const stores = paths.map((p) =>
+      createReleaseAuditStateFileStore(p, { lock: LOCK }));
+    stores.forEach((st, i) => st.save(stateOf(i + 1)));
+    const prepared = prepareReleaseAuditStateJournal(
+      paths.map((p, i) => ({ path: p, state: stateOf(10 + i),
+        expectedChecksum: stores[i].checksum() })),
+      { journalPath: jp, lock: LOCK });
+    const manifest = prepared.entries.map((e) =>
+      ({ path: e.path, checksum: e.checksum }));
+    assert.throws(() => waitForReleaseAuditStateJournalClear(jp,
+      { manifest, stopOnDivergent: 'yes' }), TypeError);
+    // Pending-only + stop: child recovers ~300ms, no early stop.
+    const mod = pathToFileURL(join(process.cwd(),
+      'src/witness-release-audit-state-file-experimental.js')).href;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { recoverReleaseAuditStateJournal }
+        from ${JSON.stringify(mod)};
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+      recoverReleaseAuditStateJournal(process.argv[1],
+        { lock: { timeoutMs: 10000 } });`, jp], { stdio: 'ignore' });
+    const t0 = Date.now();
+    let r = waitForReleaseAuditStateJournalClear(jp,
+      { manifest, timeoutMs: 10000, intervalMs: 25,
+        stopOnDivergent: true });
+    assert.equal(r.ready, true);
+    assert.equal(r.stoppedOnDivergent, false);
+    assert.equal(r.inspection.present, false);
+    assert.ok(Date.now() - t0 >= 250, 'pending must not early-stop');
+    await new Promise((res) => child.on('close', res));
+    // Corrupt journal-entry state + stop -> CORRUPT.
+    const stores2 = paths.map((p) =>
+      createReleaseAuditStateFileStore(p, { lock: LOCK }));
+    stores2.forEach((st) => st.load());
+    prepareReleaseAuditStateJournal(
+      paths.map((p, i) => ({ path: p, state: stateOf(20 + i),
+        expectedChecksum: stores2[i].checksum() })),
+      { journalPath: jp, lock: LOCK });
+    writeFileSync(paths[0], '{"torn"');
+    assert.throws(() => waitForReleaseAuditStateJournalClear(jp,
+      { timeoutMs: 1000, intervalMs: 5, stopOnDivergent: true }),
+      (e) => e?.code === 'ZION_WITNESS_STATE_CORRUPT');
+  });
+
+// EXPERIMENT -- thresholds pre-fixed in docs (committed before running).
+test('experiment: randomized stop-on-divergent invariant 100', () => {
+  let s = 20281440 >>> 0;
+  const rand = () => (s = (s * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+  let ok = 0; const modes = [0, 0, 0, 0]; const T = 100;
+  for (let t = 0; t < T; t++) {
+    const d = dir(), jp = join(d, 'tx.journal');
+    const n = 2 + Math.floor(rand() * 3); // 2..4 files
+    const mode = Math.floor(rand() * 4); modes[mode]++;
+    const base = Math.floor(rand() * 40);
+    const paths = Array.from({ length: n }, (_, i) =>
+      join(d, `s${i}.json`));
+    const stores = paths.map((p) =>
+      createReleaseAuditStateFileStore(p, { lock: LOCK }));
+    stores.forEach((st, i) => st.save(stateOf(base + i)));
+    const prepared = prepareReleaseAuditStateJournal(
+      paths.map((p, i) => ({ path: p, state: stateOf(base + 10 + i),
+        expectedChecksum: stores[i].checksum() })),
+      { journalPath: jp, lock: LOCK });
+    const manifest = prepared.entries.map((e) =>
+      ({ path: e.path, checksum: e.checksum }));
+    // Divergent subset (modes 0/1) / applied subset (mode 2).
+    const subset = paths.map(() => rand() < 0.5);
+    if (!subset.some(Boolean)) subset[0] = true;
+    const k = subset.filter(Boolean).length;
+    if (mode === 3) recoverReleaseAuditStateJournal(jp, { lock: LOCK });
+    else subset.forEach((yes, i) => { if (yes)
+      createReleaseAuditStateFileStore(paths[i])
+        .save(stateOf(mode === 2 ? base + 10 + i : base + 90 + i)); });
+    const timeoutMs = mode === 0 ? 400 : 120;
+    const t0 = Date.now();
+    const r = waitForReleaseAuditStateJournalClear(jp,
+      { manifest, timeoutMs, intervalMs: 5,
+        stopOnDivergent: mode !== 1 });
+    const elapsed = Date.now() - t0;
+    const pendingWant = paths.filter((_, i) =>
+      mode === 2 ? !subset[i] : true);
+    if (mode === 0) {
+      if (!r.ready && r.stoppedOnDivergent && r.journalPending &&
+          elapsed < timeoutMs / 2 &&
+          r.inspection.counts.divergent === k &&
+          r.inspection.txid === prepared.txid &&
+          JSON.stringify(r.pending) ===
+            JSON.stringify(pendingWant)) ok++;
+    } else if (mode === 1) {
+      if (!r.ready && !r.stoppedOnDivergent &&
+          elapsed >= timeoutMs - 20 &&
+          r.inspection.counts.divergent === k &&
+          JSON.stringify(r.pending) ===
+            JSON.stringify(pendingWant)) ok++;
+    } else if (mode === 2) {
+      if (!r.ready && !r.stoppedOnDivergent &&
+          elapsed >= timeoutMs - 20 && r.inspection.recoverable &&
+          r.inspection.counts.applied === k &&
+          r.inspection.counts.pending === n - k &&
+          JSON.stringify(r.pending) ===
+            JSON.stringify(pendingWant)) ok++;
+    } else if (r.ready && !r.stoppedOnDivergent &&
+        r.inspection.present === false &&
+        r.states.every((x, i) =>
+          x.state.operators[0].epoch === base + 10 + i)) ok++;
+  }
+  console.log('witness-release-audit-state-journal-clear-divergent',
+    JSON.stringify({ invariantOk: ok, trials: T, modes }));
+  assert.equal(ok, T);
+});
+
+// --- Cycle 19: journal error diagnostics ---
+test('controls: pending/corrupt diagnostics, plain conflict bare', () => {
+  const d = dir(), jp = join(d, 'tx.journal');
+  const paths = ['a.json', 'b.json'].map((n) => join(d, n));
+  const stores = paths.map((p) =>
+    createReleaseAuditStateFileStore(p, { lock: LOCK }));
+  stores.forEach((st, i) => st.save(stateOf(i + 1)));
+  const prepared = prepareReleaseAuditStateJournal(
+    paths.map((p, i) => ({ path: p, state: stateOf(10 + i),
+      expectedChecksum: stores[i].checksum() })),
+    { journalPath: jp, lock: LOCK });
+  // Corrupt entry state: pending names txid, inspection null.
+  const good = readFileSync(paths[0]);
+  writeFileSync(paths[0], '{"torn"');
+  assert.throws(() => prepareReleaseAuditStateJournal(
+    [{ path: paths[1], state: stateOf(30) }],
+    { journalPath: jp, lock: LOCK }), (e) =>
+    e?.code === 'ZION_WITNESS_STATE_JOURNAL_PENDING' &&
+    e.journalTxid === prepared.txid && e.inspection === null);
+  writeFileSync(paths[0], good);
+  // Corrupt existing journal: pending, null diagnostics, untouched.
+  const jGood = readFileSync(jp);
+  writeFileSync(jp, '{"torn"');
+  const torn = readFileSync(jp);
+  assert.throws(() => prepareReleaseAuditStateJournal(
+    [{ path: paths[1], state: stateOf(30) }],
+    { journalPath: jp, lock: LOCK }), (e) =>
+    e?.code === 'ZION_WITNESS_STATE_JOURNAL_PENDING' &&
+    e.journalTxid === null && e.inspection === null);
+  assert.deepEqual(readFileSync(jp), torn);
+  writeFileSync(jp, jGood);
+  // Plain store-save CONFLICT carries no journal fields.
+  const stale = createReleaseAuditStateFileStore(paths[0]);
+  stale.load();
+  createReleaseAuditStateFileStore(paths[0]).save(stateOf(99));
+  assert.throws(() => stale.save(stateOf(100)), (e) =>
+    e?.code === 'ZION_WITNESS_STATE_CONFLICT' &&
+    !('journalTxid' in e) && !('divergentPaths' in e));
+});
+
+// EXPERIMENT -- thresholds pre-fixed in docs (committed before running).
+test('experiment: randomized journal error diagnostics invariant 100', () => {
+  let s = 20281441 >>> 0;
+  const rand = () => (s = (s * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+  let ok = 0; const modes = [0, 0, 0]; const T = 100;
+  for (let t = 0; t < T; t++) {
+    const d = dir(), jp = join(d, 'tx.journal');
+    const n = 2 + Math.floor(rand() * 3);
+    const mode = Math.floor(rand() * 3); modes[mode]++;
+    const base = Math.floor(rand() * 40);
+    const paths = Array.from({ length: n }, (_, i) =>
+      join(d, `s${i}.json`));
+    const stores = paths.map((p) =>
+      createReleaseAuditStateFileStore(p, { lock: LOCK }));
+    stores.forEach((st, i) => st.save(stateOf(base + i)));
+    const prepared = prepareReleaseAuditStateJournal(
+      paths.map((p, i) => ({ path: p, state: stateOf(base + 10 + i),
+        expectedChecksum: stores[i].checksum() })),
+      { journalPath: jp, lock: LOCK });
+    // Per-entry: applied / pending / divergent (mode 2: no divergent).
+    const want = paths.map(() => mode === 2
+      ? (rand() < 0.5 ? 'applied' : 'pending')
+      : ['applied', 'pending', 'divergent'][Math.floor(rand() * 3)]);
+    if (mode !== 2 && !want.includes('divergent')) want[0] = 'divergent';
+    want.forEach((w, i) => { if (w !== 'pending')
+      createReleaseAuditStateFileStore(paths[i])
+        .save(stateOf(w === 'applied' ? base + 10 + i : base + 90 + i)); });
+    const counts = { applied: 0, pending: 0, divergent: 0 };
+    want.forEach((w) => counts[w]++);
+    const bytes = [jp, ...paths].map((p) => readFileSync(p));
+    const unchanged = () => [jp, ...paths]
+      .every((p, i) => readFileSync(p).equals(bytes[i]));
+    if (mode === 0) { // divergent recovery CONFLICT diagnostics
+      let e = null;
+      try { recoverReleaseAuditStateJournal(jp, { lock: LOCK }); }
+      catch (err) { e = err; }
+      const divWant = paths.filter((_, i) =>
+        want[i] === 'divergent').sort();
+      if (e?.code === 'ZION_WITNESS_STATE_CONFLICT' &&
+          e.journalTxid === prepared.txid &&
+          JSON.stringify(e.divergentPaths) === JSON.stringify(divWant) &&
+          Object.isFrozen(e.divergentPaths) &&
+          JSON.stringify(e.counts) === JSON.stringify(counts) &&
+          existsSync(jp) && unchanged()) ok++;
+    } else if (mode === 1) { // prepare over pending diagnostics
+      let e = null;
+      try { prepareReleaseAuditStateJournal(
+        paths.map((p, i) => ({ path: p, state: stateOf(base + 50 + i) })),
+        { journalPath: jp, lock: LOCK }); }
+      catch (err) { e = err; }
+      if (e?.code === 'ZION_WITNESS_STATE_JOURNAL_PENDING' &&
+          e.journalTxid === prepared.txid &&
+          e.inspection?.txid === prepared.txid &&
+          JSON.stringify(e.inspection.counts) ===
+            JSON.stringify(counts) &&
+          e.inspection.entries.every((x, i) => x.status === want[i]) &&
+          e.inspection.recoverable === (counts.divergent === 0) &&
+          unchanged()) ok++;
+    } else { // recoverable: exact recovery, no error
+      const rec = recoverReleaseAuditStateJournal(jp, { lock: LOCK });
+      if (rec.recovered && rec.txid === prepared.txid &&
+          rec.applied === counts.pending &&
+          rec.alreadyApplied === counts.applied && !existsSync(jp) &&
+          paths.every((p, i) => createReleaseAuditStateFileStore(p)
+            .load().operators[0].epoch === base + 10 + i)) ok++;
+    }
+  }
+  console.log('witness-release-audit-state-journal-error-diagnostics',
+    JSON.stringify({ invariantOk: ok, trials: T, modes }));
+  assert.equal(ok, T);
+});
+
+// --- Cycle 20: wait-for-journal-clear expected-txid ---
+test('controls: wait-clear expected-txid child/invalid/corrupt',
+  async () => {
+    const d = dir(), jp = join(d, 'tx.journal');
+    const paths = ['a.json', 'b.json'].map((n) => join(d, n));
+    const stores = paths.map((p) =>
+      createReleaseAuditStateFileStore(p, { lock: LOCK }));
+    stores.forEach((st, i) => st.save(stateOf(i + 1)));
+    const prepared = prepareReleaseAuditStateJournal(
+      paths.map((p, i) => ({ path: p, state: stateOf(10 + i),
+        expectedChecksum: stores[i].checksum() })),
+      { journalPath: jp, lock: LOCK });
+    const manifest = prepared.entries.map((e) =>
+      ({ path: e.path, checksum: e.checksum }));
+    for (const bad of ['zz', 'abc', 42, 'A'.repeat(32)])
+      assert.throws(() => waitForReleaseAuditStateJournalClear(jp,
+        { manifest, expectedTxid: bad }), TypeError);
+    const mod = pathToFileURL(join(process.cwd(),
+      'src/witness-release-audit-state-file-experimental.js')).href;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { recoverReleaseAuditStateJournal }
+        from ${JSON.stringify(mod)};
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+      recoverReleaseAuditStateJournal(process.argv[1],
+        { lock: { timeoutMs: 10000 } });`, jp], { stdio: 'ignore' });
+    const t0 = Date.now();
+    const r = waitForReleaseAuditStateJournalClear(jp,
+      { manifest, timeoutMs: 10000, intervalMs: 25,
+        expectedTxid: prepared.txid });
+    assert.equal(r.ready, true);
+    assert.equal(r.stoppedOnTxidChange, false);
+    assert.ok(Date.now() - t0 >= 250, 'matching tx must not stop');
+    await new Promise((res) => child.on('close', res));
+    writeFileSync(jp, '{"torn"');
+    assert.throws(() => waitForReleaseAuditStateJournalClear(jp,
+      { timeoutMs: 1000, expectedTxid: prepared.txid }),
+      (e) => e?.code === 'ZION_WITNESS_STATE_CORRUPT');
+  });
+
+// EXPERIMENT -- thresholds pre-fixed in docs (committed before running).
+test('experiment: randomized wait-clear expected-txid invariant 100', () => {
+  let s = 20281442 >>> 0;
+  const rand = () => (s = (s * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+  let ok = 0; const modes = [0, 0, 0, 0]; const T = 100;
+  for (let t = 0; t < T; t++) {
+    const d = dir(), jp = join(d, 'tx.journal');
+    const n = 2 + Math.floor(rand() * 3);
+    const mode = Math.floor(rand() * 4); modes[mode]++;
+    const base = Math.floor(rand() * 40);
+    const paths = Array.from({ length: n }, (_, i) =>
+      join(d, `s${i}.json`));
+    const stores = paths.map((p) =>
+      createReleaseAuditStateFileStore(p, { lock: LOCK }));
+    stores.forEach((st, i) => st.save(stateOf(base + i)));
+    const first = prepareReleaseAuditStateJournal(
+      paths.map((p, i) => ({ path: p, state: stateOf(base + 10 + i),
+        expectedChecksum: stores[i].checksum() })),
+      { journalPath: jp, lock: LOCK });
+    const manifest = first.entries.map((e) =>
+      ({ path: e.path, checksum: e.checksum }));
+    let second = null;
+    if (mode === 0 || mode === 1) { // swap: A finishes, B pending
+      recoverReleaseAuditStateJournal(jp, { lock: LOCK });
+      const cur = paths.map((p) => createReleaseAuditStateFileStore(p));
+      cur.forEach((st) => st.load());
+      second = prepareReleaseAuditStateJournal(
+        paths.map((p, i) => ({ path: p, state: stateOf(base + 20 + i),
+          expectedChecksum: cur[i].checksum() })),
+        { journalPath: jp, lock: LOCK });
+    } else if (mode === 3)
+      recoverReleaseAuditStateJournal(jp, { lock: LOCK });
+    const timeoutMs = mode === 0 ? 400 : 120;
+    const t0 = Date.now();
+    const r = waitForReleaseAuditStateJournalClear(jp,
+      { manifest, timeoutMs, intervalMs: 5,
+        expectedTxid: mode === 1 ? null : first.txid });
+    const elapsed = Date.now() - t0;
+    if (mode === 0) {
+      if (!r.ready && r.stoppedOnTxidChange && !r.stoppedOnDivergent &&
+          r.journalPending && elapsed < timeoutMs / 2 &&
+          r.inspection.txid === second.txid &&
+          JSON.stringify(r.pending) === JSON.stringify([])) ok++;
+    } else if (mode === 1) {
+      if (!r.ready && !r.stoppedOnTxidChange &&
+          elapsed >= timeoutMs - 20 &&
+          r.inspection.txid === second.txid) ok++;
+    } else if (mode === 2) {
+      if (!r.ready && !r.stoppedOnTxidChange && r.journalPending &&
+          elapsed >= timeoutMs - 20 &&
+          r.inspection.txid === first.txid &&
+          JSON.stringify(r.pending) === JSON.stringify(paths)) ok++;
+    } else if (r.ready && !r.stoppedOnTxidChange &&
+        r.inspection.present === false &&
+        r.states.every((x, i) =>
+          x.state.operators[0].epoch === base + 10 + i)) ok++;
+  }
+  console.log('witness-release-audit-state-journal-clear-txid',
+    JSON.stringify({ invariantOk: ok, trials: T, modes }));
+  assert.equal(ok, T);
+});

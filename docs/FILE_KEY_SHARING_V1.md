@@ -53,3 +53,11 @@ opened.fileKey.fill(0);
 - JavaScript cannot guarantee reliable zeroization of every internal copy made by the runtime. The helper clears its owned temporary buffers where practical; callers must minimize key lifetime and avoid logs.
 - This is a cryptographic building block, not a completed production key-management system. It needs independent review and integration tests before production use.
 - A deterministic public vector (`docs/file-key-envelope-v1-test-vectors.json`, public test-only seeds/file key) pins the construction above, including HKDF salt as raw bytes and the exact AAD JSON key order; it is exercised by `test/file-key-envelope-test-vectors.test.js` with a seeded adversarial mutation sweep and small-order X25519 recipient-key rejection. The vector envelope is constructed offline because `createFileKeyEnvelope` does not accept injected randomness.
+
+## Hybrid post-quantum v2 (opt-in)
+
+An opt-in hybrid ML-KEM-768 + X25519 variant
+(`zion-file-key-envelope-v2-hybrid-mlkem768-x25519`) is documented
+with pre-fixed thresholds and measured verdict in
+`docs/HYBRID_PQ_FILE_KEY_ENVELOPE.md`. The v1 construction above
+remains the default and is unchanged.

@@ -105,6 +105,10 @@ test('transport serializes async handlers and bounds queued frames per socket', 
   t.after(async () => { release(); await server.close(); });
   const client = new PeerTransport({ identity: createNodeIdentity() });
   const socket = connect(address.port, '127.0.0.1');
+  // The server destroys this socket on queue overflow; with unread
+  // burst data in flight that surfaces as ECONNRESET on the client,
+  // which must not fail the test as an unhandled socket error.
+  socket.on('error', () => {});
   t.after(() => socket.destroy());
   await once(socket, 'connect');
   // Queue the burst in two waves. A single burst can overflow the queue before the first

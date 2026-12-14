@@ -85,6 +85,99 @@ export function verifySocialIdentityRegistration(registration, { now = Date.now(
   } catch { return false; }
 }
 
+
+// --- Dual-signature registration v2 (opt-in, cycle 3 of
+// docs/SAFETY_HARDENING_CYCLES.md): Ed25519 + ML-DSA-65 proofs over one
+// canonical payload. V1 verifier rejects v2 and vice versa (exact field
+// sets + version pin), so neither downgrades into the other.
+const DUAL_PROTOCOL = 'zion-social-registration-v2-dual-ed25519-mldsa65';
+const MAX_MLDSA_KEY_PEM_CHARS = 4096;
+const MAX_MLDSA_PROOF_CHARS = 4420;
+const MLDSA_SIGNATURE_BYTES = 3309;
+const DUAL_REGISTRATION_FIELDS = ['version', 'username', 'signingPublicKeyPem',
+  'encryptionPublicKeyPem', 'mlDsaPublicKeyPem', 'mlDsaKeyId', 'createdAt',
+  'identityId', 'proof', 'mlDsaProof'];
+function mlDsaPublicKey(pem) {
+  if (typeof pem !== 'string' || pem.length > MAX_MLDSA_KEY_PEM_CHARS) {
+    throw new TypeError('mlDsaPublicKeyPem must be a bounded ML-DSA-65 public key PEM');
+  }
+  let key;
+  try { key = createPublicKey(pem); } catch { throw new TypeError('mlDsaPublicKeyPem is invalid'); }
+  if (key.asymmetricKeyType !== 'ml-dsa-65') throw new TypeError('mlDsaPublicKeyPem must use ML-DSA-65');
+  return key;
+}
+const mlDsaKeyIdOf = pem => createHash('sha256')
+  .update(mlDsaPublicKey(pem).export({ type: 'spki', format: 'der' })).digest('hex');
+function dualRegistrationPayload({ username, signingPublicKeyPem, encryptionPublicKeyPem,
+  mlDsaPublicKeyPem, mlDsaKeyId, createdAt }) {
+  return { version: 2, protocol: DUAL_PROTOCOL, username, signingPublicKeyPem,
+    encryptionPublicKeyPem, mlDsaPublicKeyPem, mlDsaKeyId, createdAt };
+}
+export function createSocialIdentityRegistrationDual({ username, signingPrivateKeyPem,
+  signingPublicKeyPem, encryptionPublicKeyPem, mlDsaPrivateKeyPem, mlDsaPublicKeyPem,
+  createdAt = Date.now() }) {
+  validUsername(username);
+  const signingPublicKey = publicKeyOfType(signingPublicKeyPem, 'signingPublicKeyPem', 'ed25519');
+  publicKeyOfType(encryptionPublicKeyPem, 'encryptionPublicKeyPem', 'x25519');
+  const mlDsaPub = mlDsaPublicKey(mlDsaPublicKeyPem);
+  if (!Number.isSafeInteger(createdAt) || createdAt < 0) throw new TypeError('createdAt must be a non-negative safe integer');
+  let signingPrivateKey; let mlDsaPrivateKey;
+  try { signingPrivateKey = createPrivateKey(signingPrivateKeyPem); }
+  catch { throw new TypeError('signingPrivateKeyPem is invalid'); }
+  try { mlDsaPrivateKey = createPrivateKey(mlDsaPrivateKeyPem); }
+  catch {
+    throw Object.assign(new TypeError('mlDsaPrivateKeyPem is invalid or ML-DSA unsupported'),
+      { code: 'ZION_MLDSA_UNSUPPORTED' });
+  }
+  if (signingPrivateKey.asymmetricKeyType !== 'ed25519' ||
+      !createPublicKey(signingPrivateKey).export({ type: 'spki', format: 'der' })
+        .equals(signingPublicKey.export({ type: 'spki', format: 'der' }))) {
+    throw new TypeError('signingPrivateKeyPem does not match signingPublicKeyPem');
+  }
+  if (mlDsaPrivateKey.asymmetricKeyType !== 'ml-dsa-65' ||
+      !createPublicKey(mlDsaPrivateKey).export({ type: 'spki', format: 'der' })
+        .equals(mlDsaPub.export({ type: 'spki', format: 'der' }))) {
+    throw new TypeError('mlDsaPrivateKeyPem does not match mlDsaPublicKeyPem');
+  }
+  const mlDsaKeyId = mlDsaKeyIdOf(mlDsaPublicKeyPem);
+  const payload = dualRegistrationPayload({ username, signingPublicKeyPem,
+    encryptionPublicKeyPem, mlDsaPublicKeyPem, mlDsaKeyId, createdAt });
+  const bytes = Buffer.from(canonical(payload));
+  const { protocol: _protocol, ...record } = payload;
+  return Object.freeze({ ...record,
+    identityId: identityId(signingPublicKeyPem),
+    proof: sign(null, bytes, signingPrivateKey).toString('base64'),
+    mlDsaProof: sign(null, bytes, mlDsaPrivateKey).toString('base64') });
+}
+function verifyDualRegistration(registration, { now, maxAgeMs }) {
+  try {
+    if (!exactFields(registration, DUAL_REGISTRATION_FIELDS) || registration.version !== 2) return false;
+    validUsername(registration.username);
+    const signingPublicKey = publicKeyOfType(registration.signingPublicKeyPem, 'signingPublicKeyPem', 'ed25519');
+    publicKeyOfType(registration.encryptionPublicKeyPem, 'encryptionPublicKeyPem', 'x25519');
+    const mlDsaPub = mlDsaPublicKey(registration.mlDsaPublicKeyPem);
+    if (registration.mlDsaKeyId !== mlDsaKeyIdOf(registration.mlDsaPublicKeyPem)) return false;
+    if (registration.identityId !== identityId(registration.signingPublicKeyPem)) return false;
+    if (!Number.isSafeInteger(registration.createdAt) || registration.createdAt < 0) return false;
+    if (now !== undefined &&
+        (registration.createdAt > now + 30_000 || now - registration.createdAt > maxAgeMs)) return false;
+    const proof = decodeCanonicalProof(registration.proof);
+    if (!proof) return false;
+    if (typeof registration.mlDsaProof !== 'string' ||
+        registration.mlDsaProof.length > MAX_MLDSA_PROOF_CHARS) return false;
+    const mlDsaProof = Buffer.from(registration.mlDsaProof, 'base64');
+    if (mlDsaProof.length !== MLDSA_SIGNATURE_BYTES ||
+        mlDsaProof.toString('base64') !== registration.mlDsaProof) return false;
+    const bytes = Buffer.from(canonical(dualRegistrationPayload(registration)));
+    return verify(null, bytes, signingPublicKey, proof) &&
+      verify(null, bytes, mlDsaPub, mlDsaProof);
+  } catch { return false; }
+}
+export function verifySocialIdentityRegistrationDual(registration,
+  { now = Date.now(), maxAgeMs = MAX_PROOF_AGE_MS } = {}) {
+  return verifyDualRegistration(registration, { now, maxAgeMs });
+}
+
 /**
  * Small persistent profile directory. Identity IDs are fingerprints of signing keys;
  * usernames are unique labels, not proof of a person's real-world identity.
@@ -98,10 +191,17 @@ export class SocialIdentityDirectory {
   #writeChain = Promise.resolve();
 
   constructor(options = {}) {
-    const known = ['filePath', 'now', 'maxProfiles', 'maxFileBytes'];
+    const known = ['filePath', 'now', 'maxProfiles', 'maxFileBytes', 'allowDualSignature', 'requireDualSignature'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
         Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown social identity directory option');
-    const { filePath, now = () => Date.now(), maxProfiles = 100_000, maxFileBytes = 64 * 1024 * 1024 } = options;
+    const { filePath, now = () => Date.now(), maxProfiles = 100_000, maxFileBytes = 64 * 1024 * 1024,
+      allowDualSignature = false, requireDualSignature = false } = options;
+    if (typeof allowDualSignature !== 'boolean' || typeof requireDualSignature !== 'boolean' ||
+        (requireDualSignature && options.allowDualSignature === false)) {
+      throw new TypeError('invalid dual-signature directory configuration');
+    }
+    this.allowDualSignature = allowDualSignature || requireDualSignature;
+    this.requireDualSignature = requireDualSignature;
     if (typeof filePath !== 'string' || !filePath) throw new TypeError('filePath is required');
     if (typeof now !== 'function' || !Number.isSafeInteger(maxProfiles) || maxProfiles < 1 || maxProfiles > 1_000_000 || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1024 || maxFileBytes > 1024 * 1024 * 1024) throw new TypeError('invalid directory configuration');
     this.filePath = resolve(filePath);
@@ -121,7 +221,12 @@ export class SocialIdentityDirectory {
       if (!exactFields(parsed, ['schema', 'profiles']) || parsed.schema !== SCHEMA || !Array.isArray(parsed.profiles)) throw new Error('invalid directory schema');
       if (parsed.profiles.length > this.maxProfiles) throw new Error('directory profile limit exceeded');
       for (const profile of parsed.profiles) {
-        if (!profile || profile.identityId !== identityId(profile.signingPublicKeyPem) || !verifyStoredProof(profile)) throw new Error('invalid stored identity profile');
+        // Version-pinned stored verification; dual policy fail-closed:
+        // default directory refuses stored v2, require-dual refuses v1.
+        const storedOk = profile?.version === 2
+          ? this.allowDualSignature && verifyDualRegistration(profile, {})
+          : profile?.version === 1 && !this.requireDualSignature && verifyStoredProof(profile);
+        if (!profile || profile.identityId !== identityId(profile.signingPublicKeyPem) || !storedOk) throw new Error('invalid stored identity profile');
         if (this.#records.has(profile.identityId) || this.#usernames.has(profile.username)) throw new Error('duplicate stored identity profile');
         this.#records.set(profile.identityId, Object.freeze(structuredClone(profile)));
         this.#usernames.set(profile.username, profile.identityId);
@@ -137,11 +242,31 @@ export class SocialIdentityDirectory {
 
   async register(registration) {
     await this.init();
-    if (!verifySocialIdentityRegistration(registration, { now: this.now() })) throw new TypeError('invalid or expired identity proof');
+    if (registration?.version === 2) {
+      if (!this.allowDualSignature) throw new TypeError('dual-signature registration not enabled');
+      if (!verifySocialIdentityRegistrationDual(registration, { now: this.now() })) throw new TypeError('invalid or expired identity proof');
+    } else {
+      if (this.requireDualSignature) throw new TypeError('dual-signature registration required');
+      if (!verifySocialIdentityRegistration(registration, { now: this.now() })) throw new TypeError('invalid or expired identity proof');
+    }
     return this.#mutate(() => {
       const existing = this.#records.get(registration.identityId);
       if (existing) {
         if (existing.username !== registration.username || existing.encryptionPublicKeyPem !== registration.encryptionPublicKeyPem || existing.signingPublicKeyPem !== registration.signingPublicKeyPem) throw new Error('identity already registered with different profile data');
+        if (existing.version === 2 && registration.version !== 2) {
+          throw Object.assign(new Error('dual-signature downgrade rejected'),
+            { code: 'DUAL_SIGNATURE_DOWNGRADE' });
+        }
+        if (existing.version !== 2 && registration.version === 2) {
+          const record = Object.freeze(structuredClone(registration));
+          this.#records.set(record.identityId, record);
+          return { created: false, upgraded: true, profile: publicProfile(record) };
+        }
+        if (existing.version === 2 &&
+            (existing.mlDsaPublicKeyPem !== registration.mlDsaPublicKeyPem ||
+             existing.mlDsaKeyId !== registration.mlDsaKeyId)) {
+          throw new Error('identity already registered with different profile data');
+        }
         return { created: false, profile: publicProfile(existing) };
       }
       if (this.#usernames.has(registration.username)) throw Object.assign(new Error('username already taken'), { code: 'USERNAME_TAKEN' });
@@ -232,5 +357,8 @@ function verifyStoredProof(profile) {
   } catch { return false; }
 }
 function publicProfile(record) {
-  return Object.freeze({ identityId: record.identityId, username: record.username, signingPublicKeyPem: record.signingPublicKeyPem, encryptionPublicKeyPem: record.encryptionPublicKeyPem, createdAt: record.createdAt });
+  const base = { identityId: record.identityId, username: record.username, signingPublicKeyPem: record.signingPublicKeyPem, encryptionPublicKeyPem: record.encryptionPublicKeyPem, createdAt: record.createdAt };
+  return Object.freeze(record.version === 2
+    ? { ...base, version: 2, mlDsaPublicKeyPem: record.mlDsaPublicKeyPem, mlDsaKeyId: record.mlDsaKeyId }
+    : base);
 }

@@ -7,6 +7,7 @@
 // completeness; no transport or disk persistence here -- the caller
 // persists `witness.last` before replying, as in the prototype.
 import { createHash, KeyObject, sign, verify } from 'node:crypto';
+import { requireMlDsaSupport } from './peer-security.js';
 
 const H = (buf) => createHash('sha256').update(buf).digest();
 const nodeHash = (l, r) => H(Buffer.concat([Buffer.from([1]), l, r]));
@@ -117,12 +118,28 @@ export const checkpointBytes = (cp) => {
   return Buffer.from(`zion-checkpoint-v1\n${snap.size}\n${snap.root.toString('base64')}\n`);
 };
 
+// Dual cosigning (opt-in, docs/DUAL_SAFETY_WITNESS_CYCLES.md cycle 3):
+// both signatures cover domain-separated bytes binding protocol, both
+// key ids, size and root; a v1 checkpoint signature cannot replay as
+// the Ed25519 half, and neither half alone is the dual claim.
+const spkiId = key => createHash('sha256')
+  .update(key.export({ type: 'spki', format: 'der' })).digest('hex');
+export const dualCheckpointBytes = (cp, ed25519KeyId, mlDsaKeyId) => {
+  const snap = checkCheckpoint(cp);
+  if (!/^[a-f0-9]{64}$/.test(ed25519KeyId ?? '') ||
+      !/^[a-f0-9]{64}$/.test(mlDsaKeyId ?? '')) {
+    throw new Error('invalid witness key id');
+  }
+  return Buffer.from('zion-checkpoint-v2-dual-ed25519-mldsa65\n' +
+    `${ed25519KeyId}\n${mlDsaKeyId}\n${snap.size}\n${snap.root.toString('base64')}\n`);
+};
+
 export class WitnessCosigner {
   // last: previously persisted checkpoint {size, root} or null.
   constructor(options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
-      Reflect.ownKeys(options).some(k => !['privateKey','publicKey','last'].includes(k))) throw new TypeError('Unknown witness cosigner option');
-    const { privateKey, publicKey, last = null } = options;
+      Reflect.ownKeys(options).some(k => !['privateKey','publicKey','last','mlDsaPrivateKey','mlDsaPublicKey'].includes(k))) throw new TypeError('Unknown witness cosigner option');
+    const { privateKey, publicKey, last = null, mlDsaPrivateKey, mlDsaPublicKey } = options;
     if (!privateKey || !publicKey) throw new Error('witness keys required');
     // A mismatched pair cosigns signatures no quorum can ever verify;
     // prove the pair matches at construction, fail closed otherwise.
@@ -134,19 +151,58 @@ export class WitnessCosigner {
     this.privateKey = privateKey;
     this.publicKey = publicKey;
     this.last = last ? checkCheckpoint(last) : null;
+    // Optional ML-DSA-65 pair for dual cosigning: both or neither,
+    // matching pair proven now, Ed25519 main key pinned for dual.
+    if ((mlDsaPrivateKey === undefined) !== (mlDsaPublicKey === undefined)) {
+      throw new Error('dual witness requires both ML-DSA keys');
+    }
+    this.mlDsaPrivateKey = null;
+    this.mlDsaPublicKey = null;
+    this.mlDsaKeyId = null;
+    if (mlDsaPrivateKey !== undefined) {
+      requireMlDsaSupport();
+      try {
+        if (privateKey.asymmetricKeyType !== 'ed25519' ||
+            publicKey.asymmetricKeyType !== 'ed25519' ||
+            mlDsaPrivateKey.asymmetricKeyType !== 'ml-dsa-65' ||
+            mlDsaPublicKey.asymmetricKeyType !== 'ml-dsa-65') throw new Error('type');
+        const probe = Buffer.from('zion-witness-mldsa-keypair-check');
+        if (!verify(null, probe, mlDsaPublicKey, sign(null, probe, mlDsaPrivateKey))) {
+          throw new Error('mismatch');
+        }
+      } catch { throw new Error('dual witness keypair mismatch'); }
+      this.mlDsaPrivateKey = mlDsaPrivateKey;
+      this.mlDsaPublicKey = mlDsaPublicKey;
+      this.mlDsaKeyId = spkiId(mlDsaPublicKey);
+    }
   }
-  cosign(rawCp, proof) {
-    const cp = checkCheckpoint(rawCp); proof = checkProof(proof);
+  #checkConsistent(rawCp, rawProof) {
+    const cp = checkCheckpoint(rawCp); const proof = checkProof(rawProof);
     if (this.last) {
       if (cp.size < this.last.size) throw new Error('rollback refused');
       if (!verifyConsistency(this.last.size, this.last.root, cp.size, cp.root, proof))
         throw new Error('fork/inconsistent checkpoint refused');
     }
+    return cp;
+  }
+  cosign(rawCp, proof) {
+    const cp = this.#checkConsistent(rawCp, proof);
     // Sign before advancing state: a signing failure (bad key) must
     // not leave `last` pointing at a checkpoint never cosigned.
     const signature = sign(null, checkpointBytes(cp), this.privateKey);
     this.last = { size: cp.size, root: Buffer.from(cp.root) }; // cp already snapshot
     return signature;
+  }
+  cosignDual(rawCp, proof) {
+    if (!this.mlDsaPrivateKey) throw new Error('dual witness keys not configured');
+    requireMlDsaSupport();
+    const cp = this.#checkConsistent(rawCp, proof);
+    const bytes = dualCheckpointBytes(cp, spkiId(this.publicKey), this.mlDsaKeyId);
+    const ed25519Signature = sign(null, bytes, this.privateKey);
+    const mlDsaSignature = sign(null, bytes, this.mlDsaPrivateKey);
+    this.last = { size: cp.size, root: Buffer.from(cp.root) };
+    return Object.freeze({ version: 2, mlDsaKeyId: this.mlDsaKeyId,
+      ed25519Signature, mlDsaSignature });
   }
 }
 
@@ -222,6 +278,78 @@ export function verifyCosigningQuorum(cp, cosignatures, rawPublicKeys, k) {
       !Array.isArray(publicKeys) || k > publicKeys.length)
     throw new Error('invalid quorum inputs');
   return countCosigningQuorum(cp, cosignatures, publicKeys) >= k;
+}
+
+// Dual quorum: a witness counts only when BOTH signatures verify
+// against its pinned Ed25519+ML-DSA pair; distinct by Ed25519 SPKI.
+export function countDualCosigningQuorum(rawCp, rawCosignatures, rawWitnesses) {
+  const cp = checkCheckpoint(rawCp);
+  if ((Array.isArray(rawCosignatures) && rawCosignatures.length > 64) ||
+      (Array.isArray(rawWitnesses) && rawWitnesses.length > 64)) {
+    throw new Error('invalid quorum inputs');
+  }
+  const cosignatures = Array.isArray(rawCosignatures)
+    ? rawCosignatures.map(c => c) : rawCosignatures;
+  const witnesses = Array.isArray(rawWitnesses)
+    ? rawWitnesses.map(w => w) : rawWitnesses;
+  if (!Array.isArray(cosignatures) || !Array.isArray(witnesses)) {
+    throw new Error('invalid quorum inputs');
+  }
+  const pinned = [];
+  for (const witness of witnesses) {
+    try {
+      const { publicKey, mlDsaPublicKey } = witness ?? {};
+      if (!(publicKey instanceof KeyObject) || !(mlDsaPublicKey instanceof KeyObject) ||
+          publicKey.type !== 'public' || mlDsaPublicKey.type !== 'public' ||
+          publicKey.asymmetricKeyType !== 'ed25519' ||
+          mlDsaPublicKey.asymmetricKeyType !== 'ml-dsa-65' ||
+          Reflect.ownKeys(witness).some(k => !['publicKey', 'mlDsaPublicKey'].includes(k))) {
+        throw new Error('invalid witness');
+      }
+      pinned.push({ publicKey, mlDsaPublicKey, edId: spkiId(publicKey),
+        mlDsaKeyId: spkiId(mlDsaPublicKey) });
+    } catch { throw new Error('invalid quorum inputs'); }
+  }
+  const seen = new Set();
+  let ok = 0;
+  for (const cosig of cosignatures) {
+    // Exact shape, bounded snapshot of both halves; anything else
+    // (incl. an Ed25519-only v1 signature) simply never counts.
+    if (!cosig || typeof cosig !== 'object' || Array.isArray(cosig) ||
+        Reflect.ownKeys(cosig).length !== 4 ||
+        Reflect.ownKeys(cosig).some(k => !['version', 'mlDsaKeyId',
+          'ed25519Signature', 'mlDsaSignature'].includes(k)) ||
+        cosig.version !== 2 ||
+        !(cosig.ed25519Signature instanceof Uint8Array) ||
+        cosig.ed25519Signature.length !== 64 ||
+        !(cosig.mlDsaSignature instanceof Uint8Array) ||
+        cosig.mlDsaSignature.length !== 3309) continue;
+    const edSig = Buffer.from(cosig.ed25519Signature);
+    const mlSig = Buffer.from(cosig.mlDsaSignature);
+    for (const witness of pinned) {
+      if (seen.has(witness.edId) || cosig.mlDsaKeyId !== witness.mlDsaKeyId) continue;
+      const bytes = dualCheckpointBytes(cp, witness.edId, witness.mlDsaKeyId);
+      try {
+        if (verify(null, bytes, witness.publicKey, edSig) &&
+            verify(null, bytes, witness.mlDsaPublicKey, mlSig)) {
+          seen.add(witness.edId);
+          ok++;
+          break;
+        }
+      } catch { /* invalid pair: does not count */ }
+    }
+  }
+  return ok;
+}
+export function verifyDualCosigningQuorum(cp, cosignatures, witnesses, k) {
+  if (!Number.isSafeInteger(k) || k < 1 || k > 64 ||
+      (Array.isArray(witnesses) && witnesses.length > 64)) {
+    throw new Error('invalid quorum inputs');
+  }
+  if (!Array.isArray(witnesses) || k > witnesses.length) {
+    throw new Error('invalid quorum inputs');
+  }
+  return countDualCosigningQuorum(cp, cosignatures, witnesses) >= k;
 }
 
 // Durable last-checkpoint persistence (opt-in). The witness anti-rollback
@@ -311,17 +439,20 @@ export function saveWitnessCheckpoint(path, rawCp) {
 export class WitnessGate {
   constructor(options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
-      Reflect.ownKeys(options).some(k => !['privateKey','publicKey','checkpointPath'].includes(k))) throw new TypeError('Unknown witness gate option');
-    const { privateKey, publicKey, checkpointPath } = options;
+      Reflect.ownKeys(options).some(k => !['privateKey','publicKey','checkpointPath','mlDsaPrivateKey','mlDsaPublicKey'].includes(k))) throw new TypeError('Unknown witness gate option');
+    const { privateKey, publicKey, checkpointPath, mlDsaPrivateKey, mlDsaPublicKey } = options;
     if (typeof checkpointPath !== 'string' || !checkpointPath.trim() ||
         checkpointPath.includes('\0'))
       throw new Error('checkpoint path required');
     this.checkpointPath = checkpointPath;
     this.cosigner = new WitnessCosigner({
-      privateKey, publicKey, last: loadWitnessCheckpoint(checkpointPath),
+      privateKey, publicKey, mlDsaPrivateKey, mlDsaPublicKey,
+      last: loadWitnessCheckpoint(checkpointPath),
     });
   }
-  cosign(cp, proof) {
+  cosign(cp, proof) { return this.#run(cp, () => this.cosigner.cosign(cp, proof)); }
+  cosignDual(cp, proof) { return this.#run(cp, () => this.cosigner.cosignDual(cp, proof)); }
+  #run(cp, signFn) {
     // Reload before signing: a stale twin instance (same key/file,
     // e.g. a duplicated process) still holding an old `last` could
     // cosign a fork diverging after that point and jump over the
@@ -343,7 +474,7 @@ export class WitnessGate {
           !persisted.root.equals(last.root))))
       throw new Error('stale witness state: checkpoint changed on disk, restart gate');
     const previous = this.cosigner.last;
-    const signature = this.cosigner.cosign(cp, proof);
+    const signature = signFn();
     try {
       saveWitnessCheckpoint(this.checkpointPath, cp);
     } catch (e) {
