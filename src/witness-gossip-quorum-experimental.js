@@ -11,8 +11,9 @@
 // the perfect-gossip numbers used here, so contacts<Infinity never
 // qualifies. Abstention trades liveness for safety: one conflicting
 // announcement makes every honest witness abstain (measured in tests).
-import { sign, verify } from 'node:crypto';
-import { countCosigningQuorum } from './witness-cosigning.js';
+import { KeyObject } from 'node:crypto';
+import { cachedEd25519Sign, cachedEd25519Verify, countCosigningQuorum }
+  from './witness-cosigning.js';
 import { exactWitnessAbstention, exactWitnessGossip } from './witness-policy-simulation.js';
 
 const pass = (r) => r.pHonestQuorum > 0.90 && r.pConflictingQuorums < 0.01;
@@ -44,19 +45,25 @@ export function createForkAnnouncement(cosigner, checkpoint) { // signer = opera
   if (!cosigner?.privateKey || !cosigner?.publicKey) throw new Error('witness keys required');
   return Object.freeze({ size: checkpoint.size, root: Buffer.from(checkpoint.root),
     publicKey: cosigner.publicKey,
-    signature: sign(null, announceBytes(checkpoint), cosigner.privateKey) });
+    signature: cachedEd25519Sign(cosigner.privateKey, announceBytes(checkpoint)) });
 }
 function validAnnouncement(a) {
   try {
     return Number.isSafeInteger(a.size) && a.size >= 0 && Buffer.isBuffer(a.root) &&
       a.root.length === 32 && Buffer.isBuffer(a.signature) &&
-      verify(null, announceBytes(a), a.publicKey, a.signature);
+      cachedEd25519Verify(a.publicKey, announceBytes(a), a.signature);
   } catch { return false; }
 }
 
 export const isValidForkAnnouncement = (a) => validAnnouncement(a);
+const keyIdCache = new WeakMap();
 const keyId = (key) => { try {
-  return key.export({ type: 'spki', format: 'der' }).toString('base64'); } catch { return null; } };
+  let id = (key instanceof KeyObject) ? keyIdCache.get(key) : undefined;
+  if (id === undefined) {
+    id = key.export({ type: 'spki', format: 'der' }).toString('base64');
+    if (key instanceof KeyObject) keyIdCache.set(key, id);
+  }
+  return id; } catch { return null; } };
 // Attributable proof the operator equivocated: two valid operator-signed
 // announcements, same size, different roots. Witness-signed pairs: false.
 export function verifyEquivocationEvidence(a, b, operatorPublicKey) {

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { inspectContent } from './content-safety.js';
+import { BufferIdentityMemo, inspectContent } from './content-safety.js';
 
 // Opt-in decision cache for content safety (optimization cycle 3,
 // docs/OPTIMIZATION_CYCLES_2026-12-14.md). inspectContent is a pure
@@ -13,6 +13,7 @@ const OPTION_KEYS = ['fileName', 'declaredMimeType', 'maxBytes', 'containerInter
 
 export class SafetyDecisionCache {
   #entries = new Map();
+  #identity = new BufferIdentityMemo(); // Buffer -> Map<optionsKey, result>
   #stats = { hits: 0, misses: 0 };
 
   constructor({ maxEntries = 256 } = {}) {
@@ -30,21 +31,30 @@ export class SafetyDecisionCache {
       throw new TypeError('Unknown content inspection option');
     }
     const buf = Buffer.isBuffer(content) ? content : Buffer.from(content ?? []);
-    const key = `${createHash('sha256').update(buf).digest('hex')}:${
-      JSON.stringify(OPTION_KEYS.map(k => options[k] ?? null))}`;
-    const cached = this.#entries.get(key);
-    if (cached) {
-      this.#entries.delete(key); // LRU refresh
-      this.#entries.set(key, cached);
+    const optionsKey = JSON.stringify(OPTION_KEYS.map(k => options[k] ?? null));
+    // Fast path: same Buffer object, byte-identical to its snapshot
+    // (mutation falls through to the content-hash path below).
+    let byOptions = this.#identity.get(buf);
+    if (byOptions?.has(optionsKey)) {
       this.#stats.hits++;
-      return cached;
+      return byOptions.get(optionsKey);
     }
-    this.#stats.misses++;
-    const result = inspectContent(buf, options);
-    if (this.#entries.size >= this.maxEntries) {
-      this.#entries.delete(this.#entries.keys().next().value);
+    const key = `${createHash('sha256').update(buf).digest('hex')}:${optionsKey}`;
+    let result = this.#entries.get(key);
+    if (result) {
+      this.#entries.delete(key); // LRU refresh
+      this.#entries.set(key, result);
+      this.#stats.hits++;
+    } else {
+      this.#stats.misses++;
+      result = inspectContent(buf, options);
+      if (this.#entries.size >= this.maxEntries) {
+        this.#entries.delete(this.#entries.keys().next().value);
+      }
+      this.#entries.set(key, result);
     }
-    this.#entries.set(key, result);
+    if (!byOptions) { byOptions = new Map(); this.#identity.set(buf, byOptions); }
+    byOptions.set(optionsKey, result);
     return result;
   }
 }

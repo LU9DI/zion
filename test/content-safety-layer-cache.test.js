@@ -24,19 +24,23 @@ function storedZip(entries) {
   end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(off, 16);
   return Buffer.concat([...parts, cd, end]);
 }
-const median = xs => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
 
 test('layer cache: >=3x re-scan, identical decision, policy stays fresh', () => {
   const zip = storedZip(Array.from({ length: 200 },
     (_, i) => [`f${i}.txt`, Buffer.alloc(5120, 97)]));
   const opts = { containerInteriorScan: true };
   const plain = new ContentSafetyLayer(opts);
+  // Process CPU time, best-of-N (equal N), as in have-want-dedup:
+  // parallel test files make wall time measure scheduling, not work.
+  // Same workload and >=3x threshold as before.
+  const cpuMs = (fn) => { const s = process.cpuUsage(); const r = fn();
+    const d = process.cpuUsage(s); return { r, ms: (d.user + d.system) / 1000 }; };
   const coldTimes = [];
   let cold;
-  for (let i = 0; i < 11; i++) {
-    const t = performance.now();
-    cold = plain.inspectBeforeEncryption(zip, { fileName: 'a.zip' });
-    coldTimes.push(performance.now() - t);
+  for (let i = 0; i < 30; i++) {
+    const { r, ms } = cpuMs(() =>
+      plain.inspectBeforeEncryption(zip, { fileName: 'a.zip' }));
+    cold = r; coldTimes.push(ms);
   }
   const cache = new SafetyDecisionCache();
   const blocklist = new LocalHashBlocklist();
@@ -47,14 +51,14 @@ test('layer cache: >=3x re-scan, identical decision, policy stays fresh', () => 
     { decision: cold.decision, reasons: cold.reasons, detectedType: cold.detectedType });
   const warmTimes = [];
   for (let i = 0; i < 30; i++) {
-    const t = performance.now();
-    const r = layer.inspectBeforeEncryption(zip, { fileName: 'a.zip' });
-    warmTimes.push(performance.now() - t);
+    const { r, ms } = cpuMs(() =>
+      layer.inspectBeforeEncryption(zip, { fileName: 'a.zip' }));
+    warmTimes.push(ms);
     assert.equal(r.decision, first.decision);
     assert.deepEqual(r.reasons, first.reasons);
   }
-  const coldMs = median(coldTimes); const warmMs = median(warmTimes);
-  console.log(`layer cache: coldMedian=${coldMs.toFixed(2)}ms warmMedian=${warmMs.toFixed(3)}ms speedup=${(coldMs / warmMs).toFixed(1)}x hits=${cache.stats.hits}`);
+  const coldMs = Math.min(...coldTimes); const warmMs = Math.min(...warmTimes);
+  console.log(`layer cache: coldBest=${coldMs.toFixed(2)}ms warmBest=${warmMs.toFixed(3)}ms speedup=${(coldMs / warmMs).toFixed(1)}x hits=${cache.stats.hits}`);
   assert.ok(warmMs * 3 < coldMs, `speedup ${(coldMs / warmMs).toFixed(1)}x < 3x`);
   assert.equal(cache.stats.hits, 30);
   assert.equal(layer.audit.size, 31); // audit runs fresh every call

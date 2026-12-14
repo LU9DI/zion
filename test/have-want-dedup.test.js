@@ -85,28 +85,32 @@ function storedZip(entries) {
   end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(off, 16);
   return Buffer.concat([...parts, cd, end]);
 }
-const median = xs => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
 
 test('safety decision cache: identical re-scan >=5x faster, context never mixed', () => {
   const zip = storedZip(Array.from({ length: 200 },
     (_, i) => [`f${i}.txt`, Buffer.alloc(5120, 97)]));
+  // Process CPU time, best-of-N (equal N both sides): with parallel
+  // test files, wall time includes other processes' scheduling delay
+  // and compresses the ratio; CPU time measures this process's work.
+  // Same workload and >=5x threshold as before.
+  const cpuMs = (fn) => { const s = process.cpuUsage(); const r = fn();
+    const d = process.cpuUsage(s); return { r, ms: (d.user + d.system) / 1000 }; };
   const coldTimes = [];
-  for (let i = 0; i < 11; i++) {
-    const t = performance.now();
-    inspectContent(zip, { containerInteriorScan: true });
-    coldTimes.push(performance.now() - t);
-  }
+  for (let i = 0; i < 30; i++)
+    coldTimes.push(cpuMs(() =>
+      inspectContent(zip, { containerInteriorScan: true })).ms);
   const cache = new SafetyDecisionCache();
   const first = cache.inspect(zip, { containerInteriorScan: true });
   assert.deepEqual(first, inspectContent(zip, { containerInteriorScan: true }));
   const warmTimes = [];
   for (let i = 0; i < 30; i++) {
-    const t = performance.now();
-    assert.equal(cache.inspect(zip, { containerInteriorScan: true }), first);
-    warmTimes.push(performance.now() - t);
+    const { r, ms } = cpuMs(() =>
+      cache.inspect(zip, { containerInteriorScan: true }));
+    assert.equal(r, first);
+    warmTimes.push(ms);
   }
-  const cold = median(coldTimes); const warm = median(warmTimes);
-  console.log(`safety cache: coldMedian=${cold.toFixed(2)}ms (${(cold / (zip.length / 1048576)).toFixed(2)}ms/MB) warmMedian=${warm.toFixed(3)}ms speedup=${(cold / warm).toFixed(1)}x`);
+  const cold = Math.min(...coldTimes); const warm = Math.min(...warmTimes);
+  console.log(`safety cache: coldBest=${cold.toFixed(2)}ms (${(cold / (zip.length / 1048576)).toFixed(2)}ms/MB) warmBest=${warm.toFixed(3)}ms speedup=${(cold / warm).toFixed(1)}x`);
   assert.ok(warm * 5 < cold, `speedup ${(cold / warm).toFixed(1)}x < 5x`);
   assert.equal(cache.stats.hits, 30);
   // Different options or content = miss, decision recomputed.
@@ -117,4 +121,10 @@ test('safety decision cache: identical re-scan >=5x faster, context never mixed'
   assert.deepEqual(cache.inspect(other), inspectContent(other));
   assert.equal(cache.stats.misses, 3);
   assert.throws(() => cache.inspect(other, { bogus: 1 }), TypeError);
+  // In-place mutation of a cached Buffer must never serve the stale
+  // decision: identity fast path is snapshot-guarded, so this misses
+  // and recomputes from the new bytes.
+  other[0] = 0x4d; // 'M' -> different content, same Buffer object
+  assert.deepEqual(cache.inspect(other), inspectContent(other));
+  assert.equal(cache.stats.misses, 4);
 });
