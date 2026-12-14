@@ -18,7 +18,8 @@
 import { createHash, createPublicKey, sign, verify } from 'node:crypto';
 import { checkpointBytes } from './witness-cosigning.js';
 import { createForkAnnouncement, evaluateWitnessGossipConfig,
-  isValidForkAnnouncement, verifyEquivocationEvidence }
+  isValidForkAnnouncement, validateWitnessGossipParameters,
+  verifyEquivocationEvidence }
   from './witness-gossip-quorum-experimental.js';
 
 const keyIdCache = new WeakMap();
@@ -71,23 +72,28 @@ const wireId = (w) => w && typeof w === 'object'
   : null;
 
 export class ExperimentalWitnessNode {
-  constructor({ cosigner, optedIn = true, malicious = false, operatorPublicKey } = {}) {
+  constructor({ cosigner, optedIn = true, malicious = false, echoWire = false, withholdCosign = false, operatorPublicKey } = {}) {
     if (!cosigner?.privateKey || !cosigner?.publicKey || !operatorPublicKey)
       throw new Error('witness node requires cosigner and operatorPublicKey');
     this.cosigner = cosigner;
     this.optedIn = !!optedIn;
     this.malicious = !!malicious;
+    this.echoWire = !!echoWire; // adversary variant: echoes known wires in recovery
+    this.withholdCosign = !!withholdCosign; // adversary variant: publishes cosign only after release phase
     this.operatorPublicKey = operatorPublicKey;
     this.operatorId = keyId(operatorPublicKey);
     this.id = keyId(cosigner.publicKey);
     this.known = new Map(); // announcementId -> {a, wire} verified operator announcement
     this.seenWires = new Set();
+    this.available = true; // disconnected nodes neither receive, relay, nor cosign
   }
   // Returns 'accepted' | 'duplicate' | 'uncorroborated' | 'invalid' | 'opted-out'.
   // Only operator-signed announcements enter the local view; a valid
   // witness-signed fork is uncorroborated and can never force abstention.
+  setAvailable(available) { this.available = !!available; return this.available; }
   receive(wire) {
     if (!this.optedIn) return 'opted-out';
+    if (!this.available) return 'unavailable';
     const id = wireId(wire);
     if (id && this.seenWires.has(id)) return 'duplicate';
     // Decode+verify+classify is a pure function of (wire, operator).
@@ -121,8 +127,25 @@ export class ExperimentalWitnessNode {
     }
     return false;
   }
+  // Restart recovery: export only verified operator wires; import
+  // re-runs full receive() validation, so tampered/foreign state can
+  // never enter the view. Cosigner anti-rollback state is NOT exported.
+  exportState() { return { v: 1, announcements: this.announcementWires() }; }
+  importState(state) {
+    const counts = { accepted: 0, duplicate: 0, rejected: 0 };
+    if (!state || state.v !== 1 || !Array.isArray(state.announcements) ||
+        state.announcements.length > 4096) return { ...counts, rejected: 1 };
+    for (const wire of state.announcements) {
+      const r = this.receive(wire);
+      if (r === 'accepted') counts.accepted++;
+      else if (r === 'duplicate') counts.duplicate++;
+      else counts.rejected++;
+    }
+    return counts;
+  }
   decide(checkpoint, proof = []) {
     if (!this.optedIn) return { decision: 'opted-out' };
+    if (!this.available) return { decision: 'unavailable' };
     if (this.malicious) // adversary: cosigns every fork, ignores gossip/state
       return { decision: 'cosigned',
         signature: sign(null, checkpointBytes(checkpoint), this.cosigner.privateKey) };
@@ -130,6 +153,18 @@ export class ExperimentalWitnessNode {
     try { return { decision: 'cosigned', signature: this.cosigner.cosign(checkpoint, proof) }; }
     catch { return { decision: 'refused' }; } // fork/rollback vs persisted state
   }
+}
+
+// Anti-entropy between two reconnected honest opted-in nodes: exchange
+// verified operator wires both ways. Malicious/opted-out/unavailable
+// peers exchange nothing (no relay through them, ever).
+export function syncExperimentalWitnessNodes(a, b) {
+  const usable = (n) => n?.optedIn && !n.malicious && n.available;
+  if (!usable(a) || !usable(b) || a === b)
+    return { status: 'refused', acceptedByA: 0, acceptedByB: 0 };
+  const mine = a.announcementWires(), theirs = b.announcementWires();
+  const count = (node, wires) => wires.filter((w) => node.receive(w) === 'accepted').length;
+  return { status: 'synced', acceptedByA: count(a, theirs), acceptedByB: count(b, mine) };
 }
 
 export function verifyQuorumCertificate(cert, witnessPublicKeys, k) {
@@ -168,17 +203,50 @@ function guardFor(cfg) { // evaluateWitnessGossipConfig is pure; memoize per con
   return guardCache.get(key);
 }
 export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operatorKeyPair,
-    fanout = 2, rounds = 4, seed = 1, config, acknowledgeExperimental = false } = {}) {
+    fanout = 2, rounds = 4, seed = 1, config, acknowledgeExperimental = false,
+    unavailableIndices = [], recoverBeforeDecision = false, recoveryFanout = 2,
+    partitionIndices = [], healBeforeDecision = false, healFanout = 2,
+    healRounds = 2, healChurnIndices = [],
+    rejoinSyncBeforeDecision = false, healBlindPeers = false,
+    healDispersedPeers = false, healDispersedRotation = false,
+    recoveryBlindPeers = false, recoveryRounds = 1,
+    recoveryRequireCorroboration = false, recoveryCorroborationMinPeers = 1,
+    recoveryEscalateUntilCorroborated = false,
+    recoveryEscalateUntilNovelWire = false,
+    recoveryRetryAfterRejoin = false,
+    recoveryAbstainWithoutNovelWire = false,
+    recoveryReleaseAbstainersToQuorum = false,
+    recoveryReleaseFloorCap = false,
+    recoveryReleaseHonestFloorCap = false,
+    recoveryReleaseHybridCorroboration = false,
+    recoveryReleaseCorroborationSweep = false,
+    recoveryReleaseCorroborationSweepEarlyStop = false } = {}) {
   if (!Array.isArray(nodes) || nodes.length < 2 || nodes.length > 64 ||
       !Array.isArray(views) || views.length !== nodes.length ||
       !Array.isArray(checkpoints) || !checkpoints.length || checkpoints.length > 4 ||
       !operatorKeyPair?.privateKey || !operatorKeyPair?.publicKey ||
       !Number.isSafeInteger(fanout) || fanout < 0 || fanout > 16 ||
-      !Number.isSafeInteger(rounds) || rounds < 0 || rounds > 32 || !config?.k)
+      !Number.isSafeInteger(rounds) || rounds < 0 || rounds > 32 || !config?.k ||
+      !Array.isArray(unavailableIndices) ||
+      unavailableIndices.some((i) => !Number.isSafeInteger(i) || i < 0 || i >= nodes.length) ||
+      !Number.isSafeInteger(recoveryFanout) || recoveryFanout < 0 || recoveryFanout > 16 ||
+      !Number.isSafeInteger(recoveryRounds) || recoveryRounds < 1 || recoveryRounds > 8 ||
+      !Number.isSafeInteger(recoveryCorroborationMinPeers) ||
+      recoveryCorroborationMinPeers < 1 || recoveryCorroborationMinPeers > 64 ||
+      !Array.isArray(partitionIndices) ||
+      partitionIndices.some((i) => !Number.isSafeInteger(i) || i < 0 || i >= nodes.length) ||
+      !Number.isSafeInteger(healFanout) || healFanout < 0 || healFanout > 16 ||
+      !Number.isSafeInteger(healRounds) || healRounds < 0 || healRounds > 8 ||
+      !Array.isArray(healChurnIndices) ||
+      healChurnIndices.some((i) => !Number.isSafeInteger(i) || i < 0 || i >= nodes.length))
     throw new Error('invalid protocol inputs');
+  const parameters = validateWitnessGossipParameters(
+    { n: nodes.length, fanout, rounds, ...config });
+  if (!parameters.ok)
+    throw new Error(`unsafe witness gossip parameters: ${parameters.errors.join(',')}`);
   const guard = guardFor({ n: nodes.length, ...config, contacts: fanout * rounds });
   if (!acknowledgeExperimental)
-    return { status: 'refused-unacknowledged', guard, certificates: [], contacts: 0 };
+    return { status: 'refused-unacknowledged', guard, parameters, certificates: [], contacts: 0 };
   const seedWires = new Map();
   nodes.forEach((node, i) => {
     if (!views[i]) return;
@@ -187,9 +255,28 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
       createForkAnnouncement(operatorKeyPair, views[i])));
     node.receive(seedWires.get(key));
   });
+  const unavailable = new Set(unavailableIndices);
+  unavailable.forEach((i) => nodes[i].setAvailable(false));
+  // Partition: partitionIndices = side A, rest = side B (empty = none).
+  // Cross-partition contacts are blocked/wasted during gossip and
+  // recovery; only the heal phase (below) crosses the partition.
+  const sideA = new Set(partitionIndices);
+  const partitioned = sideA.size > 0 && sideA.size < nodes.length;
+  const crossPartition = (i, j) => partitioned && sideA.has(i) !== sideA.has(j);
   const rand = rng(seed);
-  let contacts = 0, deliveries = 0;
-  const relays = (node) => node.optedIn && !node.malicious;
+  let contacts = 0, deliveries = 0, recoveryContacts = 0, recovered = 0;
+  let blockedContacts = 0, healContacts = 0, healed = 0;
+  let rejoined = 0, rejoinContacts = 0, rejoinFailClosed = 0, recoveryFailClosed = 0;
+  const recoveryPending = new Map(); // i -> corroborator set, deferred fail-close
+  const abstainCandidates = []; // no-novel abstainers eligible for deficit release
+  const candidateCorroborators = new Map(); // i -> distinct wire-returning peers, none novel
+  const wirePeers = new Map(); // i -> peers who ever delivered wires to i
+  const noteWire = (from, to) => { if (!nodes[from].announcementWires().length) return;
+    if (!wirePeers.has(to)) wirePeers.set(to, new Set()); wirePeers.get(to).add(from); };
+  let recoveryReleased = 0, withheldLateCosignatures = 0, corroborationSweepContacts = 0;
+  let corroborationSweepCandidates = 0;
+  const healWirePeers = new Map(); // i -> Set of heal peers returning a wire
+  const relays = (node) => node.optedIn && !node.malicious && node.available;
   for (let round = 0; round < rounds; round++) {
     for (let i = 0; i < nodes.length; i++) {
       if (!relays(nodes[i])) continue;
@@ -200,30 +287,308 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
       }
       for (const j of peers) {
         contacts++;
+        if (crossPartition(i, j)) { blockedContacts++; continue; }
         if (!relays(nodes[j])) continue; // malicious/opted-out: no relay, contact wasted
         const mine = nodes[i].announcementWires(), theirs = nodes[j].announcementWires();
+        noteWire(j, i); noteWire(i, j);
         for (const w of theirs) { nodes[i].receive(w); deliveries++; }
         for (const w of mine) { nodes[j].receive(w); deliveries++; }
       }
     }
   }
+  // Blind recovery passes for node i; returns distinct corroborators.
+  // Novel-wire escalation: echoes return only already-known wires, so
+  // stopping at the corroboration count lets >=minPeers echoes hide an
+  // honest peer beyond them. Continue until a peer returns a wire the
+  // node did not know before recovery, or offsets are exhausted.
+  const blindRecover = (i) => {
+    const stride = recoveryFanout > 0
+      ? Math.max(1, Math.floor((nodes.length - 1) / recoveryFanout)) : 1;
+    const offsets = [];
+    for (let base = 1; base <= stride; base++)
+      for (let o = base; o < nodes.length; o += stride) offsets.push(o);
+    const knownBefore = new Set(nodes[i].announcementWires().map(wireId));
+    const corroborators = new Set();
+    let novelWire = false;
+    const escalate = recoveryEscalateUntilCorroborated || recoveryEscalateUntilNovelWire;
+    const maxPasses = escalate && recoveryFanout > 0
+      ? Math.max(recoveryRounds, Math.ceil(offsets.length / recoveryFanout))
+      : recoveryRounds;
+    for (let pass = 0; pass < maxPasses; pass++) {
+      const rot = offsets.length ? (pass * recoveryFanout) % offsets.length : 0;
+      const ordered = rot ? [...offsets.slice(rot), ...offsets.slice(0, rot)] : offsets;
+      let spent = 0;
+      for (const step of ordered) {
+        if (spent >= recoveryFanout) break;
+        const j = (i + step) % nodes.length;
+        if (!nodes[j].optedIn || !nodes[j].available) continue;
+        recoveryContacts++; spent++;
+        if (crossPartition(i, j)) { blockedContacts++; continue; }
+        const wires = nodes[j].announcementWires(); noteWire(j, i); noteWire(i, j);
+        if (!relays(nodes[j])) {
+          if (nodes[j].malicious && nodes[j].echoWire && wires.length) {
+            corroborators.add(j);
+            if (wires.some((w) => !knownBefore.has(wireId(w)))) novelWire = true;
+            deliveries += wires.filter((w) => nodes[i].receive(w) === 'accepted').length;
+          }
+          continue;
+        }
+        if (wires.length) {
+          corroborators.add(j);
+          if (wires.some((w) => !knownBefore.has(wireId(w)))) novelWire = true;
+        }
+        const r = syncExperimentalWitnessNodes(nodes[i], nodes[j]);
+        deliveries += r.acceptedByA + r.acceptedByB;
+      }
+      if (escalate && corroborators.size >= recoveryCorroborationMinPeers &&
+          (!recoveryEscalateUntilNovelWire || novelWire)) break;
+    }
+    return corroborators;
+  };
+  if (recoverBeforeDecision) {
+    for (const i of unavailable) {
+      nodes[i].setAvailable(true); recovered++;
+      if (!relays(nodes[i])) continue;
+      // Retry other peers when a contact is wasted on an unavailable/
+      // malicious/opted-out node, bounded: <=4 attempts per wanted sync.
+      let synced = 0;
+      if (recoveryBlindPeers) {
+        const knownBefore = new Set(nodes[i].announcementWires().map(wireId));
+        const corroborators = blindRecover(i);
+        // Abstain-without-novel policy: total echo cut is transcript-
+        // identical to honest single fork; fail-close on the
+        // indistinguishable no-novel transcript instead of cosigning
+        // stale there (liveness cost: recovered nodes abstain in
+        // honest single fork too). Deferred: heal/rejoin/retry may
+        // still deliver a novel wire before the decision.
+        const noNovel = recoveryAbstainWithoutNovelWire &&
+          !nodes[i].announcementWires().some((w) => !knownBefore.has(wireId(w)));
+        if (recoveryRequireCorroboration &&
+            (corroborators.size < recoveryCorroborationMinPeers || noNovel)) {
+          if (healBeforeDecision || rejoinSyncBeforeDecision)
+            recoveryPending.set(i, { corroborators, knownBefore });
+          else if (noNovel && recoveryReleaseAbstainersToQuorum &&
+              corroborators.size >= recoveryCorroborationMinPeers) {
+            nodes[i].setAvailable(false); abstainCandidates.push(i);
+            candidateCorroborators.set(i, corroborators.size);
+          } else { nodes[i].setAvailable(false); recoveryFailClosed++; }
+        }
+        continue;
+      }
+      for (let attempt = 0; synced < recoveryFanout &&
+           attempt < recoveryFanout * 4; attempt++) {
+        const j = Math.floor(rand() * nodes.length);
+        if (j === i) continue;
+        recoveryContacts++;
+        if (crossPartition(i, j)) { blockedContacts++; continue; }
+        if (!relays(nodes[j])) continue;
+        const r = syncExperimentalWitnessNodes(nodes[i], nodes[j]);
+        deliveries += r.acceptedByA + r.acceptedByB; synced++;
+      }
+    }
+  }
+  // Partition heal: deterministic roster-ring anti-entropy. Random
+  // heal peers left 1/21 honest nodes undetected in unit testing
+  // (both syncs same-side, nobody synced back), so each honest
+  // opted-in available node syncs the next healFanout usable peers
+  // in roster order (wrapping, skipping unusable), for healRounds
+  // passes. Two passes over the honest ring propagate every known
+  // announcement to every honest node, for any partition.
+  const ringHeal = (countHealed) => {
+    const syncedBy = new Map();
+    for (let pass = 0; pass < healRounds; pass++) {
+      for (let i = 0; i < nodes.length; i++) {
+        if (!relays(nodes[i])) continue;
+        if (countHealed && pass === 0) healed++;
+        let synced = 0;
+        // Dispersed blind heal: same fanout/budget, candidate offsets
+        // strided over the roster (1, 1+stride, ... then 2, 2+stride,
+        // ...) so a contiguous malicious run >= healFanout wastes at
+        // most one contact instead of blocking the arc.
+        const stride = healDispersedPeers && healFanout > 0
+          ? Math.max(1, Math.floor((nodes.length - 1) / healFanout)) : 1;
+        const offsets = [];
+        for (let base = 1; base <= stride; base++)
+          for (let o = base; o < nodes.length; o += stride) offsets.push(o);
+        // Rotating dispersed heal: later passes start healFanout
+        // offsets further along, contacting distinct peers instead
+        // of repeating pass 1 -- a vertex cut must then block every
+        // pass's neighbour set, at the same per-pass budget.
+        const rot = healDispersedRotation && offsets.length
+          ? (pass * healFanout) % offsets.length : 0;
+        const ordered = rot ? [...offsets.slice(rot), ...offsets.slice(0, rot)] : offsets;
+        for (const step of ordered) {
+          if (synced >= healFanout) break;
+          const j = (i + step) % nodes.length;
+          // Blind heal: malicious status is unknowable, so a malicious
+          // peer fake-empties and the attempt counts toward fanout
+          // (only observable opted-out/unavailable peers are skipped).
+          if (healBlindPeers && (!nodes[j].optedIn || !nodes[j].available)) continue;
+          healContacts++;
+          if (!relays(nodes[j])) { if (healBlindPeers) synced++; continue; }
+          if (nodes[j].announcementWires().length) {
+            if (!healWirePeers.has(i)) healWirePeers.set(i, new Set());
+            healWirePeers.get(i).add(j);
+          }
+          noteWire(j, i); noteWire(i, j);
+          const r = syncExperimentalWitnessNodes(nodes[i], nodes[j]);
+          deliveries += r.acceptedByA + r.acceptedByB; synced++;
+        }
+        syncedBy.set(i, (syncedBy.get(i) ?? 0) + synced);
+      }
+    }
+    return syncedBy;
+  };
+  // Heal churn: these nodes miss the heal phase entirely, then rejoin.
+  const churned = [...new Set(healChurnIndices)]
+    .filter((i) => nodes[i].available);
+  churned.forEach((i) => nodes[i].setAvailable(false));
+  if (healBeforeDecision) ringHeal(true);
+  churned.forEach((i) => nodes[i].setAvailable(true));
+  rejoined = churned.length;
+  if (rejoinSyncBeforeDecision && rejoined) {
+    // A rejoin invalidates heal completeness (the healed side may
+    // never have seen the rejoiners' fork), so re-run the full ring
+    // over all usable honest nodes, not just the rejoiners.
+    // Fail-closed: a rejoiner syncing zero usable peers stays
+    // unavailable for the decision rather than cosigning stale.
+    const before = healContacts;
+    const syncedBy = ringHeal(false);
+    rejoinContacts = healContacts - before;
+    for (const i of churned)
+      if (nodes[i].optedIn && !nodes[i].malicious && !syncedBy.get(i)) {
+        nodes[i].setAvailable(false); rejoinFailClosed++;
+      }
+  }
+  for (const [i, { corroborators, knownBefore }] of recoveryPending) {
+    const total = new Set([...corroborators, ...(healWirePeers.get(i) ?? [])]);
+    const hasNovel = () => nodes[i].announcementWires()
+      .some((w) => !knownBefore.has(wireId(w)));
+    // Post-rejoin retry: neighbours unavailable/churned through
+    // recovery+heal may be back; one more blind pass set before
+    // fail-close restores liveness without lowering the threshold.
+    if (recoveryRetryAfterRejoin && recoveryBlindPeers &&
+        (total.size < recoveryCorroborationMinPeers ||
+         (recoveryAbstainWithoutNovelWire && !hasNovel())) && nodes[i].available)
+      for (const j of blindRecover(i)) total.add(j);
+    if (total.size < recoveryCorroborationMinPeers ||
+        (recoveryAbstainWithoutNovelWire && !hasNovel())) {
+      nodes[i].setAvailable(false);
+      if (recoveryReleaseAbstainersToQuorum &&
+          total.size >= recoveryCorroborationMinPeers &&
+          recoveryAbstainWithoutNovelWire && !hasNovel())
+        { abstainCandidates.push(i); candidateCorroborators.set(i, total.size); }
+      else recoveryFailClosed++;
+    }
+  }
+  // Corroboration sweep: candidates exhaustively contact available
+  // opted-in non-candidate peers not already wire peers (post-heal,
+  // crosses partition; candidates excluded so abstainers cannot
+  // corroborate each other). Hybrid T then applies unchanged.
+  if (recoveryReleaseCorroborationSweep && recoveryReleaseHybridCorroboration &&
+      recoveryReleaseHonestFloorCap && recoveryReleaseAbstainersToQuorum) {
+    const cand = new Set(abstainCandidates);
+    // Early-stop: T no-novel wire peers already bound conflicting
+    // total <k (trusting bound); a known split already blocks
+    // release. Either way further contacts cannot change decision.
+    const sweepT = nodes.length - config.k +
+      Math.floor((nodes.length - 1) / 3);
+    for (const i of abstainCandidates) {
+      corroborationSweepCandidates++;
+      nodes[i].setAvailable(true);
+      for (let j = 0; j < nodes.length; j++) {
+        if (recoveryReleaseCorroborationSweepEarlyStop &&
+            ((wirePeers.get(i)?.size ?? 0) >= sweepT ||
+             nodes[i].knowsSplit())) break;
+        if (j === i || cand.has(j) || !nodes[j].optedIn || !nodes[j].available) continue;
+        if (wirePeers.get(i)?.has(j)) continue;
+        corroborationSweepContacts++;
+        const wires = nodes[j].announcementWires();
+        if (relays(nodes[j])) { noteWire(j, i);
+          const r = syncExperimentalWitnessNodes(nodes[i], nodes[j]);
+          deliveries += r.acceptedByA + r.acceptedByB;
+        } else if (nodes[j].malicious && nodes[j].echoWire && wires.length) {
+          noteWire(j, i);
+          deliveries += wires.filter((w) => nodes[i].receive(w) === 'accepted').length;
+        }
+      }
+      nodes[i].setAvailable(false);
+    }
+  }
   const certificates = checkpoints.map((cp) => {
-    const entries = []; let honestCosignatures = 0, abstentions = 0, optedOut = 0;
+    const entries = []; let honestCosignatures = 0, abstentions = 0, optedOut = 0, unavailableCount = 0;
     nodes.forEach((node, i) => {
       if (!node.optedIn) { optedOut++; return; }
+      if (!node.available) { unavailableCount++; return; }
       if (!node.malicious && !sameCp(views[i], cp)) return; // not its view
+      if (node.malicious && node.withholdCosign) return; // withheld until after release
       const r = node.decide(cp);
       if (r.decision === 'cosigned') {
         entries.push({ witness: node.id, signature: r.signature.toString('base64') });
         if (!node.malicious) honestCosignatures++;
       } else if (r.decision === 'abstained-split') abstentions++;
     });
+    // Minimal quorum-deficit release: phase-1 count already >=
+    // k+floor((n-1)/3) (e.g. total echo cut, 20>=18) releases nobody;
+    // otherwise release only enough abstainers to reach that target
+    // (honest quorum >=k even if up to floor((n-1)/3) cosigners are
+    // malicious), bounding stale exposure to the deficit.
+    if (recoveryReleaseAbstainersToQuorum) {
+      const bound = Math.floor((nodes.length - 1) / 3);
+      // Floor+cap mitigation: suppressed phase-1 (<k-bound) releases
+      // nobody (withholding-manufactured deficit untrusted); release
+      // capped at bound per checkpoint, bounding stale exposure.
+      // Honest-floor cap: stale releases <= guaranteed-honest phase-1
+      // count (entries-bound); phase1<=bound (e.g. publish-exactly-
+      // floor adversary) releases nobody. Subsumes floor+cap.
+      let deficit = recoveryReleaseHonestFloorCap
+        ? Math.min(config.k + bound - entries.length,
+            Math.max(0, entries.length - bound))
+        : recoveryReleaseFloorCap && entries.length < config.k - bound
+        ? 0 : Math.min(config.k + bound - entries.length,
+            recoveryReleaseFloorCap ? bound : Infinity);
+      // Hybrid: corroborators>=n-k+bound+1 (none novel) => >=that-bound
+      // honest same-view, conflicting honest <=n-T, conflicting total
+      // <k (trusting bound); such candidates may exceed the cap up to
+      // full deficit. High-corroboration candidates release first.
+      const hybridT = nodes.length - config.k + bound; // remaining+bound<k
+      const fullDeficit = config.k + bound - entries.length;
+      let releasedHere = 0;
+      const corrOf = (i) => Math.max(candidateCorroborators.get(i) ?? 0,
+        wirePeers.get(i)?.size ?? 0);
+      const ordered = [...abstainCandidates].sort((x, y) => corrOf(y) - corrOf(x));
+      for (const i of ordered) {
+        const hybrid = recoveryReleaseHybridCorroboration &&
+          recoveryReleaseHonestFloorCap &&
+          corrOf(i) >= hybridT;
+        if (releasedHere >= (hybrid ? Math.max(deficit, fullDeficit) : deficit)) continue;
+        if (!sameCp(views[i], cp) || nodes[i].knowsConflict(cp)) continue;
+        abstainCandidates.splice(abstainCandidates.indexOf(i), 1);
+        nodes[i].setAvailable(true);
+        const r = nodes[i].decide(cp);
+        if (r.decision === 'cosigned') {
+          entries.push({ witness: nodes[i].id,
+            signature: r.signature.toString('base64') });
+          honestCosignatures++; recoveryReleased++; releasedHere++;
+        } else { nodes[i].setAvailable(false); recoveryFailClosed++; }
+      }
+    }
+    // Withholding adversary publishes only now: total can exceed the
+    // release target by at most the withheld count.
+    nodes.forEach((node) => {
+      if (!node.optedIn || !node.available || !node.malicious || !node.withholdCosign) return;
+      const r = node.decide(cp);
+      if (r.decision === 'cosigned') { entries.push({ witness: node.id,
+        signature: r.signature.toString('base64') }); withheldLateCosignatures++; }
+    });
     const cert = { v: 1, checkpoint: { size: cp.size, root: Buffer.from(cp.root).toString('base64') },
       k: config.k, entries };
     const { count, quorum } = verifyQuorumCertificate(
       cert, nodes.map((n) => n.cosigner.publicKey), config.k);
-    return { certificate: cert, count, quorum, honestCosignatures, abstentions, optedOut };
+    return { certificate: cert, count, quorum, honestCosignatures, abstentions, optedOut,
+      unavailable: unavailableCount };
   });
+  recoveryFailClosed += abstainCandidates.length; // unreleased abstainers
   let equivocationEvidence = null;
   for (const node of nodes) {
     const anns = [...node.known.values()].map((e) => e.a);
@@ -233,7 +598,10 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
     if (pair) { equivocationEvidence = pair.map(encodeForkAnnouncement); break; }
   }
   const honest = nodes.filter((n) => n.optedIn && !n.malicious);
-  return { status: 'completed', guard, fanout, rounds, contacts, deliveries, certificates,
+  return { status: 'completed', guard, parameters, fanout, rounds, contacts, deliveries, certificates,
+    recoveryContacts, recovered, blockedContacts, healContacts, healed,
+    rejoined, rejoinContacts, rejoinFailClosed, recoveryFailClosed, recoveryReleased, withheldLateCosignatures, corroborationSweepContacts,
+    corroborationSweepCandidates,
     equivocationEvidence,
     honestNodes: honest.length,
     detectedSplit: honest.filter((n) => n.knowsSplit()).length };

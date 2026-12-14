@@ -23,10 +23,13 @@ export function evaluateWitnessGossipConfig({ n, k, optIn = 1, malicious = 0.25,
     plusOneMalicious: exactWitnessGossip({ n, k, optIn, malicious: Math.min(0.99, malicious + 1 / n), contacts }),
     abstain2pct: exactWitnessAbstention({ n, k, optIn, malicious, abstain: 0.02 }),
   };
-  const fragile = pass(base) && !Object.values(neighborhood).every(pass);
-  const qualified = contacts === Infinity && pass(base) && !fragile;
-  return { n, k, optIn, malicious, contacts, base, neighborhood, fragile, qualified,
-           status: qualified ? 'qualified' : fragile ? 'fragile' : 'unqualified' };
+  const neighborhoodRobust = pass(base) && Object.values(neighborhood).every(pass);
+  const fragile = pass(base) && !neighborhoodRobust;
+  const qualified = contacts === Infinity && neighborhoodRobust;
+  return { n, k, optIn, malicious, contacts, base, neighborhood, fragile,
+           neighborhoodRobust, qualified,
+           status: qualified ? 'qualified' : fragile ? 'fragile'
+             : neighborhoodRobust ? 'robust-conditional' : 'unqualified' };
 }
 
 // Signed fork announcement (domain-separated from cosignatures).
@@ -93,4 +96,81 @@ export function runWitnessQuorumRound({ checkpoint, proof = [], witnesses, annou
            guard, cosignatures, count, abstentions, optedOut,
            invalidAnnouncements: announcements.length - valid.length,
            uncorroboratedAnnouncements: valid.length - operatorSigned.length };
+}
+
+// Parameter guards (experimental, opt-in). 13/8 and 16/9 are fragile
+// under the neighborhood guard (16/9 +1-malicious conflict 0.0334);
+// 21/12 is the minimal neighborhood-robust point of the exact scan
+// below (worst quorum 0.9356 / worst conflict 0.00843 over base +
+// neighborhood, finite contacts=12 and perfect gossip). No preset is
+// "qualified" at finite contacts; none is a policy recommendation.
+export const WITNESS_GOSSIP_PRESETS = Object.freeze({
+  experimental13of8: Object.freeze({ n: 13, k: 8, optIn: 1, malicious: 0.25, fanout: 2, rounds: 6 }),
+  experimental16of9: Object.freeze({ n: 16, k: 9, optIn: 1, malicious: 0.25, fanout: 2, rounds: 6 }),
+  experimental21of12: Object.freeze({ n: 21, k: 12, optIn: 1, malicious: 0.25, fanout: 2, rounds: 6 }),
+});
+export function validateWitnessGossipParameters({ n, k, optIn = 1, malicious = 0.25,
+    fanout = 2, rounds = 4 } = {}) {
+  const errors = [], warnings = [];
+  if (!Number.isSafeInteger(n) || n < 2 || n > 64) errors.push('n-out-of-range');
+  if (!Number.isSafeInteger(k) || k < 1) errors.push('k-out-of-range');
+  if (!errors.length && k > n) errors.push('k-exceeds-n');
+  if (!errors.length && k * 2 <= n) errors.push('k-not-above-half'); // disjoint quorums possible
+  if (!(optIn > 0 && optIn <= 1)) errors.push('optIn-out-of-range');
+  if (!(malicious >= 0 && malicious < 1 / 3)) errors.push('malicious-at-or-above-one-third');
+  if (!Number.isSafeInteger(fanout) || fanout < 0 || fanout > 16) errors.push('fanout-out-of-range');
+  if (!Number.isSafeInteger(rounds) || rounds < 0 || rounds > 32) errors.push('rounds-out-of-range');
+  if (!errors.length && n * optIn * (1 - malicious) < k)
+    errors.push('expected-honest-opted-in-below-k');
+  if (fanout === 0 || rounds === 0) warnings.push('no-gossip-split-undetectable');
+  let guard = null;
+  if (!errors.length) {
+    guard = evaluateWitnessGossipConfig({ n, k, optIn, malicious, contacts: fanout * rounds });
+    if (guard.status !== 'qualified') warnings.push(`guard-${guard.status}`);
+    warnings.push('finite-contacts-never-qualify');
+  }
+  return { ok: errors.length === 0, errors, warnings, guard,
+           requiresAcknowledgement: true }; // witness stays opt-in, always
+}
+
+// Robust-region scan (experimental, opt-in; thresholds pre-fixed in docs
+// before measuring). Exact scan n=minN..maxN, k> n/2: a point is robust
+// iff base + guard neighborhood (optIn-0.05, malicious+1/n, 2% abstention)
+// all keep quorum>0.90 and conflict<0.01 under BOTH perfect gossip and
+// finite `contacts`. Returns the robust k interval per n (contiguous:
+// quorum and conflict both fall as k grows) plus the minimal-n point set
+// with worst-case margins. Conditional region only: robust inside the
+// scanned regime/shifts; finite contacts never "qualify" (see guard),
+// acknowledgement still required, no default/crypto change.
+export function scanWitnessGossipRobustRegion({ minN = 17, maxN = 64,
+    optIn = 1, malicious = 0.25, contacts = 12 } = {}) {
+  if (!Number.isSafeInteger(minN) || !Number.isSafeInteger(maxN) ||
+      minN < 2 || maxN > 64 || minN > maxN ||
+      !(optIn > 0 && optIn <= 1) || !(malicious >= 0 && malicious < 1 / 3) ||
+      !(Number.isSafeInteger(contacts) && contacts >= 0 && contacts <= 64))
+    throw new Error('invalid robust-region scan inputs');
+  const byN = [];
+  for (let n = minN; n <= maxN; n++) {
+    const points = [];
+    for (let k = Math.floor(n / 2) + 1; k <= n; k++) {
+      const finite = evaluateWitnessGossipConfig({ n, k, optIn, malicious, contacts });
+      if (finite.neighborhood.optInMinus5pp.pHonestQuorum <= 0.90) break;
+      if (!finite.neighborhoodRobust) continue;
+      const perfect = evaluateWitnessGossipConfig(
+        { n, k, optIn, malicious, contacts: Infinity });
+      if (!perfect.neighborhoodRobust) continue;
+      const rows = [finite.base, ...Object.values(finite.neighborhood),
+                    perfect.base, ...Object.values(perfect.neighborhood)];
+      points.push({ n, k,
+        worstQuorum: Math.min(...rows.map((r) => r.pHonestQuorum)),
+        worstConflict: Math.max(...rows.map((r) => r.pConflictingQuorums)) });
+    }
+    if (points.length) byN.push({ n, kInterval: [points[0].k, points.at(-1).k], points });
+  }
+  const minimal = byN[0] ?? null;
+  return { optIn, malicious, contacts, minN, maxN, byN,
+           found: !!minimal, minimalN: minimal?.n ?? null,
+           minimalKInterval: minimal?.kInterval ?? null,
+           minimalPoints: minimal?.points ?? [],
+           requiresAcknowledgement: true };
 }

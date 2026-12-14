@@ -54,3 +54,787 @@ detection = 0.9940 ≥ 0.95; no-gossip control conflict = 0.326 > 0.10;
 mean contacts/trial = 77.95. This does **not** qualify N=13,k=8: the
 point remains fragile to neighborhood shifts (PR #167/#168) and
 witness stays opt-in.
+
+## Cycle: disconnect/recovery robustness (thresholds fixed BEFORE running)
+
+Question: do honest nodes that are unavailable during gossip, then
+reconnect and anti-entropy sync (fanout=2 peers) before deciding,
+recover split detection without creating conflicting quorums, and does
+a restarted node recover its operator-announcement view from exported
+state (re-validated on import)? N=16, k=9, optIn=1, malicious=0.25,
+fanout=2, rounds=4, each honest node independently unavailable during
+gossip w.p. 0.30, seeded, real Ed25519 (1000 single-fork + 2000
+split-view + 500 no-recovery control trials).
+
+Pass iff all of: P(honest quorum, single fork, after recovery) > 0.90;
+P(conflicting quorums, split view, after recovery) < 0.01; mean split
+detection among recovered honest nodes >= 0.95; no-recovery control
+mean detection among unavailable honest nodes <= 0.05 (they only ever
+saw their own view). Verdict recorded below only after measurement.
+
+Verdict: v1 (recovery contacts wasted on unavailable/malicious peers)
+**FAILED** conflict = 0.0105 >= 0.01. Fix, thresholds unchanged:
+recovery retries other peers until 2 successful syncs (<=8 attempts).
+v2 **PASS**: P(honest quorum) = 0.977 > 0.90; P(conflicting quorums)
+= 0.007 < 0.01; mean recovered detection = 0.9928 >= 0.95; no-recovery
+control detection = 0 <= 0.05. Unavailable nodes neither receive,
+relay, nor cosign; exported announcement state re-validates every wire
+on import (tampered/foreign rejected, counted). Still opt-in,
+in-memory; no persistence/network claim, N=16,k=9 not thereby qualified.
+
+## Cycle: parameter guards N=13,k=8 vs N=16,k=9 + reproducible demo (thresholds fixed BEFORE running)
+
+Audit note: under the existing neighborhood guard neither point is
+"qualified" (perfect gossip: 13/8 = 0.9198/0.0056 fragile; 16/9 =
+0.9729/0.0075, +1-malicious neighborhood conflict 0.0334, also
+fragile). Guards must say so, reject structurally unsafe parameters
+(k <= n/2, k > n, malicious >= 1/3, expected honest opted-in < k,
+out-of-range fanout/rounds/optIn), and require explicit experimental
+acknowledgement for fragile/unqualified/finite-contact configs.
+Demo must be byte-identical across two runs (seeded keys/schedule).
+
+Experiment: finite-contact fanout=2, rounds=6, optIn=1, malicious=0.25,
+seeded, real Ed25519, 1000 single-fork + 2000 split-view trials per
+preset. Pass iff all of: both presets guard-status 'fragile' (never
+'qualified'); 16/9 P(honest quorum) > 0.90 and >= 13/8 value + 0.03;
+16/9 P(conflicting quorums) < 0.01; 16/9 mean split detection >= 0.95;
+demo output identical across two runs. Verdict below after measurement.
+
+Verdict: **PASS** on all pre-fixed thresholds: both presets guard
+'fragile', never 'qualified'; finite-contact 13/8 quorum 0.915 /
+conflict 0.0065 / detection 0.997; 16/9 quorum 0.975 (> 0.90, margin
++0.060 >= +0.03) / conflict 0.0075 (< 0.01) / detection 0.998
+(>= 0.95); demo byte-identical across two runs (6 JSON lines, both
+presets, split + recovery scenarios). Unsafe parameters (k <= n/2,
+k > n, malicious >= 1/3, expected honest opted-in < k, out-of-range)
+are rejected by `validateWitnessGossipParameters` and by the protocol
+entry point even with acknowledgement. Witness remains opt-in; 16/9
+is the stronger measured point, not a qualified/policy default.
+
+## Cycle: robust parameter region (thresholds fixed BEFORE running)
+
+Question: 13/8 and 16/9 are fragile (+1-malicious conflict 0.0334 at
+16/9); does a neighborhood-robust point exist at larger n, and what is
+the exact conditional region? Exact scan (no Monte Carlo): n=17..64,
+k=floor(n/2)+1..n, optIn=1, malicious=0.25. A point is ROBUST iff base
+AND every existing guard-neighborhood shift (optIn-0.05, malicious+1/n,
+2% induced abstention) keep P(honest quorum)>0.90 and
+P(conflicting quorums)<0.01, under BOTH perfect gossip and finite
+contacts=12 (fanout=2 x rounds=6, the demo regime). Pass iff a robust
+point exists with n<=64; report the minimal n, its full robust k
+interval, and worst-case (min quorum / max conflict) over base+
+neighborhood at the interval midpoint. The region is conditional:
+robust only inside the scanned regime/shifts, finite contacts still
+never "qualify", witness stays opt-in, no crypto/default change.
+Verdict recorded below only after measurement.
+
+Verdict: **PASS** -- robust region exists. Minimal point n=21, k=12
+(unique k at n=21): worst case over base + neighborhood, perfect and
+contacts=12, is quorum 0.9356 > 0.90 and conflict 0.00843 < 0.01
+(vs 16/9 +1-malicious conflict 0.0334). Every n=21..64 has a nonempty
+robust k interval, widening with n (n=24: k=13..14; n=32: k=17..19;
+n=64: k=33..41); no n=17..20 point is robust. Integrated opt-in:
+`scanWitnessGossipRobustRegion` (exact, returns interval per n),
+guard status `robust-conditional` at finite contacts (never
+`qualified`, acknowledgement still required), preset
+`experimental21of12` in the reproducible demo (9 lines: single-fork
+quorum 21/21, split detection 18/18, no conflicting quorums,
+equivocation evidence, 4/4 recovered). Conditional only: robustness
+is proven for the scanned regime/shifts, not beyond them; witness
+stays opt-in, no crypto/default/policy change.
+
+## Cycle: partition + disconnect, heal before decision at 21/12 (thresholds fixed BEFORE running)
+
+Gap: recovery was measured at fragile 16/9 without a network
+partition; the classic equivocation is a split aligned with the
+partition (operator shows fork A to one side, fork B to the other),
+which intra-partition gossip cannot detect. Question: at the minimal
+robust point 21/12 (fanout=2, rounds=6, optIn=1, malicious=0.25),
+with each node independently partitioned w.p. 0.5 (cross-partition
+contacts blocked/wasted), each honest node unavailable during gossip
+w.p. 0.30, then partition heal + recovery, where every honest
+opted-in node anti-entropy syncs healFanout=2 successful peers
+(<=8 attempts) before deciding: does detection recover without
+conflicting quorums or losing the single-fork quorum? Seeded, real
+Ed25519, 1500 single-fork + 4000 partition-aligned split-view + 500
+no-heal/no-recovery control trials. Recovery syncs respect the
+partition; only the heal phase crosses it.
+
+Pass iff all of: P(honest quorum, single fork, after heal) > 0.90;
+P(conflicting quorums, partition-aligned split, after heal) < 0.01;
+mean honest split detection after heal >= 0.95; positive control
+(no heal, no recovery) P(conflicting quorums) > 0.05 and mean honest
+detection <= 0.05. Demo gains a deterministic partition+heal
+scenario per preset (12 lines, byte-identical across runs).
+Verdict recorded below only after measurement.
+
+Verdict: v1 (random heal peers) left 1/21 honest nodes undetected
+in unit testing (both syncs same-side, nobody synced back) -- not a
+guarantee. Fix, thresholds unchanged: deterministic roster-ring
+heal, each honest node syncs the next healFanout=2 usable peers in
+roster order (wrapping, skipping unusable) for healRounds=2 passes;
+two passes over the honest ring propagate every known announcement
+to every honest node for any partition. v2 **PASS** on all
+pre-fixed thresholds: P(honest quorum) = 0.978 > 0.90;
+P(conflicting quorums) = 0.00225 < 0.01 (residual = malicious>=k
+trials; honest detection is total); mean honest detection = 1
+>= 0.95; no-heal/no-recovery control conflict = 0.13 > 0.05 with
+detection = 0 <= 0.05, i.e. the partition-aligned split is
+invisible and dangerous without heal. Demo: 12 lines, partition+heal
+at 21/12 blockedContacts=95, healContacts=84, detection 18/18, no
+conflicting quorums, equivocation evidence. Still opt-in, in-memory;
+no network/persistence/policy claim, 21/12 not thereby a default.
+
+## Cycle: heal churn + late rejoin, rejoin-triggered re-heal at 21/12 (thresholds fixed BEFORE running)
+
+Gap: heal assumed every honest node present during heal. A node that
+churns during heal and rejoins after it decides on its stale seeded
+view and cosigns its partition's fork; also, if every honest node on
+one partition side churns, the healed side never learns the other
+fork, so syncing only the rejoiners cannot repair the healed nodes.
+Mechanism (opt-in): `healChurnIndices` miss the heal phase and rejoin
+after it; with `rejoinSyncBeforeDecision`, any rejoin invalidates
+heal completeness and triggers a fresh full roster-ring heal
+(healFanout=2, healRounds=2 passes over all usable honest nodes)
+before deciding, fail-closed: a rejoiner that syncs zero usable
+peers stays unavailable for the decision instead of cosigning stale.
+Regime as partition+heal cycle (21/12, fanout=2, rounds=6,
+optIn=1, malicious=0.25, partition w.p. 0.5, honest unavailable
+w.p. 0.30 with recovery, heal) plus each honest node churns during
+heal w.p. 0.40. Seeded, real Ed25519, 1000 single-fork + 3000
+partition-aligned split + 500 control (churn+rejoin, no re-heal)
+trials.
+
+Pass iff all of: P(honest quorum, single fork) > 0.90;
+P(conflicting quorums, split) < 0.01; mean honest split detection
+>= 0.95; control mean detection <= 0.75 and control mean honest
+cosignatures across both forks >= 2 (stale rejoiners really cosign).
+Verdict recorded below only after measurement.
+
+Verdict: **PASS** on all pre-fixed thresholds: P(honest quorum) =
+0.974 > 0.90; P(conflicting quorums) = 0.00133 < 0.01 (residual =
+malicious>=k trials); mean honest detection = 1 >= 0.95. Control
+(churn+rejoin, no re-heal): detection 0.591 <= 0.75 and 6.388 mean
+honest cosignatures across both forks >= 2, i.e. stale rejoiners
+really cosign and the healed side can miss the other fork entirely
+(unit case: whole B side churns, detection 0/21 without re-heal,
+21/21 with). Isolated rejoiner syncing zero usable peers is
+fail-closed (unavailable at decision, no stale cosignature).
+Integrated opt-in: `healChurnIndices` + `rejoinSyncBeforeDecision`
+(rejoin triggers full ring re-heal; reports rejoined/rejoinContacts/
+rejoinFailClosed). Still opt-in, in-memory; no network/persistence/
+policy claim, 21/12 not thereby a default.
+
+## Cycle: blind heal, no malicious-oracle peer skipping at 21/12 (thresholds fixed BEFORE running)
+
+Gap: roster-ring heal (and rejoin re-heal) skip malicious peers using
+ground truth (`!malicious`), which no real node knows. A malicious
+peer can instead answer heal sync with a fake-empty announcement set,
+indistinguishable from an honest node that knows nothing, so the
+attempt is spent and propagation can be blocked by a run of malicious
+roster neighbours. Mechanism (opt-in): `healBlindPeers` -- ring heal
+contacts the next healFanout=4 opted-in available roster peers
+regardless of malicious status (opted-out/unavailable are observable
+and still skipped); malicious peers withhold/fake-empty and the
+attempt counts toward fanout, jumping malicious runs of length <=3.
+Rejoin fail-closed under blind heal triggers only on zero peers
+contacted (fake-empty cannot be distinguished). Regime as heal-churn
+cycle (21/12, fanout=2, rounds=6, optIn=1, malicious=0.25, partition
+w.p. 0.5, honest unavailable w.p. 0.30 with recovery, heal churn w.p.
+0.40, rejoin re-heal), now with blind heal/re-heal. Seeded, real
+Ed25519, 1000 single-fork + 3000 partition-aligned split trials.
+
+Pass iff all of: P(honest quorum, single fork) > 0.90;
+P(conflicting quorums, split) < 0.01; mean honest split detection
+>= 0.95; deterministic adversarial control: roster arcs of honest
+A-view / B-view nodes separated by runs of 2 malicious, partition
+aligned with arcs -- blind healFanout=2 detection = 0 (blocked, the
+oracle assumption was load-bearing) and blind healFanout=4 detection
+= all honest. Recovery sync still assumes malicious refusal is
+detectable; that oracle is out of scope here. Verdict recorded below
+only after measurement.
+
+Verdict: **PASS** on all pre-fixed thresholds: P(honest quorum) =
+0.977 > 0.90; P(conflicting quorums) = 0.00233 < 0.01; mean honest
+detection = 0.99977 >= 0.95 (vs oracle heal 0.974/0.00133/1.0 --
+blindness costs a little conflict/detection, within thresholds).
+Adversarial control as pre-fixed: blind healFanout=2 detection 0/17
+honest across runs of 2 malicious, blind healFanout=4 detection
+17/17 with equivocation evidence and zero honest cosignatures.
+Integrated opt-in: `healBlindPeers` (heal + rejoin re-heal contact
+next healFanout opted-in available roster peers, malicious
+fake-empty counts as a spent attempt). Residual oracles/gaps:
+recovery sync still assumes malicious refusal is detectable, blind
+rejoin fail-closed only on zero peers contacted, malicious runs
+>= healFanout still block an arc. Still opt-in, in-memory; no
+network/persistence/policy claim, 21/12 not thereby a default.
+
+## Cycle: dispersed blind heal vs malicious runs >= healFanout at 21/12 (thresholds fixed BEFORE running)
+
+Gap: blind roster-ring heal contacts the next healFanout=4 contiguous
+roster peers, so a run of >=4 malicious neighbours fake-empties every
+attempt and blocks an honest arc entirely (residual gap of the blind
+heal cycle). Mechanism (opt-in): `healDispersedPeers` -- same fanout
+and contact budget, but candidate offsets are dispersed over the
+roster: stride = floor((N-1)/healFanout) (=5 at 21/4), offsets
+1, 1+stride, 1+2*stride, ... then 2, 2+stride, ... (observable
+opted-out/unavailable peers still skipped, malicious fake-empty still
+counts as a spent attempt). A contiguous malicious run can then waste
+at most one of a node's first healFanout contacts; blocking a node
+requires malicious peers at dispersed positions, and disconnecting
+the honest circulant graph requires a vertex cut, not a run. Regime
+as blind-heal cycle (21/12, fanout=2, rounds=6, optIn=1,
+malicious=0.25, partition w.p. 0.5, honest unavailable w.p. 0.30 with
+recovery, heal churn w.p. 0.40, rejoin re-heal), now with dispersed
+blind heal/re-heal at healFanout=4. Seeded, real Ed25519, 1000
+single-fork + 3000 partition-aligned split trials.
+
+Pass iff all of: P(honest quorum, single fork) > 0.90;
+P(conflicting quorums, split) < 0.01; mean honest split detection
+>= 0.95; deterministic adversarial control: honest A/B arcs separated
+by runs of 4 malicious on both sides (8 malicious, 13 honest),
+partition aligned with arcs -- contiguous blind healFanout=4
+detection = 0 (run >= fanout blocks) and dispersed blind
+healFanout=4 detection = all 13 honest with zero honest
+cosignatures. Recovery-sync oracle remains out of scope. Verdict
+recorded below only after measurement.
+
+Verdict: **PASS** on all pre-fixed thresholds: P(honest quorum) =
+0.981 > 0.90; P(conflicting quorums) = 0.00133 < 0.01; mean honest
+detection = 0.99997 >= 0.95 (vs contiguous blind heal
+0.977/0.00233/0.99977 at same fanout/budget -- dispersion strictly
+helps here). Adversarial control as pre-fixed: contiguous blind
+healFanout=4 detection 0/13 honest across runs of 4 malicious,
+dispersed blind healFanout=4 detection 13/13 with equivocation
+evidence and zero honest cosignatures. Integrated opt-in:
+`healDispersedPeers` (strided candidate offsets in ring heal +
+rejoin re-heal; non-dispersed path unchanged, stride=1). Residual
+gaps: malicious peers at dispersed positions / a vertex cut of the
+circulant graph can still block, recovery sync still assumes
+malicious refusal is detectable, blind rejoin fail-closed only on
+zero peers contacted. Still opt-in, in-memory; no
+network/persistence/policy claim, 21/12 not thereby a default.
+
+## Cycle: rotating dispersed heal vs vertex cut + blind recovery (thresholds fixed BEFORE running)
+
+Gaps: (a) fixed dispersed offsets {1,6,11,16} at 21/4 form a circulant
+graph whose vertex cut isolates one honest node with 8 malicious at its
+undirected neighbours {1,5,6,10,11,15,16,20}; healRounds=2 repeats the
+same contacts. (b) Recovery sync is an oracle: it retries (<=4x) until
+recoveryFanout honest syncs, i.e. malicious refusal is detectable.
+Mechanisms (opt-in): `healDispersedRotation` -- each heal pass starts
+healFanout offsets later in the dispersed offset list (pass 2 contacts
+{2,7,12,17}), same per-pass fanout/budget, distinct peers across passes,
+so isolating a node needs blocking 16 distinct neighbours at 21/4/2
+passes; `recoveryBlindPeers` -- exactly recoveryFanout distinct
+dispersed-offset contacts, malicious fake-empty and cross-partition
+block count as spent, only observable opted-out/unavailable peers are
+skipped, no retry-until-honest. Regime as dispersed cycle (21/12,
+fanout=2, rounds=6, optIn=1, malicious=0.25, partition w.p. 0.5, honest
+unavailable w.p. 0.30, heal churn w.p. 0.40, rejoin re-heal), now
+healFanout=4 dispersed+rotating blind, recoveryFanout=4 blind (<= the
+oracle's 8-attempt budget). Seeded, real Ed25519, 1000 single-fork +
+3000 partition-aligned split trials.
+
+Pass iff all of: P(honest quorum, single fork) > 0.90;
+P(conflicting quorums, split) < 0.01; mean honest split detection
+>= 0.95; deterministic controls: (i) vertex cut above (8 malicious,
+13 honest, node 0 alone on fork A, rest honest on B, no gossip) --
+fixed dispersed heal detection = 0/13, rotating dispersed heal
+(healRounds=4) detection = 13/13 with zero honest cosignatures;
+(ii) blind recovery cut: unavailable honest node 0 on A, malicious at
+its dispersed offsets {1,6,11,16}, rest honest on B, no gossip/heal --
+blind recoveryFanout=4 spends exactly 4 contacts, detection = 0
+(oracle recoveryFanout=2 retries to an honest peer, detection >= 1;
+that gap is the honest cost of removing the oracle, compensated only
+by later heal). Verdict recorded below only after measurement.
+
+Verdict: **PASS** on all pre-fixed thresholds: P(honest quorum) =
+0.981 > 0.90; P(conflicting quorums) = 0.00133 < 0.01; mean honest
+detection = 0.99996 >= 0.95 (same quorum/conflict as dispersed+oracle
+recovery 0.981/0.00133 -- removing the recovery oracle cost nothing
+measurable here because rotating heal compensates). Controls as
+pre-fixed: vertex cut fixed dispersed detection 0/13, rotating
+13/13 with equivocation evidence and zero honest cosignatures; blind
+recovery cut spent exactly 4 contacts, detection 0, oracle retried
+through (detection >= 1). Integrated opt-in: `healDispersedRotation`
++ `recoveryBlindPeers`; defaults unchanged. Residual gaps: a cut
+blocking all rotated passes (16 neighbours at 21/4/2 passes, more
+with re-heal), blind recovery alone can be cut by 4 dispersed
+malicious and a stale recovered node still cosigns (fake-empty is
+indistinguishable from honest-empty), blind rejoin fail-closed only
+on zero peers contacted. Still opt-in, in-memory; no
+network/persistence/policy claim, 21/12 not thereby a default.
+
+## Cycle: rotating blind recovery + corroboration fail-closed (thresholds fixed BEFORE running)
+
+Residual: blind recovery cut by 4 dispersed malicious; stale recovered
+node cosigns (fake-empty = honest-empty). Mechanisms (opt-in):
+`recoveryRounds` -- blind recovery repeats with offsets rotated
+recoveryFanout per pass (pass 2 contacts {2,7,12,17} at 21/4), total
+<=8 contacts = oracle budget; `recoveryRequireCorroboration` -- a
+recovered node stays unavailable unless >=1 contacted peer returned
+>=1 operator wire (honest seeded peer returns its view, duplicate or
+not; fake-empty/blocked returns none). Regime as previous cycle
+(21/12, fanout=2, rounds=6, optIn=1, malicious=0.25, partition 0.5,
+unavailable 0.30, heal churn 0.40, rotating dispersed heal fanout=4,
+rejoin re-heal), recoveryFanout=4 blind x2 rotating rounds +
+corroboration. Seeded, real Ed25519, 1000 single + 3000 split.
+Pass iff: P(honest quorum)>0.90; P(conflicting)<0.01; mean detection
+>=0.95; controls: (i) 4-malicious dispersed recovery cut, no heal:
+old blind stale cosigns fork A (honest>=1), new fail-closed
+(honest A=0, recoveryFailClosed=1); (ii) rotating pass 2 reaches
+honest B: detection>=1, exactly 8 recovery contacts; (iii) cost:
+honest peers shown nothing (empty views) => no corroboration =>
+fail-closed abstention. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: quorum 0.953>0.90, conflict
+0.00233<0.01, detection 0.9822>=0.95; controls as pre-fixed (stale
+cosign old, fail-closed new; rotating 8 contacts escapes cut; empty
+peers fail-close). Honest cost: below previous 0.981/0.00133/0.99996
+(different seed + corroboration abstentions trade quorum/detection
+for no stale cosign). Integrated opt-in `recoveryRounds` +
+`recoveryRequireCorroboration` (blind path only); defaults unchanged.
+Residual: cut blocking all rotated passes (8 neighbours 21/4/2),
+malicious echoing a wire would fake corroboration (outside
+never-relay model), honest-empty peers cause abstention. Opt-in,
+in-memory; no network/persistence/policy claim.
+
+## Cycle: recovery escalation + distinct-corroborator threshold vs echo (thresholds fixed BEFORE running)
+
+Residual: 2-pass cut (8 neighbours 21/4) blocks blind recovery;
+malicious echoing a wire fakes single-peer corroboration (outside
+never-relay model). Mechanisms (opt-in): `recoveryEscalateUntilCorroborated`
+-- blind recovery passes continue rotating past `recoveryRounds`
+until corroboration threshold met or all offsets exhausted (5 passes
+21/4; good case still stops at 2 passes/8 contacts, escalation only
+when uncorroborated); `recoveryCorroborationMinPeers=7` -- distinct
+peers returning >=1 operator wire required, 7 = floor(21/3)+1, so
+under the validated malicious<1/3 bound (<=6 malicious) at least one
+corroborator is honest and <=6 echoing malicious cannot fake it;
+`echoWire` node flag models malicious echoing its known wire(s) in
+recovery. Regime as previous cycle (21/12, fanout=2, rounds=6,
+optIn=1, malicious=0.25, partition 0.5, unavailable 0.30, heal churn
+0.40, rotating dispersed heal fanout=4, rejoin re-heal),
+recoveryFanout=4 blind, recoveryRounds=2 + escalation + minPeers=7,
+malicious echo enabled. Seeded, real Ed25519, 1000 single + 3000 split.
+Pass iff: P(honest quorum)>0.90; P(conflicting)<0.01; mean detection
+>=0.95; controls: (i) 8-malicious fake-empty 2-pass cut, no heal:
+without escalation fail-closed (honest A=0, recoveryFailClosed=1),
+with escalation pass 3 reaches honest B (detection>=1,
+recoveryFailClosed=0, recoveryContacts>8); (ii) 6-malicious echo cut
+at first 6 contacted offsets (within <1/3 bound), no heal:
+minPeers=1 echo fakes corroboration, stale cosigns A (honest>=1);
+minPeers=7+escalation reaches honest B (detection>=1, honest A=0).
+Verdict only after measurement.
+Verdict: first measurement **FAIL** quorum 0.871<0.90 (immediate
+fail-close before heal wasted heal's partition crossing); mechanism
+extended, thresholds unchanged: fail-close deferred until after
+heal/rejoin, heal wire-returning peers count as corroborators,
+re-checked before cosign. Re-measured **PASS** pre-fixed: quorum
+0.970>0.90, conflict 0.002<0.01, detection 1.000>=0.95; controls as
+pre-fixed (8-cut fail-closed without escalation, escapes with;
+6-echo fakes minPeers=1, minPeers=7 reaches B, honest A=0).
+Integrated opt-in `recoveryEscalateUntilCorroborated` +
+`recoveryCorroborationMinPeers` + `echoWire` adversary; defaults
+unchanged. Residual: >=7 echoing malicious (above validated <1/3
+bound) can fake threshold, cut blocking all recovery neighbours
+plus heal still fail-closes (liveness loss, no stale cosign),
+honest-empty peers cause abstention, escalation costs up to 20
+recovery contacts/node. Opt-in, in-memory; no
+network/persistence/policy claim.
+
+## Cycle: novel-wire escalation vs >=7 echoes + post-rejoin retry (thresholds fixed BEFORE running)
+
+Residual: >=7 echoing malicious fake minPeers=7 and escalation stops
+before reaching any honest peer beyond them; a cut blocking all
+recovery neighbours plus heal fail-closes (liveness loss). Insight:
+echoes return only the already-known wire; an honest peer beyond a
+split returns a novel wire. Mechanisms (opt-in):
+`recoveryEscalateUntilNovelWire` -- with escalation, passes continue
+until corroboration threshold AND a peer returns a wire unknown to
+the recovering node before recovery, or all offsets exhausted (<=20
+contacts at 21/4; single-fork pays exhaustion, then cosigns as
+before); `recoveryRetryAfterRejoin` -- a node still below threshold
+after heal/rejoin re-runs blind recovery once (neighbours churned/
+unavailable during recovery+heal may be back) before fail-close.
+Regime as previous cycle (21/12, fanout=2, rounds=6, optIn=1,
+malicious=0.25 echo, partition 0.5, unavailable 0.30, heal churn
+0.40, rotating dispersed heal fanout=4, rejoin re-heal), recovery
+fanout=4 blind rounds=2 + escalation + minPeers=7 + novel-wire +
+retry, fresh seed. Seeded, real Ed25519, 1000 single + 3000 split.
+Pass iff: P(honest quorum)>0.90; P(conflicting)<0.01; mean detection
+>=0.95; controls: (i) 8-echo 2-pass cut, no heal: old stops at 8
+contacts, stale cosigns A (honest>=1); novel-wire continues past 8,
+reaches honest B (detection>=1, honest A=0, failClosed=0);
+(ii) 16-echo 4-pass cut (>2/3 malicious, 4 honest B left), no heal:
+novel-wire still reaches B (detection>=1, honest A=0);
+(iii) total fake-empty cut (all 20 neighbours malicious, no echo):
+exhaustion fail-closes (honest A=0, recoveryFailClosed=1, 20
+contacts) -- safety kept, liveness loss is the honest bound; a
+total echo cut is transcript-identical to an honest single fork, so
+no mechanism can both cosign there and abstain here (recorded, not
+claimed solved). Verdict only after measurement.
+Verdict: **PASS** pre-fixed: quorum 0.980>0.90, conflict
+0.001<0.01, detection 1.000>=0.95 (fresh seed); controls as
+pre-fixed (8-echo old stale at 8 contacts, novel-wire reaches B;
+16-echo >2/3 still reaches B; total fake-empty cut exhausts 20
+contacts and fail-closes, honest A=0). Integrated opt-in
+`recoveryEscalateUntilNovelWire` + `recoveryRetryAfterRejoin`
+(retry exercised in experiment, not isolated in a control);
+defaults unchanged. Residual: total echo cut indistinguishable
+from honest single fork (above), single-fork recovery now pays
+exhaustion up to 20 contacts/node, honest-empty peers cause
+abstention. Opt-in, in-memory; no network/persistence/policy claim.
+
+## Cycle: abstain-without-novel-wire policy vs total echo cut (thresholds fixed BEFORE running)
+
+Residual: total echo cut (all 20 neighbours echo fork A) is
+transcript-identical to honest single fork, so novel-wire escalation
+exhausts and cosigns stale there. No mechanism distinguishes them;
+the only resolution is a policy choice on the indistinguishable
+transcript. Mechanism (opt-in): `recoveryAbstainWithoutNovelWire` --
+a recovered node that finishes recovery (+heal/rejoin+retry) with no
+wire novel vs before recovery fail-closes instead of cosigning, even
+if corroboration threshold met. Safety bought: total echo cut yields
+no stale cosign. Liveness cost, expected large: in honest single
+fork every recovered node abstains (no novel wire exists), so honest
+quorum rests on never-unavailable honest nodes. Regime as previous
+cycle (21/12, fanout=2, rounds=6, optIn=1, malicious=0.25 echo,
+partition 0.5, unavailable 0.30, heal churn 0.40, rotating dispersed
+heal fanout=4, rejoin re-heal), recovery fanout=4 blind rounds=2 +
+escalation + minPeers=7 + novel-wire + retry + abstain policy, fresh
+seed. Seeded, real Ed25519, 1000 single + 3000 split.
+Pass iff: P(conflicting)<0.01; mean detection>=0.95; P(honest
+quorum)>=0.30 (pre-fixed liveness floor for this safety policy, NOT
+the >0.90 qualification bar of cosign policy -- frontier point, not
+qualification); controls: (i) total echo cut, no heal: cosign policy
+stale cosigns A (honest>=1), abstain policy honest A=0,
+recoveryFailClosed=1, 20 contacts; (ii) honest single fork, all
+neighbours honest A: recovered node abstains (failClosed=1) while
+20 never-unavailable honest still cosign A (cost isolated to
+recovered nodes); (iii) 16-echo cut + 4 honest B: novel wire releases
+abstention, detection>=1, honest A=0, failClosed=0.
+Verdict only after measurement.
+Verdict: **PASS** pre-fixed frontier: quorum 0.433>=0.30 floor,
+conflict 0.001<0.01, detection 1.000>=0.95 (fresh seed); controls as
+pre-fixed (total echo: cosign policy stale, abstain policy honest
+A=0 failClosed=1 20 contacts; honest single fork recovered abstains,
+20 others cosign; 16-echo+honest B novel releases, failClosed=0).
+Integrated opt-in `recoveryAbstainWithoutNovelWire` (requires
+`recoveryRequireCorroboration`; heal/rejoin/retry novel wire releases
+before fail-close); defaults unchanged. Frontier quantified: safety
+vs total echo cut costs honest quorum 0.980->0.433 in this regime
+(unavailable 0.30) -- policy choice for operator, NOT qualification;
+cosign policy remains the >0.90 point with total-echo stale risk
+beyond the <1/3 malicious bound. Residual: abstain policy liveness
+collapse if unavailable fraction grows; single-fork exhaustion cost
+unchanged. Opt-in, in-memory; no network/persistence/policy claim.
+
+## Cycle: minimal quorum-deficit release of no-novel abstainers (thresholds fixed BEFORE running)
+
+Residual: abstain policy quorum 0.433 (liveness cost); any release
+trigger observable in honest single fork is mimickable by a total
+malicious set, so absolute no-stale + full liveness is impossible --
+frontier move must bound stale exposure to the minimum necessary.
+Mechanism (opt-in `recoveryReleaseAbstainersToQuorum`, requires
+abstain policy): no-novel abstainers meeting corroboration defer
+instead of fail-closing; phase-1 cosignatures are collected without
+them; then abstainers whose view matches a checkpoint and who know
+no conflict are released in roster order only up to the deficit
+below target k+floor((n-1)/3) (=18 at 21/12: honest quorum >=k even
+if up to 6 cosigners are malicious, the validated <1/3 bound);
+unreleased abstainers fail-close. Regime as previous cycle (21/12,
+fanout=2, rounds=6, optIn=1, malicious=0.25 echo, partition 0.5,
+unavailable 0.30, heal churn 0.40, rotating dispersed heal fanout=4,
+rejoin re-heal), recovery fanout=4 blind rounds=2 + escalation +
+minPeers=7 + novel-wire + retry + abstain + release, fresh seed.
+Seeded, real Ed25519, 1000 single + 3000 split.
+Pass iff: P(honest quorum)>=0.60 (material recovery from 0.433, NOT
+the >0.90 cosign-policy qualification); P(conflicting)<0.01; mean
+detection>=0.95; controls: (i) total echo cut, no heal: phase-1
+count 20>=18, no release, honest A=0, recoveryFailClosed=1;
+(ii) honest single fork, 10 unavailable: phase-1 11<12, exactly
+deficit 7 released, honest=18, remaining 3 fail-close;
+(iii) near-total 17-echo cut + 3 honest B: phase-1 A count 17,
+exactly 1 stale release (=deficit, bounded exposure), honest A=1.
+Residual pre-declared: withholding malicious (publish <target
+phase-1 cosigns, cosign after release) can induce up to deficit
+stale releases; not modeled as node flag this cycle, bounded by
+deficit and recorded. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: quorum 0.793>=0.60 (recovered from
+0.433 abstain-only, below 0.980 cosign policy), conflict
+0.0017<0.01, detection 1.000>=0.95 (fresh seed); controls as
+pre-fixed (total echo no release honest A=0; honest single 10
+unavailable exactly 7 released honest=18, 3 fail-close; near-total
+17-echo with honest B unavailable exactly 1 stale = deficit).
+Integrated opt-in `recoveryReleaseAbstainersToQuorum` +
+`recoveryReleased` counter; defaults unchanged. Frontier: minimal
+release buys back most liveness, stale exposure bounded by deficit
+below k+floor((n-1)/3); withholding adversary can induce up to
+deficit stale releases (pre-declared, unmodeled). Opt-in,
+in-memory; no network/persistence/policy claim.
+
+## Cycle: withholding adversary vs deficit release (thresholds fixed BEFORE running)
+
+Residual pre-declared last cycle: malicious witnesses who withhold
+phase-1 cosignatures inflate the deficit below target
+k+floor((n-1)/3)=18, inducing extra stale releases, then publish
+late. Model integrated as opt-in node flag `withholdCosign`
+(malicious only): excluded from phase-1 count, cosignatures added
+after the release phase, counted in `withheldLateCosignatures`;
+defaults unchanged. Claim under test is a bound, not safety:
+extra honest stale releases vs the publish variant <= withheld
+count w (candidate-capped), certificate total <= target + w.
+Regime as previous cycle (21/12, fanout=2, rounds=6, optIn=1,
+malicious=0.25 echo+withhold, partition 0.5, unavailable 0.30,
+heal churn 0.40, rotating dispersed heal fanout=4, rejoin re-heal,
+recovery fanout=4 blind rounds=2 + escalation + minPeers=7 +
+novel-wire + retry + abstain + release, fresh seed). Seeded, real
+Ed25519, 1000 single + 3000 split.
+Pass iff: P(honest quorum)>=0.60; P(conflicting)<0.01; mean
+detection>=0.95; controls exact: (i) total 20-echo cut withholding:
+phase-1 0, exactly 1 stale release (publish variant: 0), late A=20,
+total 21; (ii) within-bound manufacture, 6 echo malicious, 14 honest A
+abstainers, 1 honest B unavailable (no novel wire to abstainers;
+control minPeers=6 since 6 echo corroborators cannot reach 7 --
+itself a bound datum; corrected pre-measurement: an available
+honest A would be contaminated by recovered B's sync): publish
+variant releases 12 (honest A=12, total A=18), withhold variant
+releases 14 (honest A=14, late A=6, total A=20=target+2<=
+target+w), increment 2<=w=6 candidate-capped.
+Residual pre-declared: bound does not prevent manufactured stale
+quorum; mitigation (phase-1 floor and/or release cap) is a later
+cycle with its own pre-fixed thresholds. Verdict only after
+measurement.
+Verdict: **PASS** pre-fixed bound: quorum 0.979>=0.60 (withholding
+inflates deficit, releasing nearly all abstainers -- liveness back
+to cosign-policy 0.980, bought with stale exposure), conflict
+0.001<0.01, detection 0.9997>=0.95, mean released/split 0.0017
+(fresh seed); controls exact (total cut withholding 1 stale vs 0
+publish, total A=21; within-bound manufacture increment 2<=w=6,
+total A=20=target+2). Integrated opt-in `withholdCosign` +
+`withheldLateCosignatures`; defaults unchanged. Bound holds but
+manufactured stale quorum is real (14 honest stale in control ii):
+withholding converts deficit release into near-full release
+whenever phase-1 is suppressed. Residual: mitigation cycle --
+phase-1 floor (release only if phase-1>=k-floor((n-1)/3)=6) and/or
+release cap <=floor((n-1)/3)=6 -- with own pre-fixed thresholds.
+Opt-in, in-memory; no network/persistence/policy claim.
+
+## Cycle: withholding mitigation floor+cap (thresholds fixed BEFORE running)
+
+Mitigation of manufactured stale quorum (14 honest stale, control ii
+last cycle): opt-in `recoveryReleaseFloorCap` (requires deficit
+release): release only if phase-1 entries >= k-floor((n-1)/3) (=6 at
+21/12; below that, phase-1 is too suppressed to trust the deficit)
+AND release at most floor((n-1)/3) (=6) abstainers per checkpoint;
+defaults unchanged. Regime as withholding cycle (21/12, fanout=2,
+rounds=6, optIn=1, malicious=0.25 echo+withhold, partition 0.5,
+unavailable 0.30, heal churn 0.40, rotating dispersed heal fanout=4,
+rejoin re-heal, recovery fanout=4 blind rounds=2 + escalation +
+minPeers=7 + novel-wire + retry + abstain + release + floor/cap,
+fresh seed). Seeded, real Ed25519, 1000 single + 3000 split.
+Pass iff: P(honest quorum)>=0.60 (same bar as prior cycles, NOT
+0.979 unmitigated); P(conflicting)<0.01; mean detection>=0.95;
+controls exact: (i) total 20-echo cut withholding: phase-1 A=0<6,
+0 stale releases (was 1), honest A=0, late A=20, total A=20;
+(ii) within-bound manufacture (6 echo+withhold, 14 honest A
+abstainers, 1 honest B unavailable, minPeers=6): phase-1 A=0<6,
+0 releases (was 14), honest A=0, total A=6 -- manufactured stale
+quorum blocked; (iii) honest single fork, 10 unavailable, no
+malicious: phase-1=11>=6, deficit 7 capped to exactly 6 released,
+honest=17>=k=12, remaining 4 fail-close -- cap costs 1 vs target
+18, quorum retained. Residual pre-declared: adversary publishing
+exactly floor-many phase-1 cosigns can still induce up to cap=6
+stale releases; floor is on total entries, not honest count
+(unobservable). Verdict only after measurement.
+Verdict: **PASS** pre-fixed: quorum 0.975>=0.60 (vs 0.979
+unmitigated -- floor/cap costs ~nothing in regime, phase-1 usually
+>=6 single-fork), conflict 0.0017<0.01, detection 1.000>=0.95,
+mean released/split 0 (fresh seed); controls exact (total cut 0
+stale was 1; manufacture 0 releases was 14, total A=6 no quorum;
+honest cap 6, honest=17>=k, 4 fail-close). Integrated opt-in
+`recoveryReleaseFloorCap`; defaults unchanged (prior withholding/
+deficit suites re-pass, 0.979/0.001 reproduced). Residual: publish-
+exactly-floor adversary can still induce up to cap=6 stale; floor
+on total entries, not honest count. Opt-in, in-memory; no
+network/persistence/policy claim.
+
+## Cycle: honest-floor release cap (thresholds fixed BEFORE running)
+
+Residual last cycle: publish-exactly-floor adversary (6 malicious
+phase-1 cosigns, all malicious within bound=floor((n-1)/3)=6) passes
+floor k-bound=6 and induces up to cap=6 stale releases, manufacturing
+quorum (6 malicious + 6 stale honest = k=12). Mitigation candidate,
+opt-in `recoveryReleaseHonestFloorCap` (requires deficit release):
+release at most max(0, phase1-bound) abstainers -- stale releases
+never exceed the guaranteed-honest phase-1 count (phase1 minus worst
+case bound malicious); subsumes floor (phase1<=bound releases 0).
+Defaults unchanged. Regime as floor+cap cycle (21/12, fanout=2,
+rounds=6, optIn=1, malicious=0.25 echo+withhold, partition 0.5,
+unavailable 0.30, heal churn 0.40, rotating dispersed heal fanout=4,
+rejoin re-heal, recovery fanout=4 blind rounds=2 + escalation +
+minPeers=7 + novel-wire + retry + abstain + release + honest-floor
+cap, fresh seed). Seeded, real Ed25519, 1000 single + 3000 split.
+Pass iff: P(honest quorum)>=0.60; P(conflicting)<0.01; mean
+detection>=0.95; controls exact: (i) publish-exactly-floor
+manufacture (6 echo malicious publishing, 14 honest A abstainers, 1
+honest B unavailable, minPeers=6): phase1=6, cap 0, 0 releases (old
+floor+cap: 6 stale, total 12 manufactured quorum), honest A=0, total
+A=6, no quorum; (ii) mixed phase1=9 (6 malicious publishing + 3 honest
+A available, 11 honest A abstainers, 1 honest B unavailable,
+minPeers=6): cap 3, exactly 3 stale releases, honest A=6<k, total
+A=12 -- quorum only with malicious help, stale bounded by guaranteed
+honest 3; (iii) honest single fork, 10 unavailable, no malicious:
+phase1=11, cap 5, exactly 5 released (old cap 6), honest=16>=k=12,
+5 fail-close. Residual pre-declared: phase1 in (bound,k) honest-only
+regimes releases less than floor+cap (liveness cost measured, not
+assumed); cap trusts bound on malicious count. Verdict only after
+measurement.
+Verdict: **PASS** pre-fixed: quorum 0.882>=0.60, conflict
+0.001<0.01, detection 1.000>=0.95, mean released/split 0 (fresh
+seed); controls exact (publish-exactly-floor 0 releases, total A=6 no
+quorum, was 6 stale/total 12 under floor+cap; mixed phase1=9 exactly
+3 stale, honest 6<k, total 12, B holder opted out to avoid recovered-B
+contamination making phase1=8; honest cap 5, honest=16>=k, 5
+fail-close; prior floor+cap controls re-pass). Integrated opt-in
+`recoveryReleaseHonestFloorCap`; defaults unchanged. Cost is real:
+quorum 0.882 vs 0.975 floor+cap (fresh seeds, indicative) -- stale
+bound tightened from cap 6 to guaranteed-honest count, paid in
+liveness when phase1 in (bound,k). Residual: hybrid/two-stage release
+recovering liveness without reopening publish-exactly-floor is a
+later cycle; cap trusts bound on malicious count. Opt-in, in-memory;
+no network/persistence/policy claim.
+
+## Cycle: hybrid corroboration release (thresholds fixed BEFORE running)
+
+Residual last cycle: honest-floor cap PASS but quorum 0.882 vs 0.975
+floor+cap; hybrid must recover liveness without reopening
+publish-exactly-floor. Candidate opt-in
+`recoveryReleaseHybridCorroboration` (with honest-floor cap): an
+abstainer whose distinct wire-returning corroborators (recovery +
+heal + retry, none novel) reach T=n-k+bound+1=16 (n=21,k=12,bound=6)
+may release beyond the honest-floor cap, up to full deficit
+k+bound-phase1; others stay capped at max(0,phase1-bound). Arithmetic
+(trusting malicious<=bound): >=T-bound=10 corroborators are honest
+and none returned a novel wire, so honest holders of a conflicting
+view <= n-T=5 and any conflicting total <=5+bound=11<k -- full
+release cannot complete a conflicting quorum. Defaults unchanged.
+Regime/seed sizes as honest-floor cycle, fresh seed. Pass iff:
+P(honest quorum)>=0.93 (recover >=half the 0.882->0.975 gap);
+P(conflicting)<0.01; mean detection>=0.95; controls exact:
+(i) publish-exactly-floor: 0 releases, total A=6, no quorum
+(corroborators=6<T); (ii) mixed phase1=9: exactly 3 releases,
+honest=6, total=12 (corroborators=9<T); (iii) honest single, 10
+unavailable, no heal: exactly 5 releases, honest=16 (corroborators
+11<T); (iv) honest single, 10 unavailable, heal+rejoin+retry:
+corroborators>=T, full deficit 7 releases, honest=18. Residual
+pre-declared: trusts bound on malicious count; corroborator count
+is transcript evidence, not identity proof. Verdict only after
+measurement.
+Verdict: first measurement **FAIL** quorum 0.869<0.93 (controls exact;
+paired diag 300 single: hybrid 0.873 = cap-only 0.873, releases
++0.04 -- outbound corroborators median ~14<T=16, partition blocks
+recovery contacts). Mechanism extended, thresholds unchanged:
+corroborators = distinct peers who ever delivered wires to the
+candidate (gossip + recovery + heal, inbound and outbound; any
+honest conflicting peer would have delivered its wire, and
+knowsConflict still blocks release), T corrected to n-k+bound=15
+(remaining n-1-T=5, conflicting total <=5+bound=11<k). Paired diag:
+0.937 vs 0.873 cap-only. Re-measured **PASS** pre-fixed: quorum
+0.938>=0.93, conflict 0.0017<0.01, detection 1.000>=0.95, mean
+released/split 0; controls exact (publish-exactly-floor 0 releases
+total 6 no quorum; mixed exactly 3, honest 6, total 12; honest
+no-heal exactly 5, honest 16; honest heal+retry full deficit 7,
+honest 18; prior release controls re-pass 12/12). Integrated opt-in
+`recoveryReleaseHybridCorroboration`; defaults unchanged. Liveness
+recovered 0.882->0.938 toward floor+cap 0.975 without reopening
+publish-exactly-floor. Residual: trusts bound on malicious count;
+wire-peer count is transcript evidence, not identity proof; quorum
+still below floor+cap when wire peers <15. Opt-in, in-memory; no
+network/persistence/policy claim.
+
+## Cycle: corroboration sweep release (thresholds fixed BEFORE running)
+
+Residual last cycle: hybrid PASS quorum 0.938 vs floor+cap 0.975;
+candidates with wire peers <T=15 stay capped although the post-heal
+delivering pool (honest available + echo malicious) may reach T --
+blind recovery/retry coverage is offset-rotated and partition/churn
+timing wastes contacts. Candidate opt-in
+`recoveryReleaseCorroborationSweep` (requires hybrid+honest-floor):
+before decision, each abstain candidate sweeps every available
+opted-in non-candidate peer not already a wire peer (post-heal, so
+crosses partition like heal; candidates excluded so abstainers
+cannot corroborate each other and reopen manufacture), honest sync
+or echo delivery counts as wire peer, then hybrid T=n-k+bound=15
+applies unchanged. Defaults unchanged. Regime/seed sizes as hybrid
+cycle, fresh seed. Pass iff: P(honest quorum)>=0.95 (recover
+>=~1/3 of 0.938->0.975 gap); P(conflicting)<0.01; mean
+detection>=0.95; controls exact: (i) publish-exactly-floor: 0
+releases, total A=6 (sweep pool=6<T); (ii) mixed phase1=9: exactly
+3, honest=6, total=12 (pool=9<T); (iii) honest single, 10
+unavailable, no heal: exactly 5, honest=16 (pool=11<T); (iv)
+distinguishing: 6 candidates, 9 honest available, 6 echo+withhold
+malicious, novel-escalation off (pre-sweep wire peers ~8<T, cap
+3): sweep pool=15=T, exactly 6 releases, honest=15; same without
+sweep exactly 3, honest=12. Sweep contacts reported. Residual
+pre-declared: trusts bound; sweep is O(n) contacts/candidate,
+transcript evidence not identity proof; pool<T still capped.
+Verdict only after measurement.
+Verdict: **PASS** pre-fixed: quorum 0.971>=0.95, conflict
+0.002<0.01, detection 1.000>=0.95, mean released/split 0 (fresh
+seed, 1000 single + 3000 split); controls exact (publish-exactly-
+floor 0 releases total 6; mixed exactly 3 honest 6 total 12;
+honest no-heal exactly 5 honest 16; distinguishing sweep pool
+15=T exactly 6 releases honest 15 vs without sweep cap 3 honest
+12; prior hybrid/honest-floor/mitigation controls re-pass 12/12).
+Integrated opt-in `recoveryReleaseCorroborationSweep` +
+`corroborationSweepContacts` counter; defaults unchanged.
+Liveness 0.938->0.971, near floor+cap 0.975, without reopening
+manufacture (candidates excluded from sweep). Residual: trusts
+bound; O(n) sweep contacts/candidate; pool<T still capped;
+transcript evidence, not identity proof. Opt-in, in-memory; no
+network/persistence/policy claim.
+
+## Cycle: corroboration sweep early-stop (thresholds fixed BEFORE running)
+
+Residual last cycle: sweep is O(n) contacts/candidate and contacts
+every eligible non-wire peer even after wire peers reach hybrid
+T=n-k+bound=15, and even after a novel wire already blocks release.
+Candidate opt-in `recoveryReleaseCorroborationSweepEarlyStop`
+(requires sweep+hybrid+honest-floor): stop sweeping a candidate once
+wire peers >=T or the candidate knows a split; hybrid arithmetic is
+unchanged (T no-novel wire peers already bound conflicting total
+<= (n-1-T)+bound = 11 < k=12, trusting malicious<=bound=6), so
+unswept peers cannot reopen a conflicting quorum under the same
+assumption. Defaults unchanged; witness stays opt-in. Regime/seed
+sizes as sweep cycle, fresh seed, paired full-sweep vs early-stop on
+identical per-trial specs/seeds (1000 single + 3000 split).
+Pass iff: early-stop P(honest quorum)>=0.95 and paired quorum delta
+vs full sweep >=-0.005; P(conflicting)<0.01; mean detection>=0.95;
+mean sweep contacts/candidate reduced >=25% vs paired full sweep;
+controls exact: (i) distinguishing pool=15=T: exactly 6 releases,
+honest=15 (same as full sweep); (ii) pool>T honest single (6
+candidates, 15 honest available, no malicious): same releases/honest
+as full sweep with strictly fewer sweep contacts; (iii)
+publish-exactly-floor manufacture: 0 releases, total A=6, no quorum.
+Residual pre-declared: trusts bound; early-stop forgoes novel-wire
+detection from unswept peers (detection measured, not assumed);
+transcript evidence, not identity proof. Verdict only after
+measurement.
+Verdict: **PASS** pre-fixed: quorum early 0.973>=0.95, paired full
+0.973 (delta 0), conflict 0.00233<0.01, detection 1.000>=0.95,
+sweep contacts/candidate 0.224 vs 3.343 full (reduction 93.3%>=25%;
+most candidates already reach T via gossip/recovery/heal wire
+peers, full sweep was mostly redundant contacts); controls exact
+(distinguishing pool=15 exactly 6 releases honest 15;
+publish-exactly-floor 0 releases total 6 no quorum; pool>T control
+corrected: 6 candidates cap pool at exactly T=15 saving nothing
+(48=48 contacts, first run), corrected to 4 candidates/pool 17 --
+same releases/honest, strictly fewer contacts). Integrated opt-in
+`recoveryReleaseCorroborationSweepEarlyStop` +
+`corroborationSweepCandidates` counter; defaults unchanged.
+Residual: trusts bound; unswept peers' novel wires forgone
+(detection still 1.000 in regime); transcript evidence, not
+identity proof. Opt-in, in-memory; no network/persistence/policy
+claim.
