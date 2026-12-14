@@ -1467,3 +1467,281 @@ attester; tampered import throws). Integrated opt-in
 cold restart with only an old snapshot still needs an external epoch
 anchor; unsigned guard state trusts caller storage unless
 stateSigner set. Opt-in; no network/policy claim.
+
+## Cycle: external epoch anchor checkpoint floor (thresholds fixed BEFORE running)
+
+Residual last cycles: merge protects a LIVE guard/attester, but a cold
+restart handed only an older validly signed snapshot (or no state at
+all) rolls the epoch window back undetected -- first-seen epoch is
+trusted. Candidate opt-in: an external anchor (independent signer,
+not the operator/witness) countersigns an epoch checkpoint
+`{v:1,kind:'zion-release-audit-epoch-anchor',anchor,subject,epoch,
+count}` where subject is the guard operator id or the attester
+witness id and count is nonces/heads held at that epoch.
+`createReleaseAuditEpochAnchorCheckpoint({signer,subject,epoch,
+count})` mints it; guard accepts `{anchorPublicKey,
+anchorCheckpoints:[...]}`, attester `{anchorPublicKey,
+anchorCheckpoint}`. Enforcement, fail-closed: malformed/tampered/
+foreign-anchor/duplicate-subject checkpoints throw at construction;
+restored or imported state below the floor (epoch lower, or equal
+epoch with count shrunk, or anchored subject absent) throws; a cold
+guard with no state rejects bundles below the floor `stale-epoch`
+and a cold attester refuses to attest below the floor, so deleting
+state no longer resets the window. Defaults unchanged (no anchor =
+prior behavior); witness opt-in. Pass iff: (i) randomized floor
+invariant 200/200 (seeded): state epoch<count-floor variants below
+floor always throw, at/above floor always restore; (ii) controls
+exact at 31/18 distinguishing: cold guard + floor epoch 8 rejects
+epoch-7 bundle `stale-epoch`, accepts epoch 8 fresh, replay then
+`replay-nonce`; guard restored from epoch-7 state + floor 8 throws,
+from epoch-8 state + floor 8 restores; cold attester + floor 8
+refuses epoch 7, signs epoch 8; attester restored from signed
+epoch-7 state + floor 8 throws; tampered checkpoint, wrong anchor
+key, duplicate subject, subject mismatch (attester) all throw;
+(iii) no-anchor defaults unchanged (epoch-7 cold guard still fresh).
+Residual pre-declared: anchor signer honesty/freshness of the
+checkpoint itself is out of band (a stale checkpoint only lowers the
+floor to its epoch); equal-epoch count floor cannot detect swapping
+which nonces/heads are held, only shrinking; anchor does not stop a
+malicious witness. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized anchor floor invariant
+200/200 (below floor / equal-epoch count-shrink throws, at/above
+restores); controls exact at 31/18 (cold guard + floor 8: epoch 7
+`stale-epoch`, epoch 8 fresh, replay `replay-nonce`; epoch-7 state +
+floor 8 throws, epoch-8 state restores, absent subject throws,
+below-floor import throws atomically; cold attester + floor 8
+refuses 7 signs 8, signed epoch-7 state + floor 8 throws;
+subject-mismatch/tampered/wrong-anchor/duplicate-subject throw;
+no-anchor cold epoch 7 still fresh). Integrated opt-in
+`createReleaseAuditEpochAnchorCheckpoint` +
+`{anchorPublicKey,anchorCheckpoint(s)}` on guard and attester;
+defaults unchanged. Residual: anchor honesty/checkpoint freshness
+out of band (stale checkpoint = lower floor); equal-epoch count
+floor detects shrinking, not nonce/head substitution; malicious
+witness unbounded by this. Opt-in; no network/policy claim.
+
+## Cycle: caller disk persistence for guard/attester/anchor state (thresholds fixed BEFORE running)
+
+Residual: guard/attester/anchor state is JSON-safe but persistence is
+the caller's problem -- a naive `writeFileSync(JSON.stringify(state))`
+tears on crash, and a naive load that treats corruption as "no state"
+silently resets the epoch window (exactly the rollback the anchor
+floor exists to catch, and without an anchor it is undetected).
+Candidate opt-in: `src/witness-release-audit-state-file-experimental.js`
+`createReleaseAuditStateFileStore(path,{maxBytes})` with `save(state)`/
+`load()` for the three state kinds (freshness guard, attester, epoch
+anchor checkpoint): envelope `{v:1,kind,state,checksum}` (SHA-256 over
+the state JSON; corruption detection only -- authenticity stays with
+the signed state/anchor inside), atomic tmp-file (`wx`, mode 0600) +
+fsync + rename + directory fsync (same pattern as the peer-admission
+file store), bounded no-follow read on load. Fail-closed contract:
+missing file loads `null` (cold start is explicit), anything present
+but truncated/corrupt/checksum-mismatched/unknown-kind/oversize/
+symlinked throws -- never silently `null`. Defaults unchanged;
+witness opt-in, nothing wired into default paths. Pass iff:
+(i) randomized round-trip 200/200 (seeded guard-shaped states:
+save then load deep-equals, file mode 0600); (ii) controls exact:
+ENOENT loads null; truncated file, checksum tamper, unknown state
+kind, oversize save and oversize load all throw; planted torn tmp
+file beside a good state is ignored (load returns the good state);
+second save replaces (load returns newest); symlink to a valid state
+file is refused on load. Residual pre-declared: single-process only
+(atomic rename is not a cross-process lock); checksum does not stop
+a hostile writer -- rollback to an older VALID envelope is only
+detected with the anchor floor (next cycle); directory permissions
+are the caller's. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized round-trip 200/200 with mode
+0600; controls exact (ENOENT null; truncated/checksum-tamper/
+oversize-save/oversize-load/symlink all throw fail-closed, never
+null; torn tmp leftover ignored; second save replaces; attester and
+anchor kinds round-trip, unknown kind refused). Integrated opt-in
+`createReleaseAuditStateFileStore` in
+`src/witness-release-audit-state-file-experimental.js`; defaults
+unchanged. Residual: single-process only; checksum is corruption
+detection, not hostile-writer protection -- rollback to an older
+valid envelope needs the anchor floor; directory permissions are
+the caller's. Opt-in; no network/policy claim.
+
+## Cycle: file-backed guard/attester with anchor + auto-persist (thresholds fixed BEFORE running)
+
+Residual: cycles above give the pieces (signed state, anchor floor,
+atomic file store) but the caller must wire load -> construct with
+anchor -> save after every advance, and forgetting any step silently
+reopens rollback/replay. Candidate opt-in in the state-file module:
+`openReleaseAuditFreshnessGuardFile({statePath|store, anchorPaths,
+anchorPublicKey, stateSigner, ...})` and
+`openReleaseAuditAttesterFile({statePath|store, anchorPath,
+anchorPublicKey, cosigner, ...})`: load state file (missing = cold,
+corrupt throws), load every configured anchor checkpoint file
+(missing/corrupt anchor file throws -- never silently unanchored),
+construct with floors, and auto-persist `exportState()` after every
+fresh verify / issued attestation; a persist failure withholds the
+fresh verdict / signature (`state-persist-failed` / null) instead of
+claiming durability it did not get. Defaults unchanged; witness
+opt-in. Pass iff: (i) randomized file+anchor floor invariant 100/100
+(seeded: saved state epoch vs floor epoch, open throws iff below
+floor or equal-epoch count-shrunk); (ii) controls exact at 31/18
+distinguishing: guard file epoch-7 fresh, reopen (restart) replay
+`replay-nonce`, epoch-8 fresh, reopen stale-7 `stale-epoch`;
+attester file signs epoch 8, reopen refuses epoch 7, idempotent
+epoch 8; rollback attack: state file overwritten with the older
+valid epoch-7 envelope + anchor floor 8 -> open throws, while the
+same file WITHOUT anchor opens and replays epoch 7 fresh (residual
+distinguishing control, proving the anchor is what catches it);
+state file deleted/absent + anchor floor 8 -> cold open, epoch 7
+`stale-epoch`, epoch 8 fresh; configured-but-missing anchor file
+throws; corrupt state file throws; persist failure (injected store)
+withholds fresh verdict and attestation. Residual pre-declared:
+in-memory state has advanced when persist fails (restart may replay
+that one bundle/attestation -- availability vs durability tradeoff,
+verdict withheld so caller knows); anchor checkpoint must be
+refreshed by the external anchor as epochs advance or the floor
+lags; single-process. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized file+anchor floor invariant
+100/100; controls exact at 31/18 (guard file restart: replay
+`replay-nonce`, epoch-8 fresh, stale-7 after second restart;
+attester file restart refuses 7, idempotent 8; rollback to the older
+valid epoch-7 envelope + anchor floor 8 throws on open, same file
+without anchor opens and replays fresh -- anchor is what catches
+it; absent state + floor 8: epoch 7 `stale-epoch`, epoch 8 fresh;
+missing configured anchor file throws; corrupt state file throws
+fail-closed; injected persist failure withholds fresh verdict
+`state-persist-failed` and attestation). Integrated opt-in
+`openReleaseAuditFreshnessGuardFile`/`openReleaseAuditAttesterFile`
+with auto-persist; defaults unchanged. Residual: in-memory advance
+on persist failure may replay one item after restart (verdict
+withheld); anchor floor lags until the external anchor refreshes
+it; single-process. Opt-in; no network/policy claim.
+
+## Cycle: monotonic anchor checkpoint refresh (thresholds fixed BEFORE running)
+
+Residual: the anchor floor lags until the external anchor refreshes
+it, and refreshing was manual mint+save -- a stale snapshot fed to a
+naive refresh would silently LOWER the floor, reopening the rollback
+window the anchor exists to close. Candidate opt-in in the state-file
+module: `refreshReleaseAuditEpochAnchorFile({anchorPath, signer,
+subject, epoch, count})` loads any existing checkpoint file (corrupt,
+foreign-signer, wrong-kind or subject-mismatched throws, file
+untouched), refuses a downgrade (lower epoch, or equal epoch with
+lower count) with `ZION_WITNESS_ANCHOR_DOWNGRADE` leaving the file
+byte-identical, no-ops on an equal floor (`updated:false`), otherwise
+atomically saves the new checkpoint (`updated:true`); a missing file
+creates it. Plus `releaseAuditAnchorFloorFromSnapshot(snapshot,
+subject)` deriving `{subject, epoch, count}` from a guard snapshot
+(array, per-operator nonce count) or attester snapshot
+(`{epoch, attested}`), throwing on absent operator / null epoch, so
+the anchor does not hand-copy counts. Defaults unchanged; witness
+opt-in. Pass iff: (i) randomized refresh invariant 200/200 (seeded
+existing vs proposed floors: refresh succeeds iff proposed >=
+existing lexicographically by (epoch,count), stored floor afterwards
+= max of the two, downgrade leaves stored checkpoint unchanged);
+(ii) controls exact: missing file creates; equal refresh is a no-op
+returning the existing checkpoint; subject mismatch, corrupt file and
+foreign-signer checkpoint all throw with file unchanged; snapshot
+derivation exact for guard and attester shapes, absent operator and
+null attester epoch throw; refreshed floor 8 then catches an epoch-7
+guard state file on open (integration). Residual pre-declared: the
+anchor signer must still obtain a truthful current snapshot out of
+band -- refresh monotonicity stops lowering, it cannot stop minting a
+floor above reality (which only denies service) or a malicious anchor;
+single-process. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized refresh invariant 200/200
+(succeeds iff proposed >= existing, stored floor = max, downgrade
+unchanged); controls exact (create/advance/equal no-op byte-identical,
+downgrade `ZION_WITNESS_ANCHOR_DOWNGRADE` byte-identical, subject
+mismatch/corrupt/foreign/wrong-kind throw untouched, snapshot
+derivation exact guard+attester with absent/null throwing, refreshed
+floor 8 catches epoch-7 guard state on open). Integrated opt-in
+`refreshReleaseAuditEpochAnchorFile` +
+`releaseAuditAnchorFloorFromSnapshot`; defaults unchanged. Residual:
+anchor needs a truthful current snapshot out of band; malicious
+anchor unbounded; single-process. Opt-in; no network/policy claim.
+
+## Cycle: live state import/sync for file-backed guard/attester (thresholds fixed BEFORE running)
+
+Residual: monotonic `importState` exists on the in-memory
+guard/attester and auto-persist exists on the file wrappers, but a
+live file-backed instance cannot sync a newer state (restored backup,
+peer process handoff, operator checkpoint) without restart -- and a
+hand-rolled merge-then-save can forget the persist step, so the
+merged window is lost on the next restart. Candidate opt-in: both
+file wrappers gain `importState(state)` (underlying monotonic merge,
+anchor floor enforced, atomic on validation failure, then persist
+the merged state; persist failure throws instead of silently
+claiming durability) and `importStateFile(path)` (load via the state
+file store; missing/corrupt/wrong-kind sync source throws -- a sync
+source is never a cold start -- then `importState`). Defaults
+unchanged; witness opt-in. Pass iff: (i) randomized guard sync
+invariant 100/100 (seeded live vs imported epoch/nonce sets: merged
+snapshot = higher epoch wholesale or equal-epoch union, never
+decreases, and the persisted file reloads to exactly the merged
+state); (ii) controls exact at 31/18 distinguishing: guard file at
+epoch 7 importing an epoch-8 state file then rejects epoch 7
+`stale-epoch` and epoch-8 replay `replay-nonce`, and a reopened guard
+file keeps both rejections (persisted); attester file at epoch 7
+importing signed epoch-8 state refuses epoch 7 and stays idempotent
+at epoch 8 after reopen; importing an older state never rolls back
+(guard and attester); missing/corrupt/wrong-kind import file throws
+with live snapshot and state file unchanged; injected persist failure
+on import throws. Residual pre-declared: on persist failure the
+in-memory merge has still advanced (same tradeoff as verify/attest,
+verdict withheld by throwing); sync source authenticity is the signed
+state / stateSigner / anchor floor, unsigned guard sync trusts the
+file; single-process. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized guard sync invariant 100/100
+(merged = max/union, never decreases, persisted file reloads to the
+merged state); controls exact at 31/18 (guard epoch 7 + sync epoch 8:
+stale-7/replay-8 live and after reopen, older import no rollback;
+attester epoch 7 + signed sync epoch 8: refuses 7, idempotent 8,
+persisted; missing/corrupt/wrong-kind sync source throws with
+snapshot and file unchanged; persist failure on import throws).
+Integrated opt-in `importState`/`importStateFile` on both file
+wrappers; defaults unchanged. Residual: in-memory merge advances on
+persist failure (throws, durability not claimed); unsigned guard sync
+trusts the file absent stateSigner/anchor; single-process. Opt-in;
+no network/policy claim.
+
+## Cycle: transactional persist-failure rollback (thresholds fixed BEFORE running)
+
+Residual repeated three cycles: when auto-persist fails, the verdict
+is withheld but in-memory state has already advanced -- a retry after
+disk recovery is rejected `replay-nonce` / refused as equivocation,
+and a restart may replay the one item, so a transient disk error
+permanently burns a fresh bundle/attestation. Candidate opt-in, same
+file wrappers, no API change: capture `exportState()` before
+verify/attest/import; on persist failure rebuild the in-memory
+guard/attester from that pre-state (empty pre-state rebuilds as cold
+`state:null`, preserving anchor-floor cold semantics) and only then
+withhold the verdict (`state-persist-failed` / null / import throws).
+Retry after recovery must behave as if the failed attempt never
+happened. Defaults unchanged; witness opt-in. Pass iff:
+(i) randomized import rollback invariant 100/100 (seeded live vs
+imported guard states, store failing on the import persist: import
+throws, live snapshot byte-equal to pre-import, retry with a healthy
+store merges to max/union); (ii) controls exact at 31/18
+distinguishing: guard verify with failing store returns
+`state-persist-failed` with snapshot unchanged, retry of the SAME
+bundle after recovery is fresh (not `replay-nonce`), then replay
+rejects; attester attest with failing store returns null with
+snapshot unchanged, retry of the same head after recovery signs,
+stale epoch still refused; anchored cold guard (floor epoch 8, no
+state) verify epoch 8 with failing store withholds and rolls back to
+cold, retry fresh, epoch 7 still `stale-epoch`; import persist
+failure rolls back and retry merges (guard control). Residual
+pre-declared: if rebuilding from pre-state itself throws (e.g. state
+holds other operators but not the anchored subject, which a restart
+would also refuse), the advanced instance is kept and the verdict is
+still withheld -- old behavior, never a false fresh; a crash between
+advance and persist is unchanged (nothing was claimed fresh);
+single-process. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized import rollback invariant
+100/100 (persist failure throws, export byte-equal to pre-import,
+healthy retry merges to max/union); controls exact at 31/18 (guard
+`state-persist-failed` snapshot empty, same-bundle retry fresh then
+replay; attester null snapshot null-epoch, same-head retry signs,
+stale refused; anchored cold floor 8: withheld+cold rollback, retry
+fresh, epoch 7 stale; import rollback+retry merge). Integrated in
+both file wrappers, no API change; defaults unchanged. Residual:
+rebuild-throws fallback keeps advanced instance with verdict withheld;
+crash between advance and persist unchanged; single-process. Opt-in;
+no network/policy claim.

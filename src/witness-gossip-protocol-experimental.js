@@ -346,6 +346,72 @@ export function attestReleaseAuditHead({ records, head, context = null,
   } catch { return null; }
 }
 
+// External epoch anchor checkpoint: an independent anchor signer
+// countersigns {subject, epoch, count} (subject = guard operator id
+// or attester witness id; count = nonces/heads held at that epoch),
+// giving guard/attester an epoch floor that survives state deletion
+// or rollback to an older validly signed snapshot on cold restart.
+// Opt-in only; anchor honesty/checkpoint freshness are out of band.
+const ANCHOR_KIND = 'zion-release-audit-epoch-anchor';
+const anchorBytes = (anchor, subject, epoch, count) => Buffer.from(
+  `${ANCHOR_KIND}-v1\n${JSON.stringify([anchor, subject, epoch, count])}\n`);
+const validAnchorFields = (subject, epoch, count) =>
+  typeof subject === 'string' && !!subject && subject.length <= 1024 &&
+  Number.isSafeInteger(epoch) && epoch >= 0 &&
+  Number.isSafeInteger(count) && count >= 0 && count <= 65536;
+export function createReleaseAuditEpochAnchorCheckpoint(
+    { signer, subject, epoch, count } = {}) {
+  if (!signer?.privateKey || !signer?.publicKey ||
+      !validAnchorFields(subject, epoch, count))
+    throw new Error('invalid release audit epoch anchor checkpoint');
+  const anchor = keyId(signer.publicKey);
+  return { v: 1, kind: ANCHOR_KIND, anchor, subject, epoch, count,
+    signature: sign(null, anchorBytes(anchor, subject, epoch, count),
+      signer.privateKey).toString('base64') };
+}
+function parseAnchorCheckpoint(checkpoint, anchorPublicKey) {
+  const bad = () => {
+    throw new Error('invalid release audit epoch anchor checkpoint'); };
+  if (!anchorPublicKey || !checkpoint || checkpoint.v !== 1 ||
+      checkpoint.kind !== ANCHOR_KIND ||
+      checkpoint.anchor !== keyId(anchorPublicKey) ||
+      !validAnchorFields(checkpoint.subject, checkpoint.epoch,
+        checkpoint.count) ||
+      typeof checkpoint.signature !== 'string') bad();
+  try {
+    if (!verify(null, anchorBytes(checkpoint.anchor, checkpoint.subject,
+        checkpoint.epoch, checkpoint.count), anchorPublicKey,
+        Buffer.from(checkpoint.signature, 'base64'))) bad();
+  } catch (e) {
+    if (e.message ===
+        'invalid release audit epoch anchor checkpoint') throw e;
+    bad();
+  }
+  return { subject: checkpoint.subject, epoch: checkpoint.epoch,
+    count: checkpoint.count };
+}
+export function verifyReleaseAuditEpochAnchorCheckpoint(checkpoint,
+    anchorPublicKey) {
+  try { parseAnchorCheckpoint(checkpoint, anchorPublicKey); return true; }
+  catch { return false; }
+}
+// subject -> {epoch, count}; duplicate subjects throw (ambiguous floor).
+function parseAnchorFloors(checkpoints, anchorPublicKey) {
+  const floors = new Map();
+  for (const cp of checkpoints) {
+    const f = parseAnchorCheckpoint(cp, anchorPublicKey);
+    if (floors.has(f.subject))
+      throw new Error('invalid release audit epoch anchor checkpoint');
+    floors.set(f.subject, f);
+  }
+  return floors;
+}
+// A held state satisfies a floor iff epoch is above it, or equal
+// with at least the anchored count (shrinking at equal epoch is a
+// rollback). Absent state (epoch null) never satisfies a floor.
+const meetsFloor = (epoch, count, floor) => epoch !== null &&
+  (epoch > floor.epoch || (epoch === floor.epoch && count >= floor.count));
+
 // Anti-rollback attester: stateful wrapper over the verified
 // attestation. State advances only on a signature actually issued,
 // so a forged transcript cannot poison the epoch window. Refuses
@@ -353,9 +419,10 @@ export function attestReleaseAuditHead({ records, head, context = null,
 // (operator equivocation within an epoch); same-head re-attestation
 // is idempotent. Opt-in persistence: exportState()/restore via
 // {state}, always signed by the cosigner key, strict fail-closed
-// validation, so a restart no longer forgets. Replacing state with
-// an older validly signed snapshot is undetected without an external
-// epoch checkpoint (see docs).
+// validation, so a restart no longer forgets. Opt-in external epoch
+// anchor ({anchorPublicKey, anchorCheckpoint}) floors the epoch so
+// rollback to an older signed snapshot -- or deleting state -- is
+// detected/refused on cold restart (see docs).
 const ATTESTER_STATE_KIND = 'zion-release-audit-attester';
 const attesterStateBytes = (witness, epoch, heads) => Buffer.from(
   `${ATTESTER_STATE_KIND}-state-v1\n${JSON.stringify([witness, epoch, heads])}\n`);
@@ -391,13 +458,24 @@ function parseAttesterState(state, cosigner, maxHeadsPerEpoch) {
 }
 export function createReleaseAuditAttester(cosigner,
     { requireEpochNonce = true, maxHeadsPerEpoch = 1024,
-      state = null } = {}) {
+      state = null, anchorPublicKey = null,
+      anchorCheckpoint = null } = {}) {
   if (!cosigner?.privateKey || !cosigner?.publicKey ||
       !Number.isSafeInteger(maxHeadsPerEpoch) || maxHeadsPerEpoch < 1 ||
-      maxHeadsPerEpoch > 65536)
+      maxHeadsPerEpoch > 65536 ||
+      (anchorPublicKey === null) !== (anchorCheckpoint === null))
     throw new Error('invalid release audit attester parameters');
+  const floor = anchorCheckpoint === null ? null
+    : parseAnchorCheckpoint(anchorCheckpoint, anchorPublicKey);
+  if (floor && floor.subject !== keyId(cosigner.publicKey))
+    throw new Error('invalid release audit epoch anchor checkpoint');
   const restored = state === null ? { lastEpoch: null, heads: new Map() }
     : parseAttesterState(state, cosigner, maxHeadsPerEpoch);
+  // Restored state below the anchor floor is a rollback: refuse to
+  // start. No state at all is allowed; attest() enforces the floor.
+  if (floor && state !== null &&
+      !meetsFloor(restored.lastEpoch, restored.heads.size, floor))
+    throw new Error('invalid release audit epoch anchor checkpoint');
   let lastEpoch = restored.lastEpoch;
   let heads = restored.heads; // nonce -> head hash, current epoch only
   return Object.freeze({
@@ -405,6 +483,10 @@ export function createReleaseAuditAttester(cosigner,
       try {
         if (requireEpochNonce && context?.epoch === undefined) return null;
         const epoch = context?.epoch;
+        // Anchor floor: below-floor (or epoch-less) attestation is
+        // refused even with no restored state.
+        if (floor && (epoch === undefined || epoch < floor.epoch))
+          return null;
         if (epoch !== undefined && lastEpoch !== null && epoch < lastEpoch)
           return null;
         if (epoch !== undefined && epoch === lastEpoch &&
@@ -435,9 +517,15 @@ export function createReleaseAuditAttester(cosigner,
       const incoming = parseAttesterState(state, cosigner,
         maxHeadsPerEpoch);
       if (incoming.lastEpoch === null ||
-          (lastEpoch !== null && incoming.lastEpoch < lastEpoch))
+          (lastEpoch !== null && incoming.lastEpoch < lastEpoch)) {
+        if (floor && !meetsFloor(lastEpoch, heads.size, floor))
+          throw new Error('invalid release audit epoch anchor checkpoint');
         return this.snapshot();
+      }
       if (lastEpoch === null || incoming.lastEpoch > lastEpoch) {
+        if (floor && !meetsFloor(incoming.lastEpoch,
+            incoming.heads.size, floor))
+          throw new Error('invalid release audit epoch anchor checkpoint');
         lastEpoch = incoming.lastEpoch;
         heads = new Map(incoming.heads);
         return this.snapshot();
@@ -450,6 +538,8 @@ export function createReleaseAuditAttester(cosigner,
       }
       if (merged.size > maxHeadsPerEpoch)
         throw new Error('invalid release audit attester state');
+      if (floor && !meetsFloor(lastEpoch, merged.size, floor))
+        throw new Error('invalid release audit epoch anchor checkpoint');
       heads = merged;
       return this.snapshot();
     },
@@ -504,9 +594,10 @@ export function verifyReleaseAuditBundle(bundle, witnessPublicKeys,
 // tampered future-epoch bundle cannot poison the window. Opt-in
 // persistence: exportState()/restore via {state} (strict, fail-closed
 // validation; optionally signed with {stateSigner}) so a restart no
-// longer forgets. First-seen epoch is still trusted, and replacing
-// state with an older validly signed snapshot is not detected
-// without an external epoch checkpoint (see docs).
+// longer forgets. Opt-in external epoch anchor ({anchorPublicKey,
+// anchorCheckpoints}) floors each anchored operator so rollback to
+// an older signed snapshot -- or deleting state -- is detected/
+// refused on cold restart; unanchored first-seen epoch still trusted.
 const GUARD_STATE_KIND = 'zion-release-audit-freshness-guard';
 const guardStateBytes = (operators) => Buffer.from(
   `${GUARD_STATE_KIND}-state-v1\n${JSON.stringify(operators)}\n`);
@@ -551,17 +642,33 @@ function parseGuardState(state, { maxNoncesPerEpoch, maxOperators,
 }
 export function createReleaseAuditFreshnessGuard(
     { maxNoncesPerEpoch = 1024, maxOperators = 64,
-      state = null, stateSigner = null } = {}) {
+      state = null, stateSigner = null, anchorPublicKey = null,
+      anchorCheckpoints = null } = {}) {
   if (!Number.isSafeInteger(maxNoncesPerEpoch) || maxNoncesPerEpoch < 1 ||
       maxNoncesPerEpoch > 65536 ||
       !Number.isSafeInteger(maxOperators) || maxOperators < 1 ||
       maxOperators > 1024 ||
       (stateSigner !== null &&
-        (!stateSigner?.privateKey || !stateSigner?.publicKey)))
+        (!stateSigner?.privateKey || !stateSigner?.publicKey)) ||
+      (anchorPublicKey === null) !== (anchorCheckpoints === null) ||
+      (anchorCheckpoints !== null &&
+        (!Array.isArray(anchorCheckpoints) ||
+          anchorCheckpoints.length > 1024)))
     throw new Error('invalid freshness guard parameters');
+  const floors = anchorCheckpoints === null ? new Map()
+    : parseAnchorFloors(anchorCheckpoints, anchorPublicKey);
   const tracked = state === null ? new Map()
     : parseGuardState(state, { maxNoncesPerEpoch, maxOperators,
         stateSigner }); // operator -> {epoch, nonces:Set}
+  // Restored state below an anchor floor (or missing an anchored
+  // operator) is a rollback: refuse to start. No state at all is
+  // allowed; verify() enforces the floor per anchored operator.
+  if (state !== null)
+    for (const [subject, floor] of floors) {
+      const cur = tracked.get(subject);
+      if (!cur || !meetsFloor(cur.epoch, cur.nonces.size, floor))
+        throw new Error('invalid release audit epoch anchor checkpoint');
+    }
   const reject = (v, error) => ({ ...v, valid: false, fresh: false, error });
   return Object.freeze({
     verify(bundle, witnessPublicKeys, expectedContext = null) {
@@ -571,6 +678,9 @@ export function createReleaseAuditFreshnessGuard(
       const { operator, epoch, nonce } = bundle.context;
       if (epoch === undefined) return reject(v, 'epoch-nonce-required');
       const cur = tracked.get(operator);
+      const floor = floors.get(operator);
+      if (!cur && floor && epoch < floor.epoch)
+        return reject(v, 'stale-epoch'); // below external anchor floor
       if (!cur && tracked.size >= maxOperators)
         return reject(v, 'operator-window-full');
       if (cur && epoch < cur.epoch) return reject(v, 'stale-epoch');
@@ -606,6 +716,12 @@ export function createReleaseAuditFreshnessGuard(
       if (merged.size > maxOperators ||
           [...merged.values()].some((t) => t.nonces.size > maxNoncesPerEpoch))
         throw new Error('invalid freshness guard state');
+      for (const [subject, floor] of floors) {
+        const cur = merged.get(subject);
+        if (!cur || !meetsFloor(cur.epoch, cur.nonces.size, floor))
+          throw new Error(
+            'invalid release audit epoch anchor checkpoint');
+      }
       tracked.clear();
       for (const [op, t] of merged) tracked.set(op, t);
       return this.snapshot();
