@@ -161,6 +161,16 @@ export class OpaqueReplicaStore {
     if (bytes.length < 33 || createHash('sha256').update(bytes).digest('hex') !== id || !bytes.subarray(0, 5).equals(ENVELOPE_MAGIC)) throw new Error('Stored replica integrity check failed');
     return bytes;
   }
+  /**
+   * Have/want probe (optimization cycle 3): true only when the chunk
+   * is present AND its content hash verifies locally, so a corrupt
+   * same-size file never suppresses a needed re-upload. Any error
+   * answers false (send it), never throws into the dedup path.
+   */
+  async hasVerified(id) {
+    if (!SHA256.test(id ?? '')) return false;
+    try { await this.get(id); return true; } catch { return false; }
+  }
   /** Bounded size probe so GET admission can charge its byte budget before reading the chunk. */
   async chunkSize(id) {
     const file = this.#path(id); const noFollow = fsConstants.O_NOFOLLOW ?? 0;
@@ -799,5 +809,31 @@ export class PeerStorageService {
       transport.send(socket, { type: 'STORE_CHUNK', transferId, chunkId, totalBytes: envelope.length, partIndex, partCount, data, ...(partIndex === 0 ? { request } : {}) });
     }
     return Object.freeze({ chunkId, bytes: envelope.length, request, transferId });
+  }
+
+  /**
+   * Have/want dedup before transfer (optimization cycle 3, opt-in):
+   * asks `peerHas(chunkId, bytes, targetNodeId)` whether the target
+   * already holds this exact chunk; if so, zero data frames are sent.
+   * Only call this for a peer already authorized for the content —
+   * the probe reveals the chunk hash to that peer. A probe error
+   * falls back to a normal send: dedup must never lose data.
+   * `sendStoreChunk` (default) is unchanged.
+   */
+  async sendStoreChunkIfWanted(transport, socket, envelope, targetNodeId, requestFactory, { peerHas } = {}) {
+    if (typeof peerHas !== 'function') throw new TypeError('peerHas have/want probe is required');
+    await this.#assertIntegrity();
+    if (!Buffer.isBuffer(envelope) || envelope.length < 33 || envelope.length > this.maxChunkBytes) throw new RangeError('Invalid encrypted chunk size');
+    const chunkId = createHash('sha256').update(envelope).digest('hex');
+    let probeFailed = false;
+    try {
+      if (await peerHas(chunkId, envelope.length, targetNodeId) === true) {
+        return Object.freeze({ chunkId, bytes: envelope.length,
+          alreadyPresent: true, framesSent: 0, probeFailed: false });
+      }
+    } catch { probeFailed = true; }
+    const sent = await this.sendStoreChunk(transport, socket, envelope, targetNodeId, requestFactory);
+    return Object.freeze({ ...sent, alreadyPresent: false,
+      framesSent: Math.ceil(envelope.length / this.partBytes), probeFailed });
   }
 }
