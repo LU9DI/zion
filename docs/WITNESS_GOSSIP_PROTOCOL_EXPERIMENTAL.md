@@ -2212,3 +2212,272 @@ defaults unchanged. Residual: crash between renames leaves a prefix
 advanced (no cross-file crash atomicity/journal claim), without
 `lock` writers can interleave, same-host only. Opt-in; no
 network/policy claim.
+
+## Cycle: journaled multi-file commit + roll-forward recovery (thresholds fixed BEFORE running)
+
+Residual from coordinated multi-file commit: a crash between renames
+leaves a prefix advanced with no record of the intended remainder.
+Candidate opt-in, defaults unchanged: exported
+`prepareReleaseAuditStateJournal(entries, { journalPath, lock,
+maxBytes })` (1..8 entries as in the multi-file commit, distinct
+paths, journal path distinct from every entry) preflights expected
+checksums/corruption, then atomically writes+fsyncs a mode-0600
+journal holding every target state, its new checksum and its
+expected checksum, changing no state file; an existing journal is
+refused (`ZION_WITNESS_STATE_JOURNAL_PENDING`), never overwritten.
+`recoverReleaseAuditStateJournal(journalPath, { lock, maxBytes })`
+validates the journal checksum/shape (corrupt -> CORRUPT, journal
+kept, nothing changed), preflights every file (already at target =
+skip; at expected, or blind entry = apply; anything else ->
+CONFLICT, journal kept, nothing changed), then roll-forwards the
+remainder with the same atomic write and deletes the journal
+(dir-fsync). Absent journal is `{ recovered: false }`.
+`commitReleaseAuditStateFilesJournaled(entries, opts)` =
+prepare+recover. With `lock`, journal lock is taken before the
+sorted state locks in both paths (one lock order, no deadlock).
+Pass iff: (i) randomized crash-prefix invariant 100/100 (seeded
+2..4 files, seeded prefix 0..n already renamed before the simulated
+crash: recovery lands every target epoch, applied = n-prefix,
+alreadyApplied = prefix, journal gone, no tmp/lock left);
+(ii) controls exact distinguishing: journaled commit lands all and
+leaves no journal; prepare changes no state file; second prepare
+over a pending journal -> JOURNAL_PENDING untouched; divergent
+external advance after prepare -> recover CONFLICT, journal kept,
+every file byte-identical; corrupt journal -> CORRUPT kept;
+absent journal -> recovered:false; duplicate/journal-as-entry/
+invalid expected -> TypeError. Residual pre-declared: roll-forward
+only (no rollback; deleting the journal by hand abandons the
+transaction); blind entries (no expectedChecksum) overwrite an
+external change on recovery, so expected checksums are the safe
+mode; journal checksum detects corruption, not forgery by a writer
+with directory access (same trust as the state files); same-host
+filesystem only. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized journal crash-prefix
+invariant 100/100 (2..4 files, prefix 0..n: recovery lands every
+target, applied/alreadyApplied exact, journal/tmp/lock gone);
+controls exact (journaled commit applied=2 no journal left, prepare
+changes nothing, pending journal refused, divergent advance ->
+CONFLICT journal kept byte-identical, corrupt journal -> CORRUPT
+kept, absent -> recovered:false, invalid TypeError). Integrated
+opt-in prepare/recover/journaled-commit over shared envelope IO;
+defaults unchanged. Residual: roll-forward only, blind entries
+overwrite on recovery (expected checksums are the safe mode),
+journal checksum is corruption detection not authenticity,
+same-host only. Opt-in; no network/policy claim.
+
+## Cycle: follower wait-for-manifest (thresholds fixed BEFORE running)
+
+Residual from wait-for-change + multi-file/journaled commit: a
+follower watching one file wakes on a torn prefix (guard advanced,
+attester/anchor not yet, or journal recovery still pending) and can
+resync against a cross-file state that never existed as a commit.
+Candidate opt-in, defaults unchanged: exported
+`waitForReleaseAuditStateFiles(manifest, { timeoutMs, intervalMs,
+maxBytes })` where manifest is 1..8 `{ path, checksum }` entries
+(distinct paths, checksum 64-hex or null=must-be-absent, e.g. the
+entries returned by a journaled commit) polls every file's VERIFIED
+envelope checksum until all match, then returns frozen
+`{ ready: true, states: [{ path, checksum, state }] }` in manifest
+order; on timeout frozen `{ ready: false, pending: [paths] }`
+naming exactly the mismatched files. Corrupt/oversize on any file
+throws fail-closed, never counts as pending-or-ready. Pass iff:
+(i) randomized manifest invariant 100/100 (seeded 2..4 files, seeded
+subset already at target: full subset -> ready with exact
+epochs/checksums; partial -> timeout with pending exactly the
+non-target paths); (ii) controls exact distinguishing: child
+process advances 3 files sequentially ~250ms apart -> wait returns
+ready only with all 3 at the new epoch (never a prefix); corrupt
+file -> CORRUPT throw; duplicate path / 0 or 9 entries / invalid
+checksum -> TypeError. Residual pre-declared: sync polling blocks
+the caller, latency up to intervalMs; matching checksums prove the
+files hold those states at poll time, not that a later commit has
+not already superseded them (follower re-checks on resync);
+same-host filesystem only. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized wait-for-manifest invariant
+100/100 (43 ready with exact epochs/checksums, 57 timeout with
+pending exactly the non-target paths); controls exact (child
+advancing 3 files ~250ms apart -> ready only complete at epochs
+10/11/12 after >=600ms, never a prefix; corrupt -> CORRUPT;
+duplicate/0/9/invalid TypeError). Integrated opt-in
+`waitForReleaseAuditStateFiles`; defaults unchanged. Residual:
+sync block, latency up to intervalMs, checksum match is poll-time
+truth (later commit may supersede), same-host only. Opt-in; no
+network/policy claim.
+
+## Cycle: journal recovery on guard/attester open (thresholds fixed BEFORE running)
+
+Residual from the journal cycle: recovery is a separate call an
+operator must remember after a crash; opening the guard/attester
+first loads the torn prefix as if it were the committed state.
+Candidate opt-in, defaults unchanged: `openReleaseAuditFreshness
+GuardFile` and `openReleaseAuditAttesterFile` accept
+`journalPath = null`; when set, journal recovery (same lock/
+maxBytes) runs BEFORE the state/anchor files are loaded, and the
+returned object exposes frozen `journalRecovery` (the recovery
+result, or null when not configured). Recovery failure (CONFLICT
+divergent, CORRUPT journal/state) throws from open, journal kept,
+so a torn/divergent state is never silently loaded. Without
+`journalPath`, open behaves exactly as before (pending journal
+ignored). Pass iff: (i) randomized crash-reopen invariant 100/100
+(seeded 2..3 files incl. the guard file, seeded crash prefix:
+open with journalPath -> guard snapshot at the target epoch, every
+file at target, journal gone, journalRecovery applied/already
+Applied exact); (ii) controls exact distinguishing: pending
+journal + open WITHOUT journalPath -> old epoch (default intact),
+then open WITH journalPath -> target epoch, journal gone;
+divergent external advance -> open throws CONFLICT, journal kept,
+files byte-identical; corrupt journal -> open throws CORRUPT;
+attester open with absent journal -> journalRecovery
+recovered:false and normal snapshot; invalid journalPath type ->
+TypeError. Residual pre-declared: recovery at open roll-forwards
+(commits) the pending transaction -- configuring journalPath is
+the operator's declaration that this journal is theirs to finish;
+a journal belonging to a still-live committer is serialized only
+when `lock` is configured (same lock on both sides), otherwise
+open-recovery can race it; same-host only. Verdict only after
+measurement.
+Verdict: **PASS** pre-fixed: randomized journal crash-reopen
+invariant 100/100 (guard + 1..2 files, prefix 0..n: open with
+journalPath loads target epoch, all files at target, journal gone,
+applied/alreadyApplied exact); controls exact (open without
+journalPath loads old epoch with journal pending -- default intact;
+with journalPath recovers to target; divergent -> CONFLICT and
+corrupt journal -> CORRUPT from open, journal kept byte-identical;
+attester absent journal -> recovered:false; invalid journalPath
+TypeError). Integrated opt-in recovery-on-open for guard+attester;
+defaults unchanged. Residual: configuring journalPath declares
+the journal is the operator's to finish (roll-forward commits it);
+serialization vs a live committer needs `lock` on both sides;
+same-host only. Opt-in; no network/policy claim.
+
+## Cycle: journal recovery on guard/attester resync (thresholds fixed BEFORE running)
+
+Residual from recovery-on-open: a wrapper opened BEFORE a journaled
+commit crashes mid-rename can `resync()` onto the torn prefix and
+import it as committed state; recovery-on-open only helps a fresh
+open. Candidate opt-in, defaults unchanged: when `journalPath` was
+configured at open, `resync()` on guard and attester first runs the
+same journal recovery (same lock/maxBytes), updates the exposed
+`journalRecovery` to that result, and only then loads/imports.
+Recovery failure (CONFLICT divergent, CORRUPT journal/state) throws
+from resync, journal kept, in-memory snapshot unchanged, and the
+wrapper is poisoned (persist refuses) until a resync succeeds.
+Without `journalPath`, resync behaves exactly as before (pending
+journal ignored, torn prefix loaded). Pass iff: (i) randomized
+crash-resync invariant 100/100 (guard opened before prepare, seeded
+2..3 files incl. guard, seeded crash prefix: resync -> snapshot at
+target epoch, every file at target, journal gone, journalRecovery
+applied/alreadyApplied exact); (ii) controls exact distinguishing:
+plain wrapper resync with journal pending (guard not in prefix) ->
+old epoch, journal kept; configured wrapper resync -> target,
+journal gone; divergent advance -> resync throws CONFLICT, journal
+kept, snapshot unchanged, persist poisoned; attester resync
+recovers a journal over other files, snapshot unchanged. Residual
+pre-declared: resync roll-forwards (commits) the pending
+transaction, same operator declaration as recovery-on-open;
+serialization vs a live committer needs `lock` on both sides;
+same-host only. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized journal crash-resync
+invariant 100/100 (guard opened before prepare, prefix 0..n:
+resync loads target epoch, all files at target, journal gone,
+applied/alreadyApplied exact); controls exact (plain resync loads
+old epoch with journal pending -- default intact; configured
+resync recovers to target; divergent -> CONFLICT from resync,
+journal kept, snapshot unchanged, persist poisoned; attester
+resync recovers journal over other files). Integrated opt-in
+recovery-on-resync for guard+attester; defaults unchanged.
+Residual: resync roll-forwards the pending transaction
+(operator declaration), serialization vs a live committer needs
+`lock` on both sides; same-host only. Opt-in; no network/policy
+claim.
+
+## Cycle: journal recovery before epoch-anchor refresh (thresholds fixed BEFORE running)
+
+Residual from recovery-on-open/resync: the anchor file is the third
+member of the journaled set, but `refreshReleaseAuditEpochAnchor
+File` still loads it directly -- refreshing against a crash-torn
+prefix compares against the OLD floor and can save a checkpoint
+below the pending journal's floor (then recovery conflicts, or the
+floor silently regresses if the journal is abandoned). Candidate
+opt-in, defaults unchanged: refresh accepts `journalPath = null`;
+when set, journal recovery (same lock/maxBytes) runs after signer/
+field validation and BEFORE the anchor file is loaded, and the
+return gains `journalRecovery` (recovery result, or null when not
+configured). Recovery failure (CONFLICT/CORRUPT) throws from
+refresh, journal kept, anchor byte-identical. Without
+`journalPath`, refresh behaves exactly as before. Pass iff: (i)
+randomized crash-refresh invariant 100/100 (seeded anchor + 1..2
+files, seeded crash prefix, journal target floor epoch E: refresh
+with journalPath to E+delta, delta 0..3, count >= target count ->
+anchor at refreshed epoch/count, every file at journal target or
+refreshed anchor, journal gone, journalRecovery applied/
+alreadyApplied exact, updated exact); (ii) controls exact
+distinguishing: pending journal to floor 10 + refresh WITHOUT
+journalPath to 5 over old floor 1 -> succeeds (default intact),
+journal kept; same setup WITH journalPath -> recovery lands floor
+10 first, refresh to 5 throws ANCHOR_DOWNGRADE, anchor at 10,
+journal gone; divergent advance -> refresh throws CONFLICT,
+journal kept, anchor byte-identical; invalid journalPath type ->
+TypeError. Residual pre-declared: refresh roll-forwards the
+pending transaction (operator declaration, as recovery-on-open);
+serialization vs a live committer needs `lock` on both sides;
+same-host only. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized journal crash-refresh
+invariant 100/100 (anchor + 1..2 files, prefix 0..n, refresh to
+floor+0..3: anchor epoch/count exact, others at journal target,
+journal gone, applied/alreadyApplied/updated exact); controls
+exact (refresh without journalPath over old floor succeeds,
+journal kept -- default intact; with journalPath floor 10 lands
+first and refresh to 5 throws ANCHOR_DOWNGRADE; divergent ->
+CONFLICT, journal kept, anchor byte-identical; invalid
+journalPath TypeError). Integrated opt-in recovery-before-refresh;
+defaults unchanged. Residual: refresh roll-forwards the pending
+transaction (operator declaration), serialization vs a live
+committer needs `lock` on both sides; same-host only. Opt-in; no
+network/policy claim.
+
+## Cycle: follower wait-for-journal-clear (thresholds fixed BEFORE running)
+
+Residual from wait-for-manifest + journal: a follower can see every
+manifest checksum at target while the journal is still pending
+(crash after the last rename, before journal delete) -- resyncing
+then races the recovery that still owns the transaction, and the
+next prepare is blocked JOURNAL_PENDING. Candidate opt-in,
+defaults unchanged: exported `waitForReleaseAuditStateJournalClear
+(journalPath, { manifest = null, timeoutMs, intervalMs, maxBytes })`
+polls the VERIFIED journal (absent = clear; corrupt throws
+fail-closed, never "clear") and, when a 1..8-entry manifest like
+wait-for-manifest's is given, every file's verified checksum;
+ready only when the journal is absent AND all manifest entries
+match, returning frozen `{ ready: true, journalPending: false,
+states }` (states in manifest order, `[]` without manifest). On
+timeout frozen `{ ready: false, journalPending, pending }` naming
+exactly the mismatched manifest paths. Journal path inside the
+manifest, duplicate paths, invalid checksum/timeout -> TypeError.
+Pass iff: (i) randomized invariant 100/100 (seeded 2..4 files,
+seeded mode: recovered-before-wait -> ready with exact epochs;
+journal pending with all files at target -> timeout journalPending
+true, pending exactly []; journal pending with a seeded proper
+subset at target -> timeout journalPending true, pending exactly
+the non-target paths); (ii) controls exact distinguishing: child
+process recovers the journal after ~300ms -> wait returns ready
+only after >=250ms with all states at target; no-manifest wait on
+absent journal -> ready states []; corrupt journal -> CORRUPT
+throw; journal-in-manifest/duplicate/invalid -> TypeError.
+Residual pre-declared: sync polling blocks the caller, latency up
+to intervalMs; clear+matching is poll-time truth (a later commit
+may supersede; follower re-checks on resync); a journal that never
+recovers times out, this never recovers or deletes it; same-host
+only. Verdict only after measurement.
+Verdict: **PASS** pre-fixed: randomized wait-for-journal-clear
+invariant 100/100 (modes 37 recovered-ready / 29 pending-all-at-
+target timeout pending [] / 34 pending-partial timeout pending
+exact); controls exact (all-at-target with journal pending is NOT
+ready; child recovery after ~300ms -> ready only after >=250ms at
+epochs 10/11; no-manifest absent -> ready states []; corrupt
+journal -> CORRUPT; journal-in-manifest/duplicate/invalid
+TypeError). Integrated opt-in `waitForReleaseAuditStateJournal
+Clear`; defaults unchanged. Residual: sync block, latency up to
+intervalMs, clear+matching is poll-time truth, never recovers or
+deletes a stuck journal, same-host only. Opt-in; no network/
+policy claim.

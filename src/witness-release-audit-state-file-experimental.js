@@ -345,6 +345,68 @@ export function waitForReleaseAuditStateFileChange(path,
   }
 }
 
+
+// Follower wait-for-manifest (opt-in, sync polling): ready only when
+// EVERY manifest file holds its target verified checksum, so a
+// follower never resyncs on a torn multi-file prefix. Timeout names
+// the pending paths; corrupt throws fail-closed, never "pending".
+export function waitForReleaseAuditStateFiles(manifest,
+    { timeoutMs = 30000, intervalMs = 100,
+      maxBytes = 4 * 1024 * 1024 } = {}) {
+  if (!Array.isArray(manifest) || manifest.length < 1 ||
+      manifest.length > 8 || !validMaxBytes(maxBytes) ||
+      !Number.isSafeInteger(timeoutMs) || timeoutMs < 0 ||
+      timeoutMs > 600000 || !Number.isSafeInteger(intervalMs) ||
+      intervalMs < 1 || intervalMs > 5000)
+    throw new TypeError('invalid release audit state manifest wait');
+  const entries = manifest.map((entry) => {
+    if (!entry || typeof entry.path !== 'string' ||
+        !entry.path.trim() || !validChecksumArg(entry.checksum))
+      throw new TypeError('invalid release audit state manifest entry');
+    return { file: resolve(entry.path), checksum: entry.checksum };
+  });
+  if (new Set(entries.map((e) => e.file)).size !== entries.length)
+    throw new TypeError('duplicate release audit state manifest path');
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const states = [], pending = [];
+    for (const e of entries) {
+      const parsed = readEnvelopeAt(e.file, maxBytes); // corrupt throws
+      if ((parsed?.checksum ?? null) === e.checksum)
+        states.push(Object.freeze({ path: e.file,
+          checksum: e.checksum, state: parsed?.state ?? null }));
+      else pending.push(e.file);
+    }
+    if (pending.length === 0)
+      return Object.freeze({ ready: true,
+        states: Object.freeze(states) });
+    const remaining = deadline - Date.now();
+    if (remaining <= 0)
+      return Object.freeze({ ready: false,
+        pending: Object.freeze(pending) });
+    sleepSync(Math.min(intervalMs, remaining));
+  }
+}
+
+// Shared commit-entry validation/preparation (multi-file + journal).
+function prepareCommitEntries(entries, maxBytes) {
+  const prepared = entries.map((entry) => {
+    if (!entry || typeof entry.path !== 'string' ||
+        !entry.path.trim() ||
+        (entry.expectedChecksum !== undefined &&
+          !validChecksumArg(entry.expectedChecksum)))
+      throw new TypeError('invalid release audit state commit entry');
+    const { bytes, checksum } = envelopeBytes(entry.state, maxBytes);
+    return { file: resolve(entry.path), state: entry.state, bytes,
+      checksum, expected: entry.expectedChecksum };
+  });
+  if (new Set(prepared.map((e) => e.file)).size !== prepared.length)
+    throw new TypeError('duplicate release audit state commit path');
+  return prepared;
+}
+const sortedByFile = (list) => [...list].sort((a, b) =>
+  a.file < b.file ? -1 : 1);
+
 // Coordinated multi-file commit (opt-in): guard+attester+anchor
 // advance together or not at all -- for every failure detectable
 // BEFORE the first rename. Locks (if configured) are taken in
@@ -358,20 +420,8 @@ export function commitReleaseAuditStateFiles(entries,
       entries.length > 8 || !validLockOpts(lock) ||
       !validMaxBytes(maxBytes))
     throw new TypeError('invalid release audit state commit');
-  const prepared = entries.map((entry) => {
-    if (!entry || typeof entry.path !== 'string' ||
-        !entry.path.trim() ||
-        (entry.expectedChecksum !== undefined &&
-          !validChecksumArg(entry.expectedChecksum)))
-      throw new TypeError('invalid release audit state commit entry');
-    const { bytes, checksum } = envelopeBytes(entry.state, maxBytes);
-    return { file: resolve(entry.path), bytes, checksum,
-      expected: entry.expectedChecksum };
-  });
-  if (new Set(prepared.map((e) => e.file)).size !== prepared.length)
-    throw new TypeError('duplicate release audit state commit path');
-  const sorted = [...prepared].sort((a, b) =>
-    a.file < b.file ? -1 : 1);
+  const prepared = prepareCommitEntries(entries, maxBytes);
+  const sorted = sortedByFile(prepared);
   const releases = [];
   const temps = [];
   try {
@@ -399,12 +449,222 @@ export function commitReleaseAuditStateFiles(entries,
   }
 }
 
+// Journaled multi-file commit (opt-in): prepare writes a fsynced
+// journal (all target states + expected/new checksums) before any
+// state file changes; recover roll-forwards whatever a crash left
+// unrenamed, idempotently, then deletes the journal. Roll-forward
+// only -- no rollback claim. Journal checksum detects corruption,
+// not forgery by a directory writer (same trust as state files).
+const JOURNAL_KIND = 'zion-release-audit-state-journal';
+const journalPending = () => Object.assign(
+  new Error('release audit state journal already pending'),
+  { code: 'ZION_WITNESS_STATE_JOURNAL_PENDING' });
+const journalMaxBytes = (maxBytes) =>
+  Math.min(128 * 1024 * 1024, maxBytes * 8 + 65536);
+const validJournalPath = (journalPath, prepared) =>
+  typeof journalPath === 'string' && !!journalPath.trim() &&
+  !prepared.some((e) => e.file === resolve(journalPath));
+// One lock order everywhere: journal lock, then sorted state locks.
+function withJournalLocks(journalFile, prepared, lock, fn) {
+  const releases = [];
+  try {
+    if (lock !== null) {
+      releases.push(acquireReleaseAuditStateFileLock(journalFile, lock));
+      for (const e of sortedByFile(prepared))
+        releases.push(acquireReleaseAuditStateFileLock(e.file, lock));
+    }
+    return fn();
+  } finally { for (const r of releases.reverse()) r(); }
+}
+const journalChecksumOf = (body) => createHash('sha256')
+  .update(JSON.stringify(body)).digest('hex');
+function readJournal(journalFile, maxBytes) {
+  let bytes;
+  try { bytes = readBoundedFileSync(journalFile,
+    journalMaxBytes(maxBytes)); }
+  catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    if (error?.code === 'REA_FILE_TOO_LARGE') throw tooLarge();
+    throw corrupt('release audit state journal unreadable');
+  }
+  let parsed;
+  try { parsed = JSON.parse(bytes.toString('utf8')); }
+  catch { throw corrupt('release audit state journal is not JSON'); }
+  const { checksum, ...body } = parsed ?? {};
+  const entriesOk = Array.isArray(body.entries) &&
+    body.entries.length >= 1 && body.entries.length <= 8 &&
+    body.entries.every((e) => e &&
+      typeof e.path === 'string' && e.path === resolve(e.path) &&
+      validStateShape(e.state) &&
+      e.newChecksum === checksumOf(e.state) &&
+      typeof e.hasExpected === 'boolean' &&
+      (e.hasExpected ? validChecksumArg(e.expectedChecksum)
+        : e.expectedChecksum === null)) &&
+    new Set(body.entries.map((e) => e.path)).size ===
+      body.entries.length &&
+    !body.entries.some((e) => e.path === journalFile);
+  if (body.v !== 1 || body.kind !== JOURNAL_KIND ||
+      !/^[0-9a-f]{32}$/.test(body.txid ?? '') || !entriesOk ||
+      checksum !== journalChecksumOf(body))
+    throw corrupt('release audit state journal failed integrity');
+  return body;
+}
+export function prepareReleaseAuditStateJournal(entries,
+    { journalPath, lock = null, maxBytes = 4 * 1024 * 1024 } = {}) {
+  if (!Array.isArray(entries) || entries.length < 1 ||
+      entries.length > 8 || !validLockOpts(lock) ||
+      !validMaxBytes(maxBytes))
+    throw new TypeError('invalid release audit state journal');
+  const prepared = prepareCommitEntries(entries, maxBytes);
+  if (!validJournalPath(journalPath, prepared))
+    throw new TypeError('invalid release audit state journal path');
+  const journalFile = resolve(journalPath);
+  return withJournalLocks(journalFile, prepared, lock, () => {
+    let exists = true;
+    try { lstatSync(journalFile); }
+    catch (e) { if (e?.code === 'ENOENT') exists = false; else throw e; }
+    if (exists) throw journalPending(); // never overwrite a pending tx
+    for (const e of sortedByFile(prepared)) { // preflight, no writes yet
+      const current = readEnvelopeAt(e.file, maxBytes);
+      if (e.expected !== undefined &&
+          (current?.checksum ?? null) !== e.expected) throw conflict();
+    }
+    const body = { v: 1, kind: JOURNAL_KIND,
+      txid: randomBytes(16).toString('hex'),
+      entries: prepared.map((e) => ({ path: e.file, state: e.state,
+        newChecksum: e.checksum, hasExpected: e.expected !== undefined,
+        expectedChecksum: e.expected ?? null })) };
+    const bytes = Buffer.from(JSON.stringify(
+      { ...body, checksum: journalChecksumOf(body) }) + '\n');
+    if (bytes.length > journalMaxBytes(maxBytes)) throw tooLarge();
+    atomicWriteEnvelope(journalFile, bytes);
+    return Object.freeze({ txid: body.txid, journalPath: journalFile,
+      entries: Object.freeze(prepared.map((e) => Object.freeze(
+        { path: e.file, checksum: e.checksum }))) });
+  });
+}
+export function recoverReleaseAuditStateJournal(journalPath,
+    { lock = null, maxBytes = 4 * 1024 * 1024 } = {}) {
+  if (typeof journalPath !== 'string' || !journalPath.trim() ||
+      !validLockOpts(lock) || !validMaxBytes(maxBytes))
+    throw new TypeError('invalid release audit state journal');
+  const journalFile = resolve(journalPath);
+  // Parse before locking to learn the entry paths (lock order needs
+  // them); re-read under the locks so the applied journal is the
+  // one the locks actually protect.
+  const first = readJournal(journalFile, maxBytes);
+  if (first === null)
+    return Object.freeze({ recovered: false, txid: null,
+      applied: 0, alreadyApplied: 0 });
+  const prepared = first.entries.map((e) => ({ file: e.path }));
+  return withJournalLocks(journalFile, prepared, lock, () => {
+    const journal = readJournal(journalFile, maxBytes);
+    if (journal === null) // a concurrent recover finished first
+      return Object.freeze({ recovered: false, txid: null,
+        applied: 0, alreadyApplied: 0 });
+    const plan = journal.entries.map((e) => {
+      const { bytes } = envelopeBytes(e.state, maxBytes);
+      return { file: e.path, bytes, checksum: e.newChecksum,
+        expected: e.hasExpected ? e.expectedChecksum : undefined };
+    });
+    // Preflight all: conflict/corrupt leaves every file and the
+    // journal untouched, so the operator can inspect and retry.
+    let alreadyApplied = 0;
+    const todo = [];
+    for (const e of sortedByFile(plan)) {
+      const current = readEnvelopeAt(e.file, maxBytes);
+      const cur = current?.checksum ?? null;
+      if (cur === e.checksum) alreadyApplied++;
+      else if (e.expected === undefined || cur === e.expected)
+        todo.push(e);
+      else throw conflict();
+    }
+    for (const e of todo) atomicWriteEnvelope(e.file, e.bytes);
+    unlinkSync(journalFile);
+    const dirFd = openSync(dirname(journalFile), 'r');
+    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+    return Object.freeze({ recovered: true, txid: journal.txid,
+      applied: todo.length, alreadyApplied });
+  });
+}
+export function commitReleaseAuditStateFilesJournaled(entries, opts = {}) {
+  const prepared = prepareReleaseAuditStateJournal(entries, opts);
+  const recovered = recoverReleaseAuditStateJournal(
+    opts.journalPath, opts);
+  return Object.freeze({ txid: prepared.txid,
+    applied: recovered.applied,
+    alreadyApplied: recovered.alreadyApplied,
+    entries: prepared.entries });
+}
+
+// Follower wait-for-journal-clear (opt-in, sync polling): ready
+// only when the journal is absent AND every manifest checksum
+// matches, so a follower never resyncs while a recovery still owns
+// the transaction (all-renamed-but-journal-pending included).
+// Corrupt journal/state throws fail-closed; never recovers/deletes.
+export function waitForReleaseAuditStateJournalClear(journalPath,
+    { manifest = null, timeoutMs = 30000, intervalMs = 100,
+      maxBytes = 4 * 1024 * 1024 } = {}) {
+  if (typeof journalPath !== 'string' || !journalPath.trim() ||
+      !validMaxBytes(maxBytes) ||
+      !Number.isSafeInteger(timeoutMs) || timeoutMs < 0 ||
+      timeoutMs > 600000 || !Number.isSafeInteger(intervalMs) ||
+      intervalMs < 1 || intervalMs > 5000 ||
+      (manifest !== null && (!Array.isArray(manifest) ||
+        manifest.length < 1 || manifest.length > 8)))
+    throw new TypeError('invalid release audit state journal wait');
+  const journalFile = resolve(journalPath);
+  const entries = (manifest ?? []).map((entry) => {
+    if (!entry || typeof entry.path !== 'string' ||
+        !entry.path.trim() || !validChecksumArg(entry.checksum))
+      throw new TypeError('invalid release audit state manifest entry');
+    return { file: resolve(entry.path), checksum: entry.checksum };
+  });
+  if (new Set(entries.map((e) => e.file)).size !== entries.length ||
+      entries.some((e) => e.file === journalFile))
+    throw new TypeError('duplicate release audit state manifest path');
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const journalPendingNow =
+      readJournal(journalFile, maxBytes) !== null; // corrupt throws
+    const states = [], pending = [];
+    for (const e of entries) {
+      const parsed = readEnvelopeAt(e.file, maxBytes); // corrupt throws
+      if ((parsed?.checksum ?? null) === e.checksum)
+        states.push(Object.freeze({ path: e.file,
+          checksum: e.checksum, state: parsed?.state ?? null }));
+      else pending.push(e.file);
+    }
+    if (!journalPendingNow && pending.length === 0)
+      return Object.freeze({ ready: true, journalPending: false,
+        states: Object.freeze(states) });
+    const remaining = deadline - Date.now();
+    if (remaining <= 0)
+      return Object.freeze({ ready: false,
+        journalPending: journalPendingNow,
+        pending: Object.freeze(pending) });
+    sleepSync(Math.min(intervalMs, remaining));
+  }
+}
+
 // File-backed guard/attester wiring: load state + anchor checkpoint
 // files, construct with floors, auto-persist after every advance.
 // A configured anchor file that is missing/corrupt throws (never
 // silently unanchored); a persist failure withholds the fresh
 // verdict / signature and rolls the in-memory state back to the
 // pre-state, so a retry after recovery is not burned as replay.
+
+
+// Recovery-on-open (opt-in): finish a pending journal BEFORE any
+// state/anchor load, so a crash-torn prefix is never loaded as the
+// committed state. Failure throws from open, journal kept.
+const recoverJournalOnOpen = (journalPath, lock, maxBytes) => {
+  if (journalPath === null) return null;
+  if (typeof journalPath !== 'string' || !journalPath.trim())
+    throw new TypeError('invalid release audit state journal path');
+  return recoverReleaseAuditStateJournal(journalPath,
+    { lock, maxBytes: maxBytes ?? 4 * 1024 * 1024 });
+};
 
 const storeFor = (statePath, store, maxBytes, lock = null) => {
   if ((statePath == null) === (store == null) ||
@@ -435,11 +695,13 @@ export function openReleaseAuditFreshnessGuardFile(
     { statePath = null, store = null, anchorPaths = [],
       anchorPublicKey = null, anchorPublicKeys = null, stateSigner = null,
       maxNoncesPerEpoch = undefined, maxOperators = undefined,
-      maxBytes = undefined, lock = null } = {}) {
+      maxBytes = undefined, lock = null, journalPath = null } = {}) {
   if (!Array.isArray(anchorPaths) ||
       (anchorPaths.length > 0) !==
         (anchorPublicKey !== null || anchorPublicKeys !== null))
     throw new TypeError('invalid release audit guard file options');
+  let journalRecovery = recoverJournalOnOpen(journalPath, lock,
+    maxBytes);
   const stateStore = storeFor(statePath, store, maxBytes, lock);
   const anchorCheckpoints = anchorPaths.length
     ? anchorPaths.map((p) => loadAnchorFile(p, maxBytes)) : null;
@@ -470,6 +732,15 @@ export function openReleaseAuditFreshnessGuardFile(
     return snapshot;
   };
   const resync = () => {
+    // Recovery-on-resync (opt-in journalPath): finish a pending
+    // journal before loading, so a crash-torn prefix is never
+    // imported as committed state. Failure poisons like a failed
+    // load: snapshot unchanged, persist refuses until resync works.
+    if (journalPath !== null) {
+      try { journalRecovery = recoverJournalOnOpen(journalPath, lock,
+        maxBytes); }
+      catch (error) { poisoned = true; throw error; }
+    }
     let state;
     try {
       state = stateStore.load();
@@ -483,6 +754,7 @@ export function openReleaseAuditFreshnessGuardFile(
   };
   return Object.freeze({
     store: stateStore,
+    get journalRecovery() { return journalRecovery; },
     snapshot: () => guard.snapshot(),
     exportState: () => guard.exportState(),
     persist,
@@ -520,10 +792,14 @@ export function openReleaseAuditAttesterFile(
     { statePath = null, store = null, anchorPath = null,
       anchorPublicKey = null, anchorPublicKeys = null, cosigner,
       requireEpochNonce = undefined, maxHeadsPerEpoch = undefined,
-      maxBytes = undefined, lock = null } = {}) {
+      maxBytes = undefined, lock = null, journalPath = null } = {}) {
   if ((anchorPath !== null) !==
       (anchorPublicKey !== null || anchorPublicKeys !== null))
     throw new TypeError('invalid release audit attester file options');
+  if (!cosigner?.privateKey || !cosigner?.publicKey)
+    throw new Error('invalid release audit attester parameters');
+  let journalRecovery = recoverJournalOnOpen(journalPath, lock,
+    maxBytes);
   const stateStore = storeFor(statePath, store, maxBytes, lock);
   const anchorCheckpoint = anchorPath === null ? null
     : loadAnchorFile(anchorPath, maxBytes);
@@ -547,6 +823,15 @@ export function openReleaseAuditAttesterFile(
     return snapshot;
   };
   const resync = () => {
+    // Recovery-on-resync (opt-in journalPath): finish a pending
+    // journal before loading, so a crash-torn prefix is never
+    // imported as committed state. Failure poisons like a failed
+    // load: snapshot unchanged, persist refuses until resync works.
+    if (journalPath !== null) {
+      try { journalRecovery = recoverJournalOnOpen(journalPath, lock,
+        maxBytes); }
+      catch (error) { poisoned = true; throw error; }
+    }
     let state;
     try {
       state = stateStore.load();
@@ -559,6 +844,7 @@ export function openReleaseAuditAttesterFile(
   };
   return Object.freeze({
     store: stateStore,
+    get journalRecovery() { return journalRecovery; },
     snapshot: () => attester.snapshot(),
     exportState: () => attester.exportState(),
     persist,
@@ -604,18 +890,24 @@ export function releaseAuditAnchorFloorFromSnapshot(snapshot, subject) {
 export function refreshReleaseAuditEpochAnchorFile(
     { anchorPath, signer, subject, epoch, count,
       previousAnchorPublicKeys = [], maxBytes = undefined,
-      lock = null } = {}) {
+      lock = null, journalPath = null } = {}) {
   if (!Array.isArray(previousAnchorPublicKeys) ||
       previousAnchorPublicKeys.length > 16)
     throw new TypeError('invalid release audit epoch anchor refresh');
   const checkpoint = createReleaseAuditEpochAnchorCheckpoint(
     { signer, subject, epoch, count }); // validates signer/fields
+  // Recovery-before-refresh (opt-in journalPath): finish a pending
+  // journal before loading the floor, so the monotonic comparison
+  // runs against the committed floor, never a crash-torn prefix.
+  const journalRecovery = recoverJournalOnOpen(journalPath, lock,
+    maxBytes);
   const store = createReleaseAuditStateFileStore(anchorPath,
     { maxBytes, lock });
   const existing = store.load(); // corrupt throws, file untouched
   if (existing === null) {
     store.save(checkpoint);
-    return Object.freeze({ checkpoint, updated: true });
+    return Object.freeze({ checkpoint, updated: true,
+      journalRecovery });
   }
   // Rotation: existing checkpoint may verify under the new signer or
   // a listed previous key; either way it is the monotonic floor and
@@ -633,7 +925,8 @@ export function refreshReleaseAuditEpochAnchorFile(
       new Error('release audit epoch anchor refresh would lower floor'),
       { code: 'ZION_WITNESS_ANCHOR_DOWNGRADE' });
   if (epoch === existing.epoch && count === existing.count && signedByNew)
-    return Object.freeze({ checkpoint: existing, updated: false });
+    return Object.freeze({ checkpoint: existing, updated: false,
+      journalRecovery });
   store.save(checkpoint);
-  return Object.freeze({ checkpoint, updated: true });
+  return Object.freeze({ checkpoint, updated: true, journalRecovery });
 }
