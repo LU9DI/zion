@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { ErasurePlacementService } from './erasure-placement-service.js';
+import { KeyedMutationQueue } from './keyed-mutation-queue.js';
 
 const SHA256 = /^[a-f0-9]{64}$/;
 // Shard blob: a deterministic opaque chunk so shards ride the existing
@@ -94,6 +95,9 @@ export class ErasureWireService {
     this.personalStoredBytes = personalStoredBytes;
     this.fetchTimeoutMs = fetchTimeoutMs;
     this.committedShardBytes = 0;
+    // Serialize place/repair per chunk around the seeded k/n params below:
+    // a queued placement mutation must not outlive its params seed.
+    this.mutations = new KeyedMutationQueue(8);
     this.placement = new ErasurePlacementService({ catalog, now,
       storeShard: shard => this.#storeShard(shard),
       fetchShard: (nodeId, ref) => this.#fetchShard(nodeId, ref) });
@@ -104,15 +108,27 @@ export class ErasureWireService {
   async place(args = {}) {
     if (!Buffer.isBuffer(args?.envelope)) return this.placement.place(args);
     const chunkId = createHash('sha256').update(args.envelope).digest('hex');
-    return this.#withParams(chunkId, args.k ?? 10, args.n ?? 20,
-      () => this.placement.place(args));
+    const queued = this.mutations.run(chunkId, () =>
+      this.#withParams(chunkId, args.k ?? 10, args.n ?? 20,
+        () => this.placement.place(args)));
+    if (!queued) {
+      return Object.freeze({ ok: false, chunkId, k: args.k ?? 10, n: args.n ?? 20,
+        placed: 0, reason: 'mutation-queue-full' });
+    }
+    return queued;
   }
   recover(chunkId) { return this.placement.recover(chunkId); }
   async repair(args = {}) {
-    const set = typeof args?.chunkId === 'string'
-      ? await this.placement.catalog.getErasureSet(args.chunkId).catch(() => null) : null;
-    if (!set) return this.placement.repair(args);
-    return this.#withParams(args.chunkId, set.k, set.n, () => this.placement.repair(args));
+    if (!SHA256.test(args?.chunkId ?? '')) return this.placement.repair(args);
+    const queued = this.mutations.run(args.chunkId, async () => {
+      const set = await this.placement.catalog.getErasureSet(args.chunkId).catch(() => null);
+      if (!set) return this.placement.repair(args);
+      return this.#withParams(args.chunkId, set.k, set.n, () => this.placement.repair(args));
+    });
+    if (!queued) {
+      return Object.freeze({ ok: false, chunkId: args.chunkId, repaired: 0, reason: 'mutation-queue-full' });
+    }
+    return queued;
   }
 
   #peer(nodeId) {

@@ -235,3 +235,31 @@ test('live erasure wire: fair-share quota charges cumulative shard bytes',
     assert.equal(set.shards.length, 12);
     assert.equal(wire.committedShardBytes, 12 * blobBytes);
   });
+
+// Pre-registered criteria: docs/erasure-mutation-serialization.md (M4).
+test('M4: concurrent live wire repairs serialize, store each missing shard once',
+  { timeout: 120_000 }, async t => {
+    const { holders, catalog, wire } = await makeNetwork(t, 30);
+    const env = envelope(49_967);
+    const chunkId = sha(env);
+    const placed = await wire.place({ envelope: env,
+      peers: holders.slice(0, 20).map(h => h.peer) });
+    assert.equal(placed.ok, true);
+    const set = await catalog.getErasureSet(chunkId);
+    const byNode = new Map(holders.map(h => [h.identity.nodeId, h]));
+    for (const shard of set.shards.slice(0, 10)) byNode.get(shard.nodeId).socket.destroy();
+    const committedBefore = wire.committedShardBytes;
+    const peers = holders.map(h => h.peer);
+    const [a, b] = await Promise.all([
+      wire.repair({ chunkId, peers }), wire.repair({ chunkId, peers })]);
+    assert.deepEqual([a.repaired, b.repaired].sort((x, y) => x - y), [0, 10]);
+    assert.equal(wire.committedShardBytes - committedBefore,
+      10 * (placed.shardBytes + SHARD_BLOB_OVERHEAD_BYTES),
+      'quota charged once per missing shard, not once per caller');
+    const after = await catalog.getErasureSet(chunkId);
+    assert.equal(after.shards.length, 20);
+    assert.equal(new Set(after.shards.map(s => s.failureDomain)).size, 20);
+    const recovered = await wire.recover(chunkId);
+    assert.equal(recovered.ok, true);
+    assert.ok(recovered.envelope.equals(env));
+  });

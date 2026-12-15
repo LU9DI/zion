@@ -187,3 +187,97 @@ test('H4: probe fetches bounded-concurrency, parallel, index-ordered semantics',
   assert.ok(maxInFlight > 1, `probe must not be serial (max ${maxInFlight})`);
   assert.ok(maxInFlight <= 8, `probe must be bounded (max ${maxInFlight})`);
 });
+
+// Pre-registered criteria: docs/erasure-mutation-serialization.md (M1-M3).
+test('M1: concurrent repairs of one chunk store missing shards exactly once', async t => {
+  const { catalog } = await setup(t);
+  const { nodes, peers } = fleet(20);
+  const base = service(catalog, nodes);
+  const envelope = randomBytes(60_000);
+  const placed = await base.place({ envelope, peers });
+  const set = await catalog.getErasureSet(placed.chunkId);
+  for (const shard of set.shards.slice(0, 10)) nodes.get(shard.nodeId).alive = false;
+  const fresh = fleet(10, i => `fresh-${i}`);
+  for (const [nodeId, node] of fresh.nodes) nodes.set(nodeId, node);
+  let stores = 0;
+  const svc = new ErasurePlacementService({ catalog,
+    storeShard: async args => { stores++; return base.storeShard(args); },
+    fetchShard: base.fetchShard });
+  const allPeers = [...peers, ...fresh.peers];
+  const [a, b] = await Promise.all([
+    svc.repair({ chunkId: placed.chunkId, peers: allPeers }),
+    svc.repair({ chunkId: placed.chunkId, peers: allPeers })]);
+  assert.deepEqual([a.repaired, b.repaired].sort((x, y) => x - y), [0, 10]);
+  assert.equal([a, b].find(r => r.repaired === 0).reason, 'erasure-set-complete');
+  assert.equal(stores, 10, 'missing shards stored once, not once per caller');
+  const after = await catalog.getErasureSet(placed.chunkId);
+  assert.equal(after.shards.length, 20);
+  assert.equal(new Set(after.shards.map(s => s.failureDomain)).size, 20);
+  assert.ok((await svc.recover(placed.chunkId)).envelope.equals(envelope));
+});
+
+test('M2: different chunks mutate concurrently; recover is not queued behind repair', async t => {
+  const { catalog } = await setup(t);
+  const { nodes, peers } = fleet(20);
+  const base = service(catalog, nodes);
+  const envA = randomBytes(40_000), envB = randomBytes(40_000);
+  const a = await base.place({ envelope: envA, peers });
+  const b = await base.place({ envelope: envB, peers });
+  for (const chunkId of [a.chunkId, b.chunkId]) {
+    const set = await catalog.getErasureSet(chunkId);
+    for (const shard of set.shards.slice(0, 10)) {
+      nodes.get(shard.nodeId).shards.delete(`${chunkId}:${shard.index}`);
+    }
+  }
+  const fresh = fleet(10, i => `fresh-${i}`);
+  for (const [nodeId, node] of fresh.nodes) nodes.set(nodeId, node);
+  let gating = true, storeAttempted = false, release;
+  const gate = new Promise(r => { release = r; });
+  const svc = new ErasurePlacementService({ catalog,
+    storeShard: async args => {
+      if (gating && args.chunkId === a.chunkId) { storeAttempted = true; await gate; }
+      return base.storeShard(args);
+    },
+    fetchShard: base.fetchShard });
+  const repairA = svc.repair({ chunkId: a.chunkId, peers: fresh.peers });
+  while (!storeAttempted) await new Promise(r => setTimeout(r, 2));
+  // Chunk B repair and chunk A recover both complete while A repair is gated.
+  const repairedB = await svc.repair({ chunkId: b.chunkId, peers: fresh.peers });
+  assert.equal(repairedB.repaired, 10);
+  const recoveredA = await svc.recover(a.chunkId);
+  assert.equal(recoveredA.ok, true);
+  assert.equal(recoveredA.validShards, 10);
+  gating = false; release();
+  assert.equal((await repairA).repaired, 10);
+});
+
+test('M3: per-chunk mutation queue is bounded and fails closed, then drains', async t => {
+  const { catalog } = await setup(t);
+  const { nodes, peers } = fleet(20);
+  const base = service(catalog, nodes);
+  const envelope = randomBytes(40_000);
+  const placed = await base.place({ envelope, peers });
+  const set = await catalog.getErasureSet(placed.chunkId);
+  for (const shard of set.shards.slice(0, 10)) nodes.get(shard.nodeId).alive = false;
+  const fresh = fleet(10, i => `fresh-${i}`);
+  for (const [nodeId, node] of fresh.nodes) nodes.set(nodeId, node);
+  let gating = true, stores = 0, release;
+  const gate = new Promise(r => { release = r; });
+  const svc = new ErasurePlacementService({ catalog,
+    storeShard: async args => { stores++; return base.storeShard(args); },
+    fetchShard: async (nodeId, ref) => { if (gating) await gate; return base.fetchShard(nodeId, ref); } });
+  const calls = Array.from({ length: 9 }, () =>
+    svc.repair({ chunkId: placed.chunkId, peers: fresh.peers }));
+  const excess = await calls[8]; // resolves immediately despite the gate
+  assert.equal(excess.ok, false);
+  assert.equal(excess.reason, 'mutation-queue-full');
+  assert.equal(excess.repaired, 0);
+  gating = false; release();
+  const results = await Promise.all(calls.slice(0, 8));
+  assert.deepEqual(results.map(r => r.repaired).sort((x, y) => x - y),
+    [0, 0, 0, 0, 0, 0, 0, 10]);
+  assert.equal(stores, 10);
+  const later = await svc.repair({ chunkId: placed.chunkId, peers: fresh.peers });
+  assert.equal(later.reason, 'erasure-set-complete');
+  assert.ok((await svc.recover(placed.chunkId)).envelope.equals(envelope));
+});

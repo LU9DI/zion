@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { erasureEncode, erasureDecode, ERASURE_DEFAULTS } from './erasure-coding.js';
 import { planReplicas } from './replica-scheduler.js';
+import { KeyedMutationQueue } from './keyed-mutation-queue.js';
 
 const SHA256 = /^[a-f0-9]{64}$/;
 const MAX_ENVELOPE_BYTES = 4 * 1024 * 1024; // same bound as ReplicationCoordinator chunks
@@ -33,10 +34,27 @@ export class ErasurePlacementService {
       throw new TypeError('Invalid erasure placement configuration');
     }
     this.catalog = catalog; this.storeShard = storeShard; this.fetchShard = fetchShard; this.now = now;
+    // place/repair for one chunk serialize (see docs/erasure-mutation-serialization.md):
+    // concurrent repairs would double-store missing shards and the last
+    // catalog write could regress a fuller set. recover() stays unserialized.
+    this.mutations = new KeyedMutationQueue(8);
   }
 
   /** Encode an envelope and place all n shards in distinct failure domains. */
   async place(args = {}) {
+    if (Buffer.isBuffer(args?.envelope)) {
+      const chunkId = digest(args.envelope);
+      const queued = this.mutations.run(chunkId, () => this.#place(args));
+      if (!queued) {
+        return Object.freeze({ ok: false, chunkId, k: args.k ?? ERASURE_DEFAULTS.k,
+          n: args.n ?? ERASURE_DEFAULTS.n, placed: 0, reason: 'mutation-queue-full' });
+      }
+      return queued;
+    }
+    return this.#place(args);
+  }
+
+  async #place(args = {}) {
     if (!args || typeof args !== 'object' || Array.isArray(args) ||
       Reflect.ownKeys(args).some(k => !['envelope', 'peers', 'k', 'n', 'excludedNodeIds'].includes(k))) throw new TypeError('Unknown erasure placement field');
     const { envelope, peers, k = ERASURE_DEFAULTS.k, n = ERASURE_DEFAULTS.n, excludedNodeIds = [] } = args;
@@ -79,6 +97,17 @@ export class ErasurePlacementService {
    * valid survivors; below that it fails closed and stores nothing.
    */
   async repair(args = {}) {
+    if (args && typeof args === 'object' && !Array.isArray(args) && SHA256.test(args.chunkId ?? '')) {
+      const queued = this.mutations.run(args.chunkId, () => this.#repair(args));
+      if (!queued) {
+        return Object.freeze({ ok: false, chunkId: args.chunkId, repaired: 0, reason: 'mutation-queue-full' });
+      }
+      return queued;
+    }
+    return this.#repair(args);
+  }
+
+  async #repair(args = {}) {
     if (!args || typeof args !== 'object' || Array.isArray(args) ||
       Reflect.ownKeys(args).some(k => !['chunkId', 'peers'].includes(k))) throw new TypeError('Unknown erasure repair field');
     const { chunkId, peers } = args;
