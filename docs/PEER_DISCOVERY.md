@@ -214,10 +214,51 @@ recovery only via a new out-of-band pin. Clients that never receive
 the transition/revocation objects cannot learn of them -- distribution
 is the operator's job; no revocation gossip is implemented.
 
+### NAT probe: observed endpoint + dial-back (2026-12-15)
+
+`src/nat-probe.js` + `probeNat(seeds, {listenPort, wantDialback})`:
+a node asks 1..8 signature-checked bootstraps what source endpoint
+they observe; each must answer as its announced identity on the
+solicited socket. Serving is opt-in (`natProbeOptions`, default off;
+mTLS/relay defaults unchanged) and rides the `allowPeerDiscovery`
+wire opt-in. With `wantDialback`, the bootstrap dials
+observed-host:`listenPort` -- the host always comes from its own
+socket, the request schema has no host field -- and requires a PONG
+from the requester identity. Dial-back guards: per-identity/host
+cooldown, concurrency cap, privileged ports refused, private observed
+hosts refused unless the operator already allows private addresses.
+Classification is honest: `inbound-verified` (only path to a
+`candidateEndpoint`; nothing is announced/booked automatically, the
+caller decides), `outbound-only-relay-required` (dial-back failed),
+`endpoint-dependent-mapping-relay-required` (observed host/port differ
+across bootstraps -- a symmetric-NAT-like hint, not a proof),
+`private-observed`, `observed-untested`, `probe-failed`;
+`privateObserved`/`mappingConsistent` are reported, never hidden.
+Gate: `test/nat-probe.test.js` (loopback dial-back verified then
+dialed by a third node, failure, default-off silence, multi-bootstrap
++ dead seed, guards, SSRF-inexpressible schema).
+
+`announceFromNatProbe()` (explicit call; probing alone still announces
+nothing) closes the loop: it signs/installs a self-announcement for
+the candidate endpoint only from the node's own closure-held verified
+probe, only while that proof is fresh (`maxProbeAgeMs`, default
+15 min), with announcement expiry capped at the end of the freshness
+window, and refuses a private/reserved candidate unless the operator
+already allows private addresses. `join()` then offers it; a later
+failed dial-back probe or an expired proof withdraws a
+probe-installed announcement (an operator-supplied
+`selfAnnouncement` is never touched). Re-probe to renew. This still
+proves inbound reachability only at probe time from that bootstrap,
+not durable public reachability. Limits: no hole
+punching/STUN/TURN, no port-mapping (UPnP/PCP), a verified dial-back
+proves inbound reachability only at that moment from that bootstrap,
+and loopback tests prove no public reachability.
+
 ## Not claimed
 
 No deployed public bootstrap list or operator, no NAT
-traversal/hole punching, no public/deployed relay (loopback-proven
+traversal/hole punching (opt-in observed-endpoint/dial-back probe
+only, loopback-proven), no public/deployed relay (loopback-proven
 opt-in relay + signed relay discovery only), no
 multi-operator deployment, no
 eclipse proof under a real adversary with many subnets and introducers,

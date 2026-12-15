@@ -13,12 +13,15 @@ import { createRelayHealth, relayFailover, selectRelays }
   from './relay-selection.js';
 import { verifyBootstrapManifestWithLifecycle }
   from './bootstrap-key-lifecycle.js';
-import { PeerBook, classifyHost, handlePeerDiscoveryFrame,
-  sendPeerAnnouncement, sendPeerExchangeRequest,
+import { PeerBook, classifyHost, createPeerAnnouncement,
+  handlePeerDiscoveryFrame, sendPeerAnnouncement, sendPeerExchangeRequest,
   verifyPeerAnnouncement } from './peer-discovery.js';
 import { RelayBook, handleRelayDiscoveryFrame, sendRelayAnnouncement,
   sendRelayDiscoveryRequest, verifyRelayAnnouncement }
   from './relay-discovery.js';
+import { MIN_DIALBACK_PORT, classifyNatProbe, normalizeObservedHost,
+  validateNatProbeRequest, validateNatProbeResponse } from './nat-probe.js';
+export { classifyNatProbe } from './nat-probe.js';
 
 const MAX_BOOTSTRAP = 8;
 const checkTimeout = (v, name) => {
@@ -57,12 +60,14 @@ export function classifyReachability(announcement, dial = null) {
  * relay off, the default), onRelayMessage for relayed payloads, and
  * relayDiscoveryOptions (null = off, the default; otherwise RelayBook
  * options plus optional selfRelayAnnouncement for a serving node --
- * discovery alone never enables serving or registering).
+ * discovery alone never enables serving or registering), and
+ * natProbeOptions (null = off, the default; otherwise serve NAT
+ * observed-endpoint/dial-back probes, see nat-probe.js).
  */
 export function createBootstrapNode(options = {}) {
   const known = ['identity', 'onMessage', 'bookOptions',
     'selfAnnouncement', 'transportOptions', 'relayOptions', 'onRelayMessage',
-    'relayDiscoveryOptions'];
+    'relayDiscoveryOptions', 'natProbeOptions'];
   if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) {
     throw new TypeError('Unknown bootstrap node option');
@@ -70,7 +75,7 @@ export function createBootstrapNode(options = {}) {
   const { identity, onMessage = async () => {}, bookOptions = {},
     selfAnnouncement = null, transportOptions = {},
     relayOptions = null, onRelayMessage = async () => {},
-    relayDiscoveryOptions = null } = options;
+    relayDiscoveryOptions = null, natProbeOptions = null } = options;
   if (!identity?.privateKey || !/^[a-f0-9]{64}$/.test(identity.nodeId ?? '')) {
     throw new TypeError('A node identity is required');
   }
@@ -81,6 +86,27 @@ export function createBootstrapNode(options = {}) {
       Array.isArray(relayDiscoveryOptions))) {
     throw new TypeError('relayDiscoveryOptions must be an object or null');
   }
+  if (natProbeOptions !== null && (typeof natProbeOptions !== 'object' ||
+      Array.isArray(natProbeOptions) ||
+      Reflect.ownKeys(natProbeOptions).some(k =>
+        !['allowDialback', 'dialbackTimeoutMs', 'cooldownMs',
+          'maxConcurrentDialbacks'].includes(k)))) {
+    throw new TypeError('Unknown natProbeOptions option');
+  }
+  const natProbe = natProbeOptions === null ? null : {
+    allowDialback: natProbeOptions.allowDialback ?? true,
+    dialbackTimeoutMs: checkTimeout(
+      natProbeOptions.dialbackTimeoutMs ?? 3_000, 'dialbackTimeoutMs'),
+    cooldownMs: natProbeOptions.cooldownMs ?? 10_000,
+    maxConcurrentDialbacks: natProbeOptions.maxConcurrentDialbacks ?? 4 };
+  if (natProbe && (typeof natProbe.allowDialback !== 'boolean' ||
+      !Number.isSafeInteger(natProbe.cooldownMs) ||
+      natProbe.cooldownMs < 0 || natProbe.cooldownMs > 300_000 ||
+      !Number.isSafeInteger(natProbe.maxConcurrentDialbacks) ||
+      natProbe.maxConcurrentDialbacks < 1 ||
+      natProbe.maxConcurrentDialbacks > 32)) {
+    throw new RangeError('Invalid natProbeOptions limits');
+  }
   const book = new PeerBook({ ...bookOptions, selfNodeId: identity.nodeId });
   if (selfAnnouncement !== null) {
     const v = verifyPeerAnnouncement(selfAnnouncement,
@@ -89,6 +115,13 @@ export function createBootstrapNode(options = {}) {
       throw new TypeError(`Invalid selfAnnouncement: ${v.ok ? 'identity-mismatch' : v.reason}`);
     }
   }
+  // Mutable: announceFromNatProbe() may install a probe-proven
+  // announcement after listen(); a later failed dial-back probe (or
+  // staleness) withdraws only a probe-installed one, never an
+  // operator-supplied selfAnnouncement.
+  let currentSelfAnnouncement = selfAnnouncement;
+  let selfAnnFromProbe = false;
+  let lastNatProbe = null; // closure-held: not caller-forgeable
 
   // Pending solicited replies, keyed by requestId (exchange) / nonce
   // (PING). Unsolicited exchange responses are dropped, never booked:
@@ -97,6 +130,9 @@ export function createBootstrapNode(options = {}) {
   const pendingExchange = new Map();
   const pendingRelayDiscovery = new Map();
   const pendingPing = new Map();
+  const pendingNatProbe = new Map();
+  const natDialbackLast = new Map(); // nodeId|host -> last dial-back ms
+  let natDialbacksInFlight = 0;
   const { selfRelayAnnouncement = null, ...relayBookOptions } =
     relayDiscoveryOptions ?? {};
   const relayBook = relayDiscoveryOptions === null ? null : new RelayBook({
@@ -168,6 +204,25 @@ export function createBootstrapNode(options = {}) {
               ...(r.ok ? {} : { reason: r.reason }) });
           return;
         }
+        case 'NAT_PROBE_REQUEST':
+          if (natProbe) await handleNatProbe(payload, socket, nodeId);
+          return;
+        case 'NAT_PROBE_RESPONSE': {
+          const p = pendingNatProbe.get(payload.requestId);
+          if (!p || p.socket !== socket) return; // unsolicited: drop
+          if (nodeId !== p.expectedNodeId) {
+            settle(pendingNatProbe, payload.requestId,
+              { ok: false, reason: 'identity-mismatch' });
+            return;
+          }
+          const v = validateNatProbeResponse(payload);
+          settle(pendingNatProbe, payload.requestId, v.ok
+            ? { ok: true, observedHost: payload.observedHost,
+                observedPort: payload.observedPort,
+                dialback: payload.dialback, reason: payload.reason }
+            : { ok: false, reason: v.reason });
+          return;
+        }
         case 'RELAY_DISCOVERY_ANNOUNCE':
           if (relayBook) handleRelayDiscoveryFrame(relayBook, payload,
             { introducedBy: nodeId });
@@ -208,6 +263,187 @@ export function createBootstrapNode(options = {}) {
       map.set(key, { resolve, expectedNodeId, socket, timer });
     });
 
+  // Serve one NAT probe: report the endpoint this socket actually came
+  // from (never a client-supplied host -- the request schema has none)
+  // and, if asked and allowed, dial observed-host:listenPort and require
+  // a PONG from the requester identity. Dial-back is the only
+  // server-initiated dial here, so it is opt-in, cooldown/concurrency
+  // capped, refused for private observed hosts unless the operator
+  // already allows private addresses, and refused for privileged ports.
+  async function handleNatProbe(payload, socket, nodeId) {
+    if (!validateNatProbeRequest(payload).ok) { socket.destroy(); return; }
+    const observedHost = normalizeObservedHost(socket.remoteAddress);
+    const observedPort = socket.remotePort;
+    if (!observedHost || !Number.isSafeInteger(observedPort)) {
+      socket.destroy(); return;
+    }
+    let dialback = 'not-requested'; let reason = null;
+    if (payload.wantDialback) {
+      const key = `${nodeId}|${observedHost}`;
+      const now = Date.now();
+      if (!natProbe.allowDialback) dialback = 'disabled';
+      else if (payload.listenPort < MIN_DIALBACK_PORT) {
+        dialback = 'refused-privileged-port';
+      } else if (classifyHost(observedHost).private &&
+          !book.allowPrivateAddresses) dialback = 'refused-private-observed';
+      else if (natDialbacksInFlight >= natProbe.maxConcurrentDialbacks ||
+          now - (natDialbackLast.get(key) ?? -Infinity) < natProbe.cooldownMs) {
+        dialback = 'rate-limited';
+      } else {
+        natDialbackLast.set(key, now);
+        if (natDialbackLast.size > 1024) {
+          for (const [k, at] of natDialbackLast) {
+            if (now - at >= natProbe.cooldownMs) natDialbackLast.delete(k);
+          }
+        }
+        natDialbacksInFlight += 1;
+        let back;
+        try {
+          back = await transport.connect(observedHost, payload.listenPort);
+          const nonce = randomBytes(16).toString('hex');
+          const replyPromise = awaitReply(pendingPing, nonce, nodeId, back,
+            natProbe.dialbackTimeoutMs);
+          transport.send(back, { type: 'PING', nonce });
+          const reply = await replyPromise;
+          dialback = reply.ok ? 'verified' : 'failed';
+          if (!reply.ok) reason = reply.reason === 'identity-mismatch'
+            ? 'identity-mismatch' : 'dialback-unanswered';
+        } catch (error) {
+          dialback = 'failed';
+          reason = error?.code === 'ECONNREFUSED' ? 'dialback-refused'
+            : 'dialback-failed';
+        } finally { back?.destroy(); natDialbacksInFlight -= 1; }
+      }
+    }
+    try {
+      transport.send(socket, { type: 'NAT_PROBE_RESPONSE',
+        requestId: payload.requestId, observedHost, observedPort,
+        dialback, reason });
+    } catch { socket.destroy(); }
+  }
+
+  /**
+   * Probe NAT reachability via 1..8 operator bootstrap announcements:
+   * each is signature-checked before dialing and must answer as its
+   * announced identity on the solicited socket. Returns observations,
+   * failures, and classifyNatProbe()'s verdict; a candidateEndpoint is
+   * present only after a verified dial-back, and nothing is announced
+   * or booked automatically -- the caller decides. timeoutMs must
+   * exceed the server's dial-back timeout when wantDialback is set.
+   */
+  async function probeNat(bootstrapAnnouncements,
+      { listenPort = null, wantDialback = false, timeoutMs = 5_000 } = {}) {
+    checkTimeout(timeoutMs, 'timeoutMs');
+    if (!Array.isArray(bootstrapAnnouncements) ||
+        bootstrapAnnouncements.length < 1 ||
+        bootstrapAnnouncements.length > MAX_BOOTSTRAP) {
+      throw new RangeError(`bootstrapAnnouncements must hold 1..${MAX_BOOTSTRAP} announcements`);
+    }
+    if (typeof wantDialback !== 'boolean' ||
+        !(listenPort === null ||
+          (Number.isSafeInteger(listenPort) && listenPort >= 1 &&
+            listenPort <= 65535)) ||
+        (wantDialback && listenPort === null)) {
+      throw new TypeError('wantDialback requires a valid listenPort');
+    }
+    const observations = []; const failures = [];
+    for (const ann of bootstrapAnnouncements) {
+      const v = verifyPeerAnnouncement(ann,
+        { allowPrivateAddresses: book.allowPrivateAddresses });
+      if (!v.ok) {
+        failures.push(Object.freeze({ nodeId: ann?.nodeId ?? null,
+          reason: v.reason }));
+        continue;
+      }
+      let socket;
+      try {
+        socket = await transport.connect(ann.host, ann.port);
+        const requestId = randomBytes(16).toString('hex');
+        const replyPromise = awaitReply(pendingNatProbe, requestId,
+          ann.nodeId, socket, timeoutMs);
+        transport.send(socket, { type: 'NAT_PROBE_REQUEST', requestId,
+          listenPort, wantDialback });
+        const reply = await replyPromise;
+        if (reply.ok) {
+          observations.push(Object.freeze({ bootstrapNodeId: ann.nodeId,
+            observedHost: reply.observedHost,
+            observedPort: reply.observedPort, dialback: reply.dialback,
+            reason: reply.reason, listenPort }));
+        } else {
+          failures.push(Object.freeze({ nodeId: ann.nodeId,
+            reason: reply.reason }));
+        }
+      } catch (error) {
+        failures.push(Object.freeze({ nodeId: ann.nodeId,
+          reason: error?.code ?? error?.message ?? 'dial-failed' }));
+      } finally { socket?.destroy(); }
+    }
+    const verdict = classifyNatProbe(observations);
+    const probedAt = Date.now();
+    if (verdict.classification === 'inbound-verified') {
+      lastNatProbe = Object.freeze({ ...verdict, probedAt });
+    } else if (wantDialback) {
+      // A dial-back that no longer verifies withdraws any announcement
+      // an earlier probe installed: the endpoint may have moved.
+      lastNatProbe = Object.freeze({ ...verdict, probedAt });
+      if (selfAnnFromProbe) {
+        currentSelfAnnouncement = null; selfAnnFromProbe = false;
+      }
+    } // observed-only probe: no reachability evidence either way, keep state
+    return Object.freeze({ ok: observations.length > 0, ...verdict,
+      probedAt, observations: Object.freeze(observations),
+      failures: Object.freeze(failures) });
+  }
+
+  /**
+   * Explicit opt-in: sign and install a self-announcement for the
+   * endpoint the last probeNat() dial-back verified, so join() offers
+   * it. Refuses (announcing nothing) without a verified probe, when
+   * the proof is older than maxProbeAgeMs, or when the candidate is
+   * private/reserved and the operator did not allow private addresses
+   * (a loopback/LAN candidate is never announced as public). The
+   * announcement expiry is capped at probedAt + maxProbeAgeMs, so it
+   * never outlives the freshness window of its proof; re-probe to
+   * renew. A verified dial-back proves inbound reachability only at
+   * probe time from that bootstrap -- not durable public reachability.
+   */
+  function announceFromNatProbe({ ttlMs = 900_000,
+      maxProbeAgeMs = 900_000, now = Date.now() } = {}) {
+    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 3_600_000 ||
+        !Number.isSafeInteger(maxProbeAgeMs) || maxProbeAgeMs < 1_000 ||
+        maxProbeAgeMs > 3_600_000 || !Number.isSafeInteger(now)) {
+      throw new RangeError('Invalid announceFromNatProbe options');
+    }
+    const refuse = reason => Object.freeze({ ok: false, reason,
+      announcement: null,
+      classification: lastNatProbe?.classification ?? null });
+    if (!lastNatProbe?.candidateEndpoint) {
+      return refuse('no-verified-nat-probe');
+    }
+    const remainingMs = lastNatProbe.probedAt + maxProbeAgeMs - now;
+    if (now < lastNatProbe.probedAt || remainingMs < 1_000) {
+      if (selfAnnFromProbe) {
+        currentSelfAnnouncement = null; selfAnnFromProbe = false;
+      }
+      return refuse('nat-probe-stale');
+    }
+    const { host, port } = lastNatProbe.candidateEndpoint;
+    const privateCandidate = classifyHost(host)?.private ?? true;
+    if (privateCandidate && !book.allowPrivateAddresses) {
+      return refuse('private-candidate-not-announced');
+    }
+    const announcement = createPeerAnnouncement({ identity, host, port,
+      issuedAt: now, ttlMs: Math.min(ttlMs, remainingMs) });
+    const v = verifyPeerAnnouncement(announcement,
+      { now, allowPrivateAddresses: book.allowPrivateAddresses });
+    if (!v.ok) return refuse(v.reason);
+    currentSelfAnnouncement = announcement; selfAnnFromProbe = true;
+    return Object.freeze({ ok: true, reason: 'announced', announcement,
+      expiresAt: announcement.expiresAt, privateCandidate,
+      mappingConsistent: lastNatProbe.mappingConsistent,
+      classification: lastNatProbe.classification });
+  }
+
   /**
    * Join via operator-chosen bootstrap announcements, tried in order
    * until one answers as its announced identity. Each seed is booked
@@ -239,7 +475,13 @@ export function createBootstrapNode(options = {}) {
       let socket;
       try {
         socket = await transport.connect(ann.host, ann.port);
-        if (selfAnnouncement) sendPeerAnnouncement(transport, socket, selfAnnouncement);
+        if (currentSelfAnnouncement &&
+            verifyPeerAnnouncement(currentSelfAnnouncement,
+              { allowPrivateAddresses: book.allowPrivateAddresses }).ok) {
+          sendPeerAnnouncement(transport, socket, currentSelfAnnouncement);
+        } else if (selfAnnFromProbe) { // expired probe proof: withdraw
+          currentSelfAnnouncement = null; selfAnnFromProbe = false;
+        }
         if (selfRelayAnn) sendRelayAnnouncement(transport, socket, selfRelayAnn);
         const requestId = sendPeerExchangeRequest(transport, socket, { want });
         const reply = await awaitReply(pendingExchange, requestId,
@@ -429,7 +671,9 @@ export function createBootstrapNode(options = {}) {
       reason: dialed.reason, reachability: dialed.reachability });
   }
 
-  return Object.freeze({ identity, book, relayBook, transport, join, joinFromManifest, dialPeer,
+  return Object.freeze({ identity, book, relayBook, transport, join, joinFromManifest, probeNat,
+    announceFromNatProbe, selfAnnouncement: () => currentSelfAnnouncement,
+    dialPeer,
     dialDiscovered, registerWithRelay, registerWithRelayPool,
     registerWithDiscoveredRelays, setSelfRelayAnnouncement, openPeerChannel,
     relayStats: () => relay?.stats() ?? null,

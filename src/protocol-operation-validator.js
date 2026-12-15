@@ -1,6 +1,6 @@
 const HEX32 = /^[a-f0-9]{32}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
-const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT', 'CONTENT_REVOCATION', 'PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE']);
+const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT', 'CONTENT_REVOCATION', 'PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE', 'NAT_PROBE_REQUEST', 'NAT_PROBE_RESPONSE']);
 
 function int(value, min, max) { return Number.isSafeInteger(value) && value >= min && value <= max; }
 function text(value, max = 256) { return typeof value === 'string' && value.length > 0 && value.length <= max; }
@@ -141,6 +141,23 @@ export function validateProtocolOperation(payload, { genesis, now = Date.now() }
         payload.announcements.length <= 32 &&
         payload.announcements.every(a => validAnnouncement(a, now, limits))
         ? { ok: true } : fail('invalid-peer-exchange-response');
+    case 'NAT_PROBE_REQUEST':
+      return exactKeys(payload, ['type', 'requestId', 'listenPort', 'wantDialback']) &&
+        HEX32.test(payload.requestId ?? '') &&
+        (payload.listenPort === null || int(payload.listenPort, 1, 65535)) &&
+        typeof payload.wantDialback === 'boolean' &&
+        (!payload.wantDialback || payload.listenPort !== null)
+        ? { ok: true } : fail('invalid-nat-probe-request');
+    case 'NAT_PROBE_RESPONSE':
+      return exactKeys(payload, ['type', 'requestId', 'observedHost', 'observedPort', 'dialback', 'reason']) &&
+        HEX32.test(payload.requestId ?? '') && text(payload.observedHost, 64) &&
+        int(payload.observedPort, 1, 65535) &&
+        ['not-requested', 'verified', 'failed', 'refused-private-observed',
+          'refused-privileged-port', 'rate-limited', 'disabled']
+          .includes(payload.dialback) &&
+        (payload.reason === null ||
+          (typeof payload.reason === 'string' && /^[a-z0-9-]{1,64}$/.test(payload.reason)))
+        ? { ok: true } : fail('invalid-nat-probe-response');
     default: return fail('unsupported-operation');
   }
 }

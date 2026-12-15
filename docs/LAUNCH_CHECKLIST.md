@@ -57,7 +57,15 @@ relays are discoverable through signed capability announcements under
 anti-Sybil caps feeding that selection (`src/relay-discovery.js`,
 `test/relay-discovery.test.js`, opt-in, default off). The
 relay still sees who talks to whom; no public relay is deployed and
-nothing here is proven beyond loopback.
+nothing here is proven beyond loopback. Opt-in NAT probe now exists
+(`src/nat-probe.js`, `probeNat`, `test/nat-probe.test.js`): a node
+learns its bootstrap-observed endpoint and, only after a verified
+dial-back, a candidate endpoint it may choose to announce via the
+explicit `announceFromNatProbe()` (fresh proof only, expiry capped at
+the proof's freshness window, private candidate refused without the
+operator opt-in, failed re-probe withdraws it); failure classifies
+`outbound-only-relay-required`. No hole punching, no auto-announce,
+loopback-proven only.
 Baseline (definitions from 2026-12-11, recorded 2026-12-15): voucher
 admission, distributed state, distributed restoration; Reed-Solomon
 and discovery are evolutions of that baseline, not replacements.
