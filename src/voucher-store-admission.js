@@ -361,7 +361,8 @@ export class VoucherStoreAdmission {
   }
 
   leaseOf(subjectNodeId) {
-    if (this.enabled && !this.#syncFromStore()) return null;
+    if (!this.enabled) return null;
+    if (!this.#syncFromStore()) return null;
     const lease = this.leases.get(this.leaseBySubject.get(subjectNodeId));
     return lease ? this.#leaseView(lease) : null;
   }
@@ -388,6 +389,7 @@ export class VoucherStoreAdmission {
 
   /** Deterministic repair coordinator: min hash(manifestId, epoch, peerId) among admitted. */
   electCoordinator(manifestId, epoch) {
+    if (!this.enabled) return null;
     if (!ID.test(manifestId ?? '') || !Number.isSafeInteger(epoch) || epoch < 0) return null;
     if (!this.#syncFromStore()) return null;
     const now = this.#timestamp();

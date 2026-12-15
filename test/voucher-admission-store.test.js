@@ -224,4 +224,63 @@ test('T6: disabled with a store dir touches nothing; no dir keeps memory model',
   const memory = admission(issuer, null);
   assert.equal(memory.redeem(redeemArgs(voucherFor(issuer, subject), subject)).ok, true);
   assert.equal(memory.isAdmitted(subject.nodeId), true);
+
+  // Disabled over a populated store: no admission, lease, or coordinator
+  // is visible from disk (opt-in means off means off).
+  const populatedDir = path.join(dir, 'populated');
+  assert.equal(admission(issuer, populatedDir)
+    .redeem(redeemArgs(voucherFor(issuer, subject), subject)).ok, true);
+  const disabledPopulated = new VoucherStoreAdmission({
+    enabled: false,
+    trustedIssuers: [{ nodeId: issuer.nodeId, publicKeyPem: issuer.publicKeyPem }],
+    now: () => NOW,
+    admissionStoreDir: populatedDir,
+  });
+  assert.equal(disabledPopulated.isAdmitted(subject.nodeId), false);
+  assert.equal(disabledPopulated.leaseOf(subject.nodeId), null);
+  assert.equal(disabledPopulated.electCoordinator('cd'.repeat(32), 0), null);
+});
+
+test('T7: SIGKILLed lock holder is reclaimed; voucher redeems exactly once', async t => {
+  const dir = tmp(t);
+  const storeDir = path.join(dir, 'store');
+  const readyFile = path.join(dir, 'ready');
+  const issuer = createNodeIdentity();
+  const subject = createNodeIdentity();
+  const voucher = voucherFor(issuer, subject);
+  const script = [
+    "import { writeFileSync } from 'node:fs';",
+    'const { VoucherAdmissionStore } = await import(process.argv[1]);',
+    'const store = new VoucherAdmissionStore(process.argv[2]);',
+    'store.transact(() => {',
+    "  writeFileSync(process.argv[3], 'ready');",
+    '  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);',
+    '  return { commit: false, result: null };',
+    '});',
+  ].join('\n');
+  const storeUrl = new URL('../src/voucher-admission-store.js', import.meta.url).href;
+  const child = spawn(process.execPath,
+    ['--input-type=module', '-e', script, storeUrl, storeDir, readyFile],
+    { stdio: ['ignore', 'ignore', 'pipe'] });
+  let err = '';
+  child.stderr.on('data', d => { err += d; });
+  const closed = new Promise(resolve => child.on('close', (code, signal) => resolve({ code, signal })));
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(readyFile)) {
+    assert.ok(Date.now() < deadline, `lock holder never ready: ${err}`);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  child.kill('SIGKILL');
+  assert.equal((await closed).signal, 'SIGKILL');
+  // Nothing was committed by the killed holder; its lock is reclaimed
+  // (dead pid past grace) and the voucher redeems exactly once.
+  assert.equal(existsSync(path.join(storeDir, 'admission.json')), false);
+  const survivor = admission(issuer, storeDir);
+  assert.equal(survivor.redeem(redeemArgs(voucher, subject)).ok, true);
+  const replay = survivor.redeem(redeemArgs(voucher, subject));
+  assert.equal(replay.ok, false);
+  assert.ok(['replay', 'already-admitted'].includes(replay.reason));
+  const state = readState(storeDir);
+  assert.equal(state.nullifiers.length, 1);
+  assert.equal(Object.keys(state.leases).length, 1);
 });

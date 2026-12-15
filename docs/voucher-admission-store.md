@@ -68,4 +68,8 @@ Tests: `test/voucher-admission-store.test.js`.
   pid is reclaimed and redemption succeeds.
 - T6: No `admissionStoreDir` → previous in-memory behavior unchanged
   (existing suite green); disabled instance with a store dir creates no
-  directory/files and rejects `disabled`.
+  directory/files and rejects `disabled`; disabled over a populated store
+  exposes no admission, lease, or coordinator from disk.
+- T7: A lock holder killed with SIGKILL mid-transaction commits nothing;
+  its lock is reclaimed (dead pid past grace) and the voucher then
+  redeems exactly once, with replay rejected.
