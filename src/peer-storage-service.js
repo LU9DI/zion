@@ -870,7 +870,10 @@ export class PeerStorageService {
         this.#rememberCancelledGet(key, timeoutMs);
         reject(new Error('Chunk fetch timed out'));
       }, timeoutMs);
-      timeout.unref?.();
+      // No unref: an awaited pending request must keep the process alive
+      // until it settles or times out (bounded); otherwise the event loop
+      // can drain with the promise still pending (Node 20 test runner
+      // cancels, a CLI awaiting only this would exit silently).
       this.pendingGets.set(key, { chunkId, resolve, reject, timeout });
       socket.once('close', onClose);
       signal?.addEventListener('abort', onAbort, { once: true });
@@ -973,7 +976,10 @@ export class PeerStorageService {
         this.pendingProbes.delete(key);
         reject(new Error('Have/want probe timed out'));
       }, timeoutMs);
-      timeout.unref?.();
+      // No unref: an awaited pending request must keep the process alive
+      // until it settles or times out (bounded); otherwise the event loop
+      // can drain with the promise still pending (Node 20 test runner
+      // cancels, a CLI awaiting only this would exit silently).
       this.pendingProbes.set(key, { chunkId, resolve, reject, timeout });
       socket.once('close', onClose);
       try { transport.send(socket, { type: 'HAVE_CHUNK', requestId, chunkId }); }

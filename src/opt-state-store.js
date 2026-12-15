@@ -190,3 +190,42 @@ export class OptStateAutosaver {
     return this.flush();
   }
 }
+
+/**
+ * Collect the current opt state from live components (cycle 13 wiring).
+ * Either component may be omitted: a missing verifier collects no
+ * revocations and a missing fair manager collects an empty schema-1
+ * registry, mirroring restoreOptState's optional sides. A component
+ * that is present but lacks its export method is a configuration
+ * error and throws instead of silently persisting empty state (which
+ * would un-revoke keys / forgive credit on the next restart).
+ */
+export function collectOptState({ verifier = null, fairManager = null } = {}) {
+  if (verifier !== null && typeof verifier?.exportRevocations !== 'function') {
+    throw new TypeError('verifier must expose exportRevocations()');
+  }
+  if (fairManager !== null && typeof fairManager?.exportState !== 'function') {
+    throw new TypeError('fairManager must expose exportState()');
+  }
+  const payload = {
+    revocations: verifier ? [...verifier.exportRevocations()] : [],
+    fair: fairManager ? fairManager.exportState() : { schema: 1, users: [] },
+  };
+  if (!validPayload(payload)) throw new TypeError('invalid opt state payload');
+  return payload;
+}
+
+/**
+ * Autosaver pre-wired to live components: callers only markDirty() on
+ * mutation; collect() always snapshots the newest verifier/fair state.
+ * Opt-in like everything here — constructing it changes no default
+ * path, and nothing is written until markDirty/flush/close.
+ */
+export function createOptStateAutosaver(
+  { filePath, verifier = null, fairManager = null, ...options } = {}) {
+  // Validate components eagerly so a miswired saver fails at startup,
+  // not on the first timer-path save after a revocation.
+  collectOptState({ verifier, fairManager });
+  return new OptStateAutosaver({ filePath, ...options,
+    collect: () => collectOptState({ verifier, fairManager }) });
+}
