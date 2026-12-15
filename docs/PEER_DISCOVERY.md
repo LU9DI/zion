@@ -153,10 +153,38 @@ pruning, and JS cannot guarantee key erasure. No store-and-forward:
 offline/expired destinations are refused, never queued. Identity
 creation is free, so caps/selection bound one actor's share and
 spread trust; they do not make relay abuse or Sybil relays expensive
--- voucher admission remains that layer. No relay discovery, payment,
-or public relay deployment exists; relays are operator/discovery
-supplied like bootstrap seeds, and all of the above is loopback-proven
-only, not a public-network claim.
+-- voucher admission remains that layer. No payment or public relay
+deployment exists; all of the above is loopback-proven only, not a
+public-network claim.
+
+### Relay discovery (2026-12-15)
+
+`src/relay-discovery.js`: a serving relay signs a capability
+announcement (`zion-relay-announcement-v1`, `serve`/`requireE2E`)
+bound to its own signed peer announcement and expiring no later than
+it; anyone may carry it, nobody can forge, retarget, or extend it.
+Opt-in via `relayDiscoveryOptions` on `createBootstrapNode` (default
+off; discovery alone never enables serving/registering, and mTLS/relay
+defaults are unchanged). Wire frames `RELAY_DISCOVERY_ANNOUNCE/
+REQUEST/RESPONSE` ride the `allowPeerDiscovery` opt-in; `join()` asks
+the identity-verified bootstrap on the same socket (solicited
+response only, failure never fails the join) and a serving node
+announces itself on join / answers requests with its own announcement
+first (`setSelfRelayAnnouncement`, renewable). Learned relays enter a
+`RelayBook` under anti-Sybil/eclipse caps (default 64 total, 2 per
+/24, 8 per introducer; operator entries cap-exempt, never
+signature/expiry/address exempt; full book rejects newcomers, stale
+rollback/conflict refused). `registerWithDiscoveredRelays()` feeds
+book candidates (optionally `requireE2E` only) into the existing
+diversity-capped selection/failover/health. Gate:
+`test/relay-discovery.test.js` (tamper/forgery/expiry/private
+rejected, flood caps, selection diversity, E2E loopback: A/C know
+only bootstrap B, learn relay R through B, register via discovered
+set, exchange sealed payload; `diversityOk: false` on one loopback
+subnet, reported). Limits: caps bound share, identity creation is
+still free (vouchers remain that layer); a discovered relay can
+withhold/refuse and still sees the metadata graph; announcements are
+only as fresh as their expiry (no revocation gossip); loopback only.
 
 ## Signed bootstrap manifest and mTLS identity binding (2026-12-15)
 
@@ -190,7 +218,7 @@ is the operator's job; no revocation gossip is implemented.
 
 No deployed public bootstrap list or operator, no NAT
 traversal/hole punching, no public/deployed relay (loopback-proven
-opt-in relay only, payloads readable by the relay), no
+opt-in relay + signed relay discovery only), no
 multi-operator deployment, no
 eclipse proof under a real adversary with many subnets and introducers,
 no certificate issuance/CA operation. Loopback tests prove none of

@@ -52,7 +52,10 @@ store-and-forward, replay/forgery refused). Sends are E2E-sealed by
 default (per-session X25519 + ML-KEM-768 hybrid when supported,
 signed key advertisement the relay cannot substitute, bucket
 padding, fail-closed) and relay selection/failover is diversity-capped
-(`src/relay-selection.js`, `test/relay-e2e-selection.test.js`). The
+(`src/relay-selection.js`, `test/relay-e2e-selection.test.js`), and
+relays are discoverable through signed capability announcements under
+anti-Sybil caps feeding that selection (`src/relay-discovery.js`,
+`test/relay-discovery.test.js`, opt-in, default off). The
 relay still sees who talks to whom; no public relay is deployed and
 nothing here is proven beyond loopback.
 Baseline (definitions from 2026-12-11, recorded 2026-12-15): voucher

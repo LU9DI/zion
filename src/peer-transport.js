@@ -29,7 +29,8 @@ const DEFAULT_TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUN
 const HAVE_WANT_TYPES = ['HAVE_CHUNK', 'HAVE_CHUNK_RESULT'];
 const CONTENT_REVOCATION_TYPES = ['CONTENT_REVOCATION'];
 // Peer discovery reveals endpoints the node knows; opt-in both ends.
-const PEER_DISCOVERY_TYPES = ['PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE'];
+const PEER_DISCOVERY_TYPES = ['PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE',
+  'RELAY_DISCOVERY_ANNOUNCE', 'RELAY_DISCOVERY_REQUEST', 'RELAY_DISCOVERY_RESPONSE'];
 // Relay frames let outbound-only nodes reach each other via a reachable
 // relay; opt-in both ends, see peer-relay.js for the trust limits.
 const RELAY_TYPES = ['RELAY_REGISTER', 'RELAY_REGISTERED', 'RELAY_SEND', 'RELAY_DELIVER', 'RELAY_RESULT', 'RELAY_KEY_QUERY', 'RELAY_KEY'];

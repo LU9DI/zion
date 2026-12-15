@@ -16,6 +16,9 @@ import { verifyBootstrapManifestWithLifecycle }
 import { PeerBook, classifyHost, handlePeerDiscoveryFrame,
   sendPeerAnnouncement, sendPeerExchangeRequest,
   verifyPeerAnnouncement } from './peer-discovery.js';
+import { RelayBook, handleRelayDiscoveryFrame, sendRelayAnnouncement,
+  sendRelayDiscoveryRequest, verifyRelayAnnouncement }
+  from './relay-discovery.js';
 
 const MAX_BOOTSTRAP = 8;
 const checkTimeout = (v, name) => {
@@ -51,24 +54,33 @@ export function classifyReachability(announcement, dial = null) {
  * than announcing a private endpoint), transportOptions (PeerTransport;
  * identity/onMessage/allowPeerDiscovery are forced), relayOptions
  * (peer-relay.js endpoint options minus identity/sendFrame; null =
- * relay off, the default) and onRelayMessage for relayed payloads.
+ * relay off, the default), onRelayMessage for relayed payloads, and
+ * relayDiscoveryOptions (null = off, the default; otherwise RelayBook
+ * options plus optional selfRelayAnnouncement for a serving node --
+ * discovery alone never enables serving or registering).
  */
 export function createBootstrapNode(options = {}) {
   const known = ['identity', 'onMessage', 'bookOptions',
-    'selfAnnouncement', 'transportOptions', 'relayOptions', 'onRelayMessage'];
+    'selfAnnouncement', 'transportOptions', 'relayOptions', 'onRelayMessage',
+    'relayDiscoveryOptions'];
   if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) {
     throw new TypeError('Unknown bootstrap node option');
   }
   const { identity, onMessage = async () => {}, bookOptions = {},
     selfAnnouncement = null, transportOptions = {},
-    relayOptions = null, onRelayMessage = async () => {} } = options;
+    relayOptions = null, onRelayMessage = async () => {},
+    relayDiscoveryOptions = null } = options;
   if (!identity?.privateKey || !/^[a-f0-9]{64}$/.test(identity.nodeId ?? '')) {
     throw new TypeError('A node identity is required');
   }
   if (typeof onMessage !== 'function') throw new TypeError('onMessage must be a function');
   if (relayOptions !== null && (typeof relayOptions !== 'object' ||
       Array.isArray(relayOptions))) throw new TypeError('relayOptions must be an object or null');
+  if (relayDiscoveryOptions !== null && (typeof relayDiscoveryOptions !== 'object' ||
+      Array.isArray(relayDiscoveryOptions))) {
+    throw new TypeError('relayDiscoveryOptions must be an object or null');
+  }
   const book = new PeerBook({ ...bookOptions, selfNodeId: identity.nodeId });
   if (selfAnnouncement !== null) {
     const v = verifyPeerAnnouncement(selfAnnouncement,
@@ -83,7 +95,28 @@ export function createBootstrapNode(options = {}) {
   // only a bootstrap we dialed, answering our request, as the identity
   // its signed announcement promised, may populate the book via join().
   const pendingExchange = new Map();
+  const pendingRelayDiscovery = new Map();
   const pendingPing = new Map();
+  const { selfRelayAnnouncement = null, ...relayBookOptions } =
+    relayDiscoveryOptions ?? {};
+  const relayBook = relayDiscoveryOptions === null ? null : new RelayBook({
+    ...relayBookOptions, selfNodeId: identity.nodeId,
+    allowPrivateAddresses: relayBookOptions.allowPrivateAddresses ??
+      book.allowPrivateAddresses });
+  // Mutable: the serving port is known only after listen(), and the
+  // announcement must be renewable before expiry.
+  let selfRelayAnn = null;
+  function setSelfRelayAnnouncement(relayAnn) {
+    if (!relayBook) throw new TypeError('relayDiscoveryOptions are required');
+    const v = verifyRelayAnnouncement(relayAnn,
+      { allowPrivateAddresses: relayBook.allowPrivateAddresses });
+    if (!v.ok || relayAnn.nodeId !== identity.nodeId) {
+      throw new TypeError(`Invalid selfRelayAnnouncement: ${v.ok ? 'identity-mismatch' : v.reason}`);
+    }
+    selfRelayAnn = relayAnn;
+    return Object.freeze({ ok: true, expiresAt: relayAnn.expiresAt });
+  }
+  if (selfRelayAnnouncement !== null) setSelfRelayAnnouncement(selfRelayAnnouncement);
   let transport;
   const settle = (map, key, value) => {
     const p = map.get(key);
@@ -135,6 +168,32 @@ export function createBootstrapNode(options = {}) {
               ...(r.ok ? {} : { reason: r.reason }) });
           return;
         }
+        case 'RELAY_DISCOVERY_ANNOUNCE':
+          if (relayBook) handleRelayDiscoveryFrame(relayBook, payload,
+            { introducedBy: nodeId });
+          return;
+        case 'RELAY_DISCOVERY_REQUEST': {
+          if (!relayBook) return;
+          const r = handleRelayDiscoveryFrame(relayBook, payload,
+            { introducedBy: nodeId, selfRelayAnn });
+          if (r.response) transport.send(socket, r.response);
+          return;
+        }
+        case 'RELAY_DISCOVERY_RESPONSE': {
+          const p = pendingRelayDiscovery.get(payload.requestId);
+          if (!p || p.socket !== socket || !relayBook) return; // unsolicited
+          if (nodeId !== p.expectedNodeId) {
+            settle(pendingRelayDiscovery, payload.requestId,
+              { ok: false, reason: 'identity-mismatch' });
+            return;
+          }
+          const r = handleRelayDiscoveryFrame(relayBook, payload,
+            { introducedBy: nodeId });
+          settle(pendingRelayDiscovery, payload.requestId,
+            { ok: r.ok, accepted: r.accepted ?? 0, offered: r.offered ?? 0,
+              ...(r.ok ? {} : { reason: r.reason }) });
+          return;
+        }
         default:
           await onMessage(message, socket);
       }
@@ -157,8 +216,14 @@ export function createBootstrapNode(options = {}) {
    * The bootstrap socket is closed after the exchange.
    */
   async function join(bootstrapAnnouncements,
-      { want = 16, timeoutMs = 5_000 } = {}) {
+      { want = 16, timeoutMs = 5_000, discoverRelays = relayBook !== null,
+        relayWant = 8, relayTimeoutMs = 1_000 } = {}) {
     checkTimeout(timeoutMs, 'timeoutMs');
+    if (typeof discoverRelays !== 'boolean' ||
+        (discoverRelays && !relayBook)) {
+      throw new TypeError('discoverRelays requires relayDiscoveryOptions');
+    }
+    if (discoverRelays) checkTimeout(relayTimeoutMs, 'relayTimeoutMs');
     if (!Array.isArray(bootstrapAnnouncements) ||
         bootstrapAnnouncements.length < 1 ||
         bootstrapAnnouncements.length > MAX_BOOTSTRAP) {
@@ -175,13 +240,30 @@ export function createBootstrapNode(options = {}) {
       try {
         socket = await transport.connect(ann.host, ann.port);
         if (selfAnnouncement) sendPeerAnnouncement(transport, socket, selfAnnouncement);
+        if (selfRelayAnn) sendRelayAnnouncement(transport, socket, selfRelayAnn);
         const requestId = sendPeerExchangeRequest(transport, socket, { want });
         const reply = await awaitReply(pendingExchange, requestId,
           ann.nodeId, socket, timeoutMs);
         if (reply.ok) {
+          // Relay discovery rides the same verified bootstrap socket;
+          // failure (incl. a bootstrap without it) never fails the join.
+          let relaysLearned = 0; let relaysOffered = 0; let relayReason = null;
+          if (discoverRelays) {
+            try {
+              const rid = sendRelayDiscoveryRequest(transport, socket,
+                { want: relayWant });
+              const rr = await awaitReply(pendingRelayDiscovery, rid,
+                ann.nodeId, socket, relayTimeoutMs);
+              relaysLearned = rr.accepted ?? 0;
+              relaysOffered = rr.offered ?? 0;
+              if (!rr.ok) relayReason = rr.reason;
+            } catch (error) { relayReason = error?.message ?? 'relay-discovery-failed'; }
+          }
           return Object.freeze({ ok: true, bootstrapNodeId: ann.nodeId,
             learned: reply.accepted, offered: reply.offered,
-            bookSize: book.size, failures: Object.freeze(failures) });
+            bookSize: book.size, relaysLearned, relaysOffered,
+            relayBookSize: relayBook?.size ?? 0, relayReason,
+            failures: Object.freeze(failures) });
         }
         failures.push(Object.freeze({ nodeId: ann.nodeId, reason: reply.reason }));
       } catch (error) {
@@ -295,6 +377,18 @@ export function createBootstrapNode(options = {}) {
         registerWithRelay(announcement, { timeoutMs, keepalive }) });
   }
 
+  /**
+   * Register via relays learned through signed discovery: RelayBook
+   * candidates (optionally requireE2E only) ranked by the existing
+   * diversity-capped selection/failover. Still requires relayOptions.
+   */
+  async function registerWithDiscoveredRelays(options = {}) {
+    if (!relayBook) throw new TypeError('relayDiscoveryOptions are required');
+    const { requireE2E = false, ...poolOptions } = options;
+    return registerWithRelayPool(
+      [...relayBook.candidates({ requireE2E })], poolOptions);
+  }
+
   async function registerWithRelay(announcement, options = {}) {
     if (!relay) throw new TypeError('relayOptions are required to use a relay');
     const dialed = await dialPeer(announcement,
@@ -335,8 +429,9 @@ export function createBootstrapNode(options = {}) {
       reason: dialed.reason, reachability: dialed.reachability });
   }
 
-  return Object.freeze({ identity, book, transport, join, joinFromManifest, dialPeer,
-    dialDiscovered, registerWithRelay, registerWithRelayPool, openPeerChannel,
+  return Object.freeze({ identity, book, relayBook, transport, join, joinFromManifest, dialPeer,
+    dialDiscovered, registerWithRelay, registerWithRelayPool,
+    registerWithDiscoveredRelays, setSelfRelayAnnouncement, openPeerChannel,
     relayStats: () => relay?.stats() ?? null,
     listen: () => transport.listen(),
     close: () => transport.close() });
