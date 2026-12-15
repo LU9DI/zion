@@ -175,3 +175,5 @@ are local accounting, not a global ledger or token.
 - Residuals as pre-declared. Next: persistence wiring (existing
   guards/stores), node transport integration of rate buckets, and
   replica-need signal from the replication coordinator.
+
+Quota drift audit: `auditQuotaDrift()` is read-only — it recomputes owned logical bytes, replica-backed credit and chunk-table stored bytes from the registry and reports `logical-mismatch`, `credit-mismatch`, `stored-mismatch`, `reserved-over-capacity` and `over-quota` (e.g. after credit revocation shrinks a quota below current use). It never mints/removes credit or deletes files; reconciliation stays an operator decision on top of the report.

@@ -78,9 +78,23 @@ function validEvent(event) {
   return calculateEventId(body) === event.eventId && validateOriginSignature(event);
 }
 
+function transitionSubject(event) {
+  if (event.type.startsWith('peer-')) {
+    return { kind: 'peer', id: event.peerId ?? event.originId };
+  }
+  return event.chunkId ? { kind: 'chunk', id: event.chunkId } : null;
+}
+
 /**
  * Bounded gossip relay. The origin signs immutable event fields; forwarding nodes
  * may decrement hopsRemaining without being able to forge or alter the event.
+ * Transitions are ordered per (origin, subject): a delayed older event
+ * (peer-seen after a newer peer-expired, chunk-available after a newer
+ * chunk-unavailable) is rejected as stale instead of resurrecting state.
+ * Different origins may still disagree; same-timestamp conflicts from one
+ * origin fail closed (first wins) rather than flip-flopping. Tombstones are
+ * kept until createdAt+maxTtlMs so a longer-TTL older event cannot revive a
+ * subject after the newer event itself expires. No wire-format change.
  * Gossip is still only a hint: consumers must independently verify peer liveness
  * and the referenced content.
  */
@@ -95,6 +109,7 @@ export class GossipRelay {
     this.maxTtlMs = maxTtlMs;
     this.now = now;
     this.seen = new Map();
+    this.transitions = new Map(); // origin:kind:id -> latest transition
   }
 
   create(args = {}) {
@@ -118,7 +133,10 @@ export class GossipRelay {
       originSignature: sign(null, bytes, identity.privateKey).toString('base64'),
     });
     if (!validEvent(event)) throw new TypeError('Invalid gossip event fields or identity');
-    this.accept(event);
+    const result = this.accept(event);
+    if (!result.accepted && result.reason === 'stale-transition') {
+      throw new TypeError('Gossip event is stale against a newer transition');
+    }
     return event;
   }
 
@@ -128,9 +146,29 @@ export class GossipRelay {
     if (!validEvent(event) || event.ttlMs > this.maxTtlMs) return { accepted: false, reason: 'invalid-event' };
     if (event.createdAt > now + 30_000 || now - event.createdAt > event.ttlMs) return { accepted: false, reason: 'expired-event' };
     if (this.seen.has(event.eventId)) return { accepted: false, reason: 'duplicate' };
-    if (this.seen.size >= this.maxEvents) return { accepted: false, reason: 'capacity' };
+    const subject = transitionSubject(event);
+    const key = subject ? `${event.originId}:${subject.kind}:${subject.id}` : null;
+    const previous = key ? this.transitions.get(key) : undefined;
+    if (previous && event.createdAt <= previous.createdAt) {
+      return { accepted: false, reason: 'stale-transition',
+        currentType: previous.type, currentCreatedAt: previous.createdAt };
+    }
+    if (this.seen.size >= this.maxEvents ||
+        (key && !previous && this.transitions.size >= this.maxEvents)) {
+      return { accepted: false, reason: 'capacity' };
+    }
     this.seen.set(event.eventId, event.createdAt + event.ttlMs);
-    return { accepted: true, forward: event.hopsRemaining > 0 ? Object.freeze({ ...event, hopsRemaining: event.hopsRemaining - 1 }) : null };
+    let transition = null;
+    if (key) {
+      transition = Object.freeze({ originId: event.originId,
+        subjectKind: subject.kind, subjectId: subject.id,
+        previousType: previous?.type ?? null, type: event.type,
+        createdAt: event.createdAt, expiresAt: event.createdAt + event.ttlMs,
+        eventId: event.eventId });
+      this.transitions.set(key, transition);
+    }
+    return { accepted: true, transition,
+      forward: event.hopsRemaining > 0 ? Object.freeze({ ...event, hopsRemaining: event.hopsRemaining - 1 }) : null };
   }
 
   snapshot() {
@@ -138,7 +176,21 @@ export class GossipRelay {
     return Object.freeze([...this.seen.keys()]);
   }
 
+  /** Latest unexpired transition per (origin, subject); expired ones are
+   * omitted here but retained internally as anti-resurrection tombstones. */
+  transitionSnapshot() {
+    const now = this.now();
+    this.#prune(now);
+    return Object.freeze([...this.transitions.values()]
+      .filter(t => t.expiresAt > now)
+      .sort((a, b) => `${a.originId}:${a.subjectKind}:${a.subjectId}`
+        .localeCompare(`${b.originId}:${b.subjectKind}:${b.subjectId}`)));
+  }
+
   #prune(now) {
     for (const [id, expiresAt] of this.seen) if (expiresAt <= now) this.seen.delete(id);
+    for (const [key, t] of this.transitions) {
+      if (t.createdAt + this.maxTtlMs <= now) this.transitions.delete(key);
+    }
   }
 }

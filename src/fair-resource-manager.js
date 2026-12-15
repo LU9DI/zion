@@ -759,6 +759,74 @@ export class FairResourceManager {
     return users.size;
   }
 
+  /**
+   * Read-only quota-drift audit: recomputes every derived counter from the
+   * content/chunk registry and reports mismatches instead of silently
+   * trusting stored totals. Detects credit not backed by credited replicas
+   * (or vice versa), logical use not backed by owned contents, stored
+   * bytes diverging from the chunk table, reservations over capacity, and
+   * users over quota (e.g. after credit revocation shrank their quota).
+   * Never mutates state and never mints/removes credit: reconciliation is
+   * an operator decision on top of this report.
+   */
+  auditQuotaDrift() {
+    const ownedLogical = new Map(); const replicaCredit = new Map();
+    for (const content of this.#contents.values()) {
+      for (const ownerId of content.owners) {
+        ownedLogical.set(ownerId,
+          (ownedLogical.get(ownerId) ?? 0) + content.logicalBytes);
+      }
+      for (const [hostId, credit] of content.replicas) {
+        replicaCredit.set(hostId, (replicaCredit.get(hostId) ?? 0) + credit);
+      }
+    }
+    const chunkBytes = [...this.#chunks.values()].reduce((a, b) => a + b, 0);
+    const drift = [];
+    const users = [...this.#users.values()]
+      .sort((a, b) => a.userId.localeCompare(b.userId))
+      .map(user => {
+        const quotaBytes = this.quotaBytes(user.userId);
+        const row = Object.freeze({ userId: user.userId,
+          logicalUsedBytes: user.logicalUsedBytes,
+          ownedLogicalBytes: ownedLogical.get(user.userId) ?? 0,
+          logicalDriftBytes: user.logicalUsedBytes -
+            (ownedLogical.get(user.userId) ?? 0),
+          creditBytes: user.creditBytes,
+          replicaCreditBytes: replicaCredit.get(user.userId) ?? 0,
+          creditDriftBytes: user.creditBytes -
+            (replicaCredit.get(user.userId) ?? 0),
+          reservedBytes: user.reservedBytes, quotaBytes,
+          overQuotaBytes: Math.max(0, user.logicalUsedBytes - quotaBytes) });
+        if (row.logicalDriftBytes !== 0) {
+          drift.push(Object.freeze({ kind: 'logical-mismatch',
+            userId: user.userId, bytes: row.logicalDriftBytes }));
+        }
+        if (row.creditDriftBytes !== 0) {
+          drift.push(Object.freeze({ kind: 'credit-mismatch',
+            userId: user.userId, bytes: row.creditDriftBytes }));
+        }
+        if (row.overQuotaBytes > 0) {
+          drift.push(Object.freeze({ kind: 'over-quota',
+            userId: user.userId, bytes: row.overQuotaBytes }));
+        }
+        return row;
+      });
+    const totalReservedBytes = this.totalReservedBytes();
+    if (chunkBytes !== this.storedBytes) {
+      drift.push(Object.freeze({ kind: 'stored-mismatch', userId: null,
+        bytes: this.storedBytes - chunkBytes }));
+    }
+    if (totalReservedBytes > this.capacityBytes) {
+      drift.push(Object.freeze({ kind: 'reserved-over-capacity',
+        userId: null, bytes: totalReservedBytes - this.capacityBytes }));
+    }
+    return Object.freeze({ ok: drift.length === 0,
+      drift: Object.freeze(drift), users: Object.freeze(users),
+      totals: Object.freeze({ capacityBytes: this.capacityBytes,
+        storedBytes: this.storedBytes, chunkBytes, totalReservedBytes,
+        freeBytes: this.capacityBytes - totalReservedBytes }) });
+  }
+
   userSnapshot(userId) {
     const user = this.#user(userId);
     return Object.freeze({ userId, newcomer: user.newcomer,

@@ -33,3 +33,5 @@ A difficulty of *d* leading zero bits has expected work near 2^d hashes. Wall-cl
 - rejects frames whose socket is no longer writable.
 
 This limits only writes routed through this scheduler in this Node.js process. It does **not** shape other processes, enforce inbound bandwidth, guarantee precise kernel-level throughput, or replace OS-level QoS. The caller must provide trustworthy telemetry. The Gossip relay remains a standalone helper and is not yet wired into an origin-signed gossip protocol over the transport.
+
+Transition ordering (no wire change): relays track the latest transition per (origin, subject) — peer-seen/peer-expired by peer, chunk-available/chunk-unavailable by chunk — and reject delayed older or same-timestamp conflicting events from that origin as `stale-transition`, so an out-of-order hint cannot resurrect an expired peer/chunk. Tombstones are retained until `createdAt+maxTtlMs`; subject count is bounded by `maxEvents`. Different origins may still disagree, and gossip remains a hint to verify, not proof of liveness or possession.

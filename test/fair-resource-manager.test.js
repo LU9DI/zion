@@ -301,3 +301,49 @@ test('anti-farm: legit small unique file admitted; safety-quarantined earns noth
   assert.equal(mgr2.registerContent('mallory', small,
     { fileName: 'receita.txt' }).reason, 'uploads-suspended');
 });
+
+test('quota drift audit: clean state ok, read-only, revocation over-quota surfaced', () => {
+  const distinct = (n, seed) => Buffer.from(
+    Array.from({ length: n }, (_, i) => (i * 31 + seed + (i >> 8)) % 251 + 1));
+  const mgr = new FairResourceManager({ capacityBytes: 100 * MB,
+    baseQuotaBytes: 10_000, chunkSizeBytes: 1024 });
+  const alice = mgr.registerContent('alice', distinct(8000, 7), { fileName: 'a.bin' });
+  assert.equal(alice.ok, true);
+  assert.equal(mgr.recordReplica({ hostId: 'host', contentId: alice.contentId,
+    proofPassed: true }).ok, true);
+  const host = mgr.registerContent('host', distinct(13_000, 3), { fileName: 'h.bin' });
+  assert.equal(host.ok, true, 'host upload fits credit-enlarged quota');
+  const before = JSON.stringify(mgr.exportState());
+  const clean = mgr.auditQuotaDrift();
+  assert.equal(clean.ok, true, JSON.stringify(clean.drift));
+  assert.equal(clean.totals.storedBytes, clean.totals.chunkBytes);
+  assert.equal(JSON.stringify(mgr.exportState()), before, 'audit must not mutate');
+  // Proof-of-possession failure revokes credit, quota shrinks below use:
+  // drift is reported, files/credit are not silently rewritten by audit.
+  assert.equal(mgr.auditReplica({ hostId: 'host', contentId: alice.contentId,
+    data: distinct(8000, 99) }).ok, false);
+  const drifted = mgr.auditQuotaDrift();
+  assert.equal(drifted.ok, false);
+  const over = drifted.drift.find(d => d.kind === 'over-quota');
+  assert.equal(over.userId, 'host');
+  assert.ok(over.bytes > 0);
+  assert.equal(drifted.users.find(u => u.userId === 'host').creditDriftBytes, 0);
+});
+
+test('quota drift audit: tampered restored counters are detected, not trusted', () => {
+  const mgr = new FairResourceManager({ capacityBytes: 100 * MB,
+    baseQuotaBytes: 10_000, chunkSizeBytes: 1024 });
+  const content = Buffer.from(Array.from({ length: 4000 },
+    (_, i) => (i * 17 + (i >> 8)) % 251 + 1));
+  assert.equal(mgr.registerContent('alice', content, { fileName: 'a.bin' }).ok, true);
+  const state = JSON.parse(JSON.stringify(mgr.exportState()));
+  state.users[0].creditBytes += 5000;      // unbacked credit
+  state.users[0].logicalUsedBytes += 1234; // unbacked logical use
+  const restored = new FairResourceManager({ capacityBytes: 100 * MB,
+    baseQuotaBytes: 10_000, chunkSizeBytes: 1024 });
+  restored.restoreState(state);
+  const audit = restored.auditQuotaDrift();
+  assert.equal(audit.ok, false);
+  assert.deepEqual(Object.fromEntries(audit.drift.map(d => [d.kind, d.bytes])),
+    { 'logical-mismatch': 1234, 'credit-mismatch': 5000 });
+});
