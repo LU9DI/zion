@@ -1,0 +1,181 @@
+import { GossipRelay } from './gossip-relay.js';
+import { GossipForwardScheduler } from './gossip-forward-scheduler.js';
+
+const HASH = /^[a-f0-9]{64}$/;
+const KNOWN = ['transport', 'identity', 'relay', 'fanout', 'maxPeers', 'onTransition', 'forwardBudget'];
+
+/**
+ * Opt-in origin-signed gossip over the authenticated PeerTransport
+ * (transport option allowGossip). Trust boundary: the transport frame
+ * authenticates the *forwarder*; the event itself is authenticated by the
+ * origin signature inside GossipRelay, so a forwarder cannot forge or alter
+ * transitions, only drop/delay them. Amplification is bounded three ways:
+ * only first-seen accepted events forward (dedup), hopsRemaining decrements
+ * per hop (<=16), and each forward goes to at most `fanout` peers, never
+ * back to the sender or to the origin. Events are hints only: consumers
+ * must independently verify peer liveness / chunk availability.
+ * Not wired into bootstrap-join by default; operator opts in explicitly.
+ * A peer socket is known only after attach() or after that peer sends a
+ * frame (e.g. a peer-seen announce on join); silent inbound peers receive
+ * no forwards until then.
+ */
+export class GossipMesh {
+  constructor(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => !KNOWN.includes(k))) {
+      throw new TypeError('Unknown gossip mesh option');
+    }
+    const { transport, identity, relay = new GossipRelay(),
+      fanout = 8, maxPeers = 64, onTransition = null,
+      forwardBudget = {} } = options;
+    if (!transport || typeof transport.send !== 'function') {
+      throw new TypeError('transport must expose send(socket, payload)');
+    }
+    if (!identity?.privateKey || !HASH.test(identity.nodeId ?? '')) {
+      throw new TypeError('A valid node identity is required');
+    }
+    if (!relay || typeof relay.accept !== 'function' ||
+        typeof relay.create !== 'function') {
+      throw new TypeError('relay must be a GossipRelay');
+    }
+    if (!Number.isSafeInteger(fanout) || fanout < 1 || fanout > 32) {
+      throw new RangeError('Invalid fanout');
+    }
+    if (!Number.isSafeInteger(maxPeers) || maxPeers < 1 || maxPeers > 1024) {
+      throw new RangeError('Invalid maxPeers');
+    }
+    if (onTransition !== null && typeof onTransition !== 'function') {
+      throw new TypeError('onTransition must be a function');
+    }
+    this.scheduler = new GossipForwardScheduler(forwardBudget);
+    this.transport = transport; this.identity = identity; this.relay = relay;
+    this.fanout = fanout; this.maxPeers = maxPeers;
+    this.onTransition = onTransition;
+    this.peers = new Map(); // nodeId -> socket
+    this.cursor = 0; this.drainTimer = null;
+    this.stats = { published: 0, accepted: 0, rejected: 0, forwarded: 0,
+      sendFailures: 0 };
+  }
+
+  /** Register an established peer socket. Returns false at capacity. */
+  attach(nodeId, socket) {
+    if (!HASH.test(nodeId ?? '') || !socket || typeof socket !== 'object') {
+      throw new TypeError('attach requires a nodeId and socket');
+    }
+    if (nodeId === this.identity.nodeId) return false;
+    this.#prune();
+    if (!this.peers.has(nodeId) && this.peers.size >= this.maxPeers) return false;
+    this.peers.set(nodeId, socket); // reconnect replaces stale socket
+    return true;
+  }
+
+  detach(nodeId, socket = null) {
+    if (socket && this.peers.get(nodeId) !== socket) return false;
+    return this.peers.delete(nodeId);
+  }
+
+  /** Create a locally-originated event and send it to up to fanout peers. */
+  publish(args = {}) {
+    const event = this.relay.create({ ...args, identity: this.identity });
+    const sent = this.#broadcast(event, null);
+    this.stats.published++;
+    return Object.freeze({ event, sent });
+  }
+
+  /**
+   * Handle one inbound frame. Never throws on peer input; forwards only
+   * accepted first-seen events. `fromNodeId` is the transport-authenticated
+   * sender. Returns a frozen result for tests/metrics.
+   */
+  handleFrame(payload, { fromNodeId = null } = {}) {
+    const bad = reason => {
+      this.stats.rejected++;
+      return Object.freeze({ ok: false, reason, forwarded: 0 });
+    };
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+        payload.type !== 'GOSSIP_EVENT' ||
+        Reflect.ownKeys(payload).length !== 2 ||
+        !Object.hasOwn(payload, 'event')) return bad('invalid-frame');
+    const result = this.relay.accept(payload.event);
+    if (!result.accepted) return bad(result.reason);
+    this.stats.accepted++;
+    if (result.transition && this.onTransition) {
+      try { this.onTransition(result.transition); } catch { /* consumer fault must not break forwarding */ }
+    }
+    let forwarded = 0;
+    if (result.forward) {
+      const destinations = this.#selectPeers(
+        new Set([fromNodeId, payload.event.originId]));
+      const bytes = Buffer.byteLength(JSON.stringify(
+        { type: 'GOSSIP_EVENT', event: result.forward }));
+      forwarded = this.scheduler.enqueue({ event: result.forward,
+        senderId: fromNodeId, destinations, bytes,
+        deliver: (nodeId, event) => this.#deliver(nodeId, event) });
+      this.stats.forwarded += forwarded;
+      this.#armDrainTimer();
+    }
+    return Object.freeze({ ok: true, reason: 'accepted',
+      transition: result.transition, forwarded,
+      queuedCopies: this.scheduler.snapshot().pendingCopies });
+  }
+
+  snapshot() {
+    this.#prune();
+    return Object.freeze({ peers: this.peers.size,
+      transitions: this.relay.transitionSnapshot(),
+      stats: Object.freeze({ ...this.stats }),
+      forwardScheduler: this.scheduler.snapshot() });
+  }
+
+  /** Drain queued forwards whose budget has refilled. Returns copies sent. */
+  drainForwards() {
+    const sent = this.scheduler.drain();
+    this.stats.forwarded += sent;
+    this.#armDrainTimer();
+    return sent;
+  }
+
+  #broadcast(event, exclude) { // local publish: fanout-bounded, not queued
+    let sent = 0;
+    for (const nodeId of this.#selectPeers(exclude)) {
+      if (this.#deliver(nodeId, event)) sent++;
+    }
+    return sent;
+  }
+
+  // Round-robin destination choice so insertion order cannot starve peers.
+  #selectPeers(exclude) {
+    this.#prune();
+    const ids = [...this.peers.keys()].filter(id => !exclude?.has(id));
+    if (ids.length === 0) return [];
+    const start = this.cursor++ % ids.length;
+    return [...ids.slice(start), ...ids.slice(0, start)].slice(0, this.fanout);
+  }
+
+  #deliver(nodeId, event) {
+    const socket = this.peers.get(nodeId);
+    if (!socket || socket.destroyed || socket.writable === false) {
+      this.peers.delete(nodeId); return false;
+    }
+    try {
+      this.transport.send(socket, { type: 'GOSSIP_EVENT', event });
+      return true;
+    } catch { this.stats.sendFailures++; this.peers.delete(nodeId); return false; }
+  }
+
+  #armDrainTimer() {
+    if (this.scheduler.pendingJobs === 0) {
+      if (this.drainTimer) { clearInterval(this.drainTimer); this.drainTimer = null; }
+      return;
+    }
+    if (this.drainTimer) return;
+    this.drainTimer = setInterval(() => this.drainForwards(), 250);
+    this.drainTimer.unref?.();
+  }
+
+  #prune() {
+    for (const [nodeId, socket] of this.peers) {
+      if (socket.destroyed || socket.writable === false) this.peers.delete(nodeId);
+    }
+  }
+}

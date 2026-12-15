@@ -1,6 +1,6 @@
 const HEX32 = /^[a-f0-9]{32}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
-const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT', 'CONTENT_REVOCATION', 'PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE', 'NAT_PROBE_REQUEST', 'NAT_PROBE_RESPONSE']);
+const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT', 'CONTENT_REVOCATION', 'PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE', 'NAT_PROBE_REQUEST', 'NAT_PROBE_RESPONSE', 'GOSSIP_EVENT']);
 
 function int(value, min, max) { return Number.isSafeInteger(value) && value >= min && value <= max; }
 function text(value, max = 256) { return typeof value === 'string' && value.length > 0 && value.length <= max; }
@@ -158,6 +158,29 @@ export function validateProtocolOperation(payload, { genesis, now = Date.now() }
         (payload.reason === null ||
           (typeof payload.reason === 'string' && /^[a-z0-9-]{1,64}$/.test(payload.reason)))
         ? { ok: true } : fail('invalid-nat-probe-response');
+    case 'GOSSIP_EVENT': {
+      // Shape only: origin signature, event-id derivation, dedup and
+      // transition ordering belong to GossipRelay.accept() on the receiver.
+      const e = payload.event;
+      const keys = e && typeof e === 'object' && !Array.isArray(e)
+        ? Reflect.ownKeys(e) : [];
+      const required = ['originId', 'type', 'createdAt', 'ttlMs', 'eventId',
+        'hopsRemaining', 'originPublicKeyPem', 'originSignature'];
+      const allowed = new Set([...required, 'chunkId', 'peerId']);
+      return exactKeys(payload, ['type', 'event']) &&
+        keys.every(k => allowed.has(k)) &&
+        required.every(k => Object.hasOwn(e, k)) &&
+        HEX64.test(e.originId ?? '') && HEX64.test(e.eventId ?? '') &&
+        ['peer-seen', 'peer-expired', 'chunk-available', 'chunk-unavailable']
+          .includes(e.type) &&
+        int(e.createdAt, 1, now + limits.maxClockSkewMs) &&
+        int(e.ttlMs, 1, 600000) && int(e.hopsRemaining, 0, 16) &&
+        (e.chunkId === undefined || HEX64.test(e.chunkId)) &&
+        (e.peerId === undefined || HEX64.test(e.peerId)) &&
+        text(e.originPublicKeyPem, 512) && text(e.originSignature, 128) &&
+        canonicalBase64(e.originSignature)
+        ? { ok: true } : fail('invalid-gossip-event');
+    }
     default: return fail('unsupported-operation');
   }
 }
