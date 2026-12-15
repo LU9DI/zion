@@ -20,8 +20,9 @@ existing behavior. Enabled with an empty issuer allowlist fails closed.
   `sha256(issuer, nonce, id)` is recorded before the lease is created.
   Rejections mutate nothing and do not burn the voucher. The lease is
   `{quotaBytes, usedBytes, creditedBytes, expiresAt, ttlMs, shards}`.
-  A multi-process deployment must move nullifier+lease into the
-  transactional admission store — not claimed here.
+  With opt-in `admissionStoreDir`, nullifier+lease instead commit through
+  the transactional admission store (`docs/voucher-admission-store.md`),
+  closing cross-process double-redemption and restart replay on one host.
 - **Quota**: placement charges logical bytes against the lease and is
   rejected above quota before storing anything. Holders earn credit only
   for hash-sampled bytes actually verified (one deterministic 256-byte
@@ -59,8 +60,9 @@ in-memory transport):
 ## Limitations
 
 In-process/loopback evidence only — not a public-network, Sybil-proof, or
-launch-readiness claim. No wire integration, no persistence, no
-multi-process nullifier, no mTLS change (still not default), no relay or
-bootstrap change. Next blockers: transactional nullifier/lease store,
-wire binding of redemption proof to the peer handshake, and operator
-governance of the initial issuer allowlist.
+launch-readiness claim. No wire integration, no persistence of quota
+accounting/manifests/credits (nullifier+lease issuance persists only with
+opt-in `admissionStoreDir`, same host), no mTLS change (still not
+default), no relay or bootstrap change. Next blockers: wire binding of
+redemption proof to the peer handshake, persistent quota accounting, and
+operator governance of the initial issuer allowlist.

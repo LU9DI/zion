@@ -1,5 +1,6 @@
 import { createHash, createPublicKey, randomBytes, sign, verify } from 'node:crypto';
 import { erasureEncode, erasureDecode, ERASURE_DEFAULTS } from './erasure-coding.js';
+import { VoucherAdmissionStore } from './voucher-admission-store.js';
 
 // Opt-in voucher admission bound to erasure durability/repair. Default OFF
 // and not wired into any transport: constructing this without
@@ -19,8 +20,12 @@ import { erasureEncode, erasureDecode, ERASURE_DEFAULTS } from './erasure-coding
 // signature, expiry, scope, subject proof-of-possession, quota) happens
 // before the nullifier is recorded, and the nullifier is recorded before
 // the lease exists, so replay can never mint a second lease or credit.
-// A multi-process deployment must move the nullifier+lease write into the
-// transactional admission store; this module does not claim that.
+// With opt-in `admissionStoreDir`, the nullifier+lease write instead runs
+// as a cross-process transaction (src/voucher-admission-store.js,
+// docs/voucher-admission-store.md): replay and already-admitted are
+// re-checked against fresh on-disk state under a lock, and the commit
+// lands before the lease is granted, so concurrent processes and restarts
+// cannot double-redeem. Quota accounting/manifests stay in-process.
 
 const ID = /^[a-f0-9]{64}$/;
 const HEX32 = /^[a-f0-9]{32}$/;
@@ -108,7 +113,8 @@ const segmentDigests = data => {
 export class VoucherStoreAdmission {
   constructor(options = {}) {
     const known = ['enabled', 'trustedIssuers', 'now', 'leaseTtlMs', 'maxQuotaBytes',
-      'repairWindowMs', 'repairMaxPerWindow', 'transport'];
+      'repairWindowMs', 'repairMaxPerWindow', 'transport',
+      'admissionStoreDir', 'admissionLockWaitMs'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
         Reflect.ownKeys(options).some(key => !known.includes(key))) {
       throw new TypeError('Unknown voucher store admission option');
@@ -118,7 +124,7 @@ export class VoucherStoreAdmission {
       maxQuotaBytes = STORE_VOUCHER_DEFAULTS.maxQuotaBytes,
       repairWindowMs = STORE_VOUCHER_DEFAULTS.repairWindowMs,
       repairMaxPerWindow = STORE_VOUCHER_DEFAULTS.repairMaxPerWindow,
-      transport = null } = options;
+      transport = null, admissionStoreDir = null, admissionLockWaitMs = undefined } = options;
     if (typeof enabled !== 'boolean' || !Array.isArray(trustedIssuers) || trustedIssuers.length > 4096 ||
         typeof now !== 'function' ||
         !Number.isSafeInteger(leaseTtlMs) || leaseTtlMs < 1 ||
@@ -141,11 +147,20 @@ export class VoucherStoreAdmission {
       if (derived !== issuer.nodeId) throw new TypeError('Trusted issuer key mismatch');
       this.issuers.set(issuer.nodeId, issuer.publicKeyPem);
     }
+    if ((admissionStoreDir !== null && (typeof admissionStoreDir !== 'string' || !admissionStoreDir)) ||
+        (admissionLockWaitMs !== undefined && admissionStoreDir === null)) {
+      throw new TypeError('Invalid voucher admission store configuration');
+    }
     if (transport !== null &&
         (typeof transport?.storeShard !== 'function' || typeof transport?.fetchShard !== 'function')) {
       throw new TypeError('Invalid shard transport');
     }
     this.enabled = enabled;
+    // Constructed lazily-touched: no filesystem access until an enabled
+    // instance actually redeems or reads admission state.
+    this.admissionStore = admissionStoreDir === null ? null
+      : new VoucherAdmissionStore(admissionStoreDir,
+        admissionLockWaitMs === undefined ? {} : { lockWaitMs: admissionLockWaitMs });
     this.now = now;
     this.leaseTtlMs = leaseTtlMs;
     this.maxQuotaBytes = maxQuotaBytes;
@@ -199,8 +214,40 @@ export class VoucherStoreAdmission {
     return lease && lease.expiresAt > now ? lease : null;
   }
 
+  // Adopt on-disk nullifiers/leases (disk authoritative for existence,
+  // quota, expiry, domain); local accounting is preserved per lease.
+  // Returns false when the store cannot be read (caller fails closed).
+  #syncFromStore() {
+    if (!this.admissionStore) return true;
+    let state;
+    try { state = this.admissionStore.read(); } catch { return false; }
+    this.#adoptState(state);
+    return true;
+  }
+
+  #adoptState(state) {
+    this.nullifiers = new Set(state.nullifiers);
+    const leases = new Map();
+    const bySubject = new Map();
+    for (const record of Object.values(state.leases).sort((a, b) => a.issuedAt - b.issuedAt)) {
+      const local = this.leases.get(record.leaseId);
+      leases.set(record.leaseId, {
+        ...record,
+        ttlMs: record.expiresAt - record.issuedAt,
+        usedBytes: local?.usedBytes ?? 0,
+        creditedBytes: local?.creditedBytes ?? 0,
+        shards: local?.shards ?? [],
+      });
+      bySubject.set(record.subjectNodeId, record.leaseId);
+    }
+    this.leases = leases;
+    this.leaseBySubject = bySubject;
+  }
+
   isAdmitted(subjectNodeId) {
-    return this.enabled && !!this.#activeLease(subjectNodeId, this.#timestamp());
+    if (!this.enabled) return false;
+    if (!this.#syncFromStore()) return false;
+    return !!this.#activeLease(subjectNodeId, this.#timestamp());
   }
 
   /**
@@ -251,23 +298,51 @@ export class VoucherStoreAdmission {
         (typeof failureDomain !== 'string' || !failureDomain || failureDomain.length > 128)) {
       return reject('invalid-failure-domain');
     }
-    if (this.#activeLease(v.subjectNodeId, now)) return reject('already-admitted');
     const nullifier = sha256(`zion/store-voucher/nullifier/v2\n${v.issuerNodeId}\n${v.nonce}\n${v.id}`);
-    if (this.nullifiers.has(nullifier)) return reject('replay');
-    // Point of no return: nullifier first, then the lease. Nothing below
-    // can fail, so a consumed voucher always yields exactly one lease.
-    this.nullifiers.add(nullifier);
-    const lease = {
+    const record = {
       leaseId: sha256(`zion/store-lease/v2\n${nullifier}`),
       subjectNodeId: v.subjectNodeId,
       failureDomain: failureDomain ?? v.subjectNodeId,
       quotaBytes: bytes,
-      usedBytes: 0,
-      creditedBytes: 0,
       issuedAt: now,
       expiresAt: Math.min(v.expiresAt, now + this.leaseTtlMs),
-      shards: [],
     };
+    if (this.admissionStore) {
+      // Cross-process transaction: re-check against fresh on-disk state
+      // under the lock and commit nullifier+lease before granting. Any
+      // store failure rejects without burning the voucher or mutating
+      // in-memory state.
+      let outcome;
+      try {
+        outcome = this.admissionStore.transact(state => {
+          // Same semantics as #activeLease: only the subject's latest
+          // lease counts, and only while unexpired.
+          const latest = Object.values(state.leases)
+            .filter(lease => lease.subjectNodeId === v.subjectNodeId)
+            .sort((a, b) => a.issuedAt - b.issuedAt).at(-1);
+          const active = !!latest && latest.expiresAt > now;
+          if (active) return { commit: false, result: { reason: 'already-admitted', state } };
+          if (state.nullifiers.includes(nullifier)) {
+            return { commit: false, result: { reason: 'replay', state } };
+          }
+          state.nullifiers.push(nullifier);
+          state.leases[record.leaseId] = record;
+          return { commit: true, result: { reason: null, state } };
+        });
+      } catch (e) {
+        return reject(e?.code === 'admission-store-busy'
+          ? 'admission-store-busy' : 'admission-store-unavailable');
+      }
+      this.#adoptState(outcome.state);
+      if (outcome.reason) return reject(outcome.reason);
+      return Object.freeze({ ok: true, lease: this.#leaseView(this.leases.get(record.leaseId)) });
+    }
+    if (this.#activeLease(v.subjectNodeId, now)) return reject('already-admitted');
+    if (this.nullifiers.has(nullifier)) return reject('replay');
+    // Point of no return: nullifier first, then the lease. Nothing below
+    // can fail, so a consumed voucher always yields exactly one lease.
+    this.nullifiers.add(nullifier);
+    const lease = { ...record, usedBytes: 0, creditedBytes: 0, shards: [] };
     lease.ttlMs = lease.expiresAt - now;
     this.leases.set(lease.leaseId, lease);
     this.leaseBySubject.set(lease.subjectNodeId, lease.leaseId);
@@ -286,6 +361,7 @@ export class VoucherStoreAdmission {
   }
 
   leaseOf(subjectNodeId) {
+    if (this.enabled && !this.#syncFromStore()) return null;
     const lease = this.leases.get(this.leaseBySubject.get(subjectNodeId));
     return lease ? this.#leaseView(lease) : null;
   }
@@ -313,6 +389,7 @@ export class VoucherStoreAdmission {
   /** Deterministic repair coordinator: min hash(manifestId, epoch, peerId) among admitted. */
   electCoordinator(manifestId, epoch) {
     if (!ID.test(manifestId ?? '') || !Number.isSafeInteger(epoch) || epoch < 0) return null;
+    if (!this.#syncFromStore()) return null;
     const now = this.#timestamp();
     const eligible = this.#eligibleTargets(now, `zion/repair-coordinator/v2\n${manifestId}\n${epoch}`);
     return eligible.length ? eligible[0].subjectNodeId : null;
@@ -329,6 +406,7 @@ export class VoucherStoreAdmission {
     if (!Buffer.isBuffer(data) || data.length < 1 || data.length > MAX_DATA_BYTES) {
       return reject('invalid-data');
     }
+    if (!this.#syncFromStore()) return reject('admission-store-unavailable');
     const now = this.#timestamp();
     const lease = this.leases.get(leaseId);
     if (!lease || lease.expiresAt <= now) return reject('lease-not-active');
@@ -478,6 +556,7 @@ export class VoucherStoreAdmission {
     const manifest = this.manifests.get(manifestId);
     if (!manifest) return reject('manifest-not-found');
     if (!Number.isSafeInteger(epoch) || epoch < 0) return reject('invalid-epoch');
+    if (!this.#syncFromStore()) return reject('admission-store-unavailable');
     const elected = this.electCoordinator(manifestId, epoch);
     if (!elected || coordinatorNodeId !== elected) {
       return reject('not-coordinator', { coordinatorNodeId: elected });
