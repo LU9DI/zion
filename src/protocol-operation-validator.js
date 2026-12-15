@@ -1,6 +1,6 @@
 const HEX32 = /^[a-f0-9]{32}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
-const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT', 'CONTENT_REVOCATION']);
+const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT', 'CONTENT_REVOCATION', 'PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE']);
 
 function int(value, min, max) { return Number.isSafeInteger(value) && value >= min && value <= max; }
 function text(value, max = 256) { return typeof value === 'string' && value.length > 0 && value.length <= max; }
@@ -16,6 +16,19 @@ function validRequest(r, now, limits) {
     r.type === 'STORE_REQUEST' && HEX32.test(r.requestId ?? '') && HEX64.test(r.chunkId ?? '') &&
     HEX64.test(r.targetNodeId ?? '') && int(r.bytes, 33, 64 * 1024 * 1024) && int(r.createdAt, 0, now + limits.maxClockSkewMs) &&
     int(r.expiresAt, r.createdAt, r.createdAt + limits.maxTtlMs) && r.expiresAt >= now;
+}
+
+
+function validAnnouncement(a, now, limits) {
+  // Shape only: signature, identity binding and address policy belong to
+  // verifyPeerAnnouncement()/PeerBook on the receiving node.
+  return exactKeys(a, ['schemaVersion', 'protocol', 'nodeId', 'publicKeyPem', 'host', 'port', 'issuedAt', 'expiresAt', 'nonce', 'signature']) &&
+    a.schemaVersion === 1 && a.protocol === 'zion-peer-announcement-v1' &&
+    HEX64.test(a.nodeId ?? '') && text(a.publicKeyPem, 512) && text(a.host, 64) &&
+    int(a.port, 1, 65535) && int(a.issuedAt, 0, now + limits.maxClockSkewMs) &&
+    int(a.expiresAt, a.issuedAt + 1, a.issuedAt + 3600000) && a.expiresAt >= now &&
+    typeof a.nonce === 'string' && /^[a-f0-9]{32,128}$/.test(a.nonce) &&
+    text(a.signature, 128) && canonicalBase64(a.signature);
 }
 
 /** Protocol-level shape checks. Domain handlers must still verify authorization, state and persistence. */
@@ -114,6 +127,20 @@ export function validateProtocolOperation(payload, { genesis, now = Date.now() }
         text(r.revokerPublicKeyPem, 512) && text(r.signature, 128) &&
         canonicalBase64(r.signature) ? { ok: true } : fail('invalid-content-revocation');
     }
+    case 'PEER_ANNOUNCE':
+      return exactKeys(payload, ['type', 'announcement']) &&
+        validAnnouncement(payload.announcement, now, limits)
+        ? { ok: true } : fail('invalid-peer-announce');
+    case 'PEER_EXCHANGE_REQUEST':
+      return exactKeys(payload, ['type', 'requestId', 'want']) &&
+        HEX32.test(payload.requestId ?? '') && int(payload.want, 1, 32)
+        ? { ok: true } : fail('invalid-peer-exchange-request');
+    case 'PEER_EXCHANGE_RESPONSE':
+      return exactKeys(payload, ['type', 'requestId', 'announcements']) &&
+        HEX32.test(payload.requestId ?? '') && Array.isArray(payload.announcements) &&
+        payload.announcements.length <= 32 &&
+        payload.announcements.every(a => validAnnouncement(a, now, limits))
+        ? { ok: true } : fail('invalid-peer-exchange-response');
     default: return fail('unsupported-operation');
   }
 }

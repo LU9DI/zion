@@ -30,10 +30,17 @@ What it does not prove: a live public network. There is
 no validated libp2p/Kademlia deployment, bootstrap network, or NAT
 traversal yet; the cloud UI is a preview, not a connected service.
 
+Signed peer discovery now exists opt-in (`allowPeerDiscovery`,
+`docs/PEER_DISCOVERY.md`): A knowing only bootstrap B learns C via
+peer exchange, dials C and fetches a chunk; announcements are
+self-signed, IP-literal only, private ranges refused by default, and
+per-subnet/per-introducer/book caps bound a 200-announcement Sybil
+flood to 4 (one /24) / 32 (one introducer) accepted. That is the
+discovery mechanism only -- no public bootstrap list or NAT traversal.
 Next steps (recorded, not done): full chaos test (kill/revoke/
 rebuild across processes), mTLS 3-node flow with production-like cert
 lifecycle, parser fuzzing beyond the seeded mutation harness
-(`test/protocol-fuzz.test.js`), erasure coding, NAT/bootstrap.
+(`test/protocol-fuzz.test.js`), erasure coding, NAT/public bootstrap.
 Threat model: `docs/THREAT_MODEL.md`; vulnerability disclosure:
 `SECURITY.md`. Crypto uses standard libraries only (Node/OpenSSL
 Ed25519, AES-256-GCM, X25519/ML-KEM) -- no home-grown primitives.
