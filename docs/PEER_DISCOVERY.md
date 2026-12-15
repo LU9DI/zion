@@ -108,16 +108,55 @@ Pre-registered gate, all in `test/peer-relay.test.js`:
 4. Default off: no `relayOptions` = `registerWithRelay` throws and
    the transport destroys sockets speaking relay frames.
 
-Trust limits, honestly: the inner envelope is signed by the origin
-and bound to the destination, so the relay cannot forge or retarget
--- but it CAN read inner payloads and sees who talks to whom
-(signed is not encrypted; E2E encryption against the relay is future
-work, as is hiding metadata). No store-and-forward: offline/expired
-destinations are refused, never queued. Identity creation is free,
-so caps bound one actor's share, they do not make relay abuse
-expensive; voucher admission remains that layer. No relay discovery,
-selection, payment, or public relay deployment exists; a relay is
-operator-chosen like a bootstrap seed.
+### Relay E2E encryption (2026-12-15)
+
+`session.send()` now seals by default. Each registration mints a
+fresh X25519 keypair (plus ML-KEM-768 when the runtime supports it)
+and advertises the public half in an advertisement signed by the node
+identity; the relay stores/serves it (`RELAY_KEY_QUERY`, own bounded
+budget, registered senders only) but cannot forge or substitute it --
+the sender verifies signature, nodeId binding and expiry, so the
+relay's only move is withholding, and withholding fails closed
+(`e2e-key-unavailable`), never a plaintext downgrade. Payload + inner
+type are padded to a size bucket (1/4/16/64 KiB) and sealed with
+ephemeral X25519 [+ ML-KEM-768] -> HKDF-SHA-256 -> AES-256-GCM, AAD
+binding protocol/suite/from/to/recipient-key; the outer signed
+envelope still lets the relay check sender/destination/freshness/
+replay/size without reading content. Deliveries report
+`encrypted`/`suite`; `relayOptions: { requireE2E: true }` drops
+plaintext deliveries, and `send(..., { encrypt: false })` is the only
+(explicit) plaintext path, kept for compatibility. Gate:
+`test/relay-e2e-selection.test.js` (relay-blind wire bytes, tamper and
+plaintext-to-requireE2E dropped, substituted/expired advertisement
+rejected, fail-closed send, hybrid suite when supported).
+
+### Relay selection and failover (2026-12-15)
+
+`src/relay-selection.js` + `registerWithRelayPool(candidates)`:
+candidates are signed announcements (optionally with `introducedBy`);
+selection excludes self/expired/private endpoints, dedupes by nodeId,
+caps per-/24-subnet (default 1) and per-introducer (default 2) so one
+neighbourhood or introducer cannot fill the failover set, demotes
+relays in failure cooldown (exponential backoff, EWMA latency), and
+breaks ties with a locally seeded hash so the order is not predictable
+from the candidate list. `diversityOk: false` is reported when the set
+cannot span the minimum distinct subnets -- never silently claimed.
+Failover tries each selected relay at most once, bounded by
+`maxAttempts`, records health, and returns every attempt.
+
+Trust limits, honestly: the relay cannot forge, retarget, read sealed
+payloads, or substitute a recipient key -- but it still sees who
+talks to whom, timing, and padded size (metadata-graph hiding needs
+onion routing; future work). Session keys are kept until
+advertisement expiry, so forward secrecy holds only after expiry and
+pruning, and JS cannot guarantee key erasure. No store-and-forward:
+offline/expired destinations are refused, never queued. Identity
+creation is free, so caps/selection bound one actor's share and
+spread trust; they do not make relay abuse or Sybil relays expensive
+-- voucher admission remains that layer. No relay discovery, payment,
+or public relay deployment exists; relays are operator/discovery
+supplied like bootstrap seeds, and all of the above is loopback-proven
+only, not a public-network claim.
 
 ## Signed bootstrap manifest and mTLS identity binding (2026-12-15)
 

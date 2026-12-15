@@ -9,16 +9,66 @@
 // message (it verifies sender binding, destination, freshness, replay
 // and size before forwarding; the recipient re-verifies all of it and
 // only accepts deliveries on its own registered relay socket from the
-// relay identity it dialed). The relay CAN read inner payloads and
-// sees who talks to whom -- signed is not encrypted; end-to-end
-// encryption against the relay is future work. Identity creation is
-// free, so registration/bandwidth caps only bound one actor's share.
-import { randomBytes } from 'node:crypto';
+// relay identity it dialed).
+//
+// E2E encryption (default in session.send): each registration mints a
+// fresh X25519 (+ ML-KEM-768 when the runtime supports it) keypair and
+// advertises the public half in an advertisement signed by the node
+// identity; the relay stores/serves it but cannot forge or substitute
+// it (sender verifies signature, nodeId binding and expiry), only
+// withhold it -- and withholding fails closed, never plaintext. The
+// payload (type included) is padded to a size bucket and sealed with
+// ephemeral-X25519 [+ ML-KEM] -> HKDF-SHA-256 -> AES-256-GCM, AAD
+// binding protocol/suite/from/to/recipient-key. The relay then sees
+// only sender, destination, timing and padded size. It still sees who
+// talks to whom; hiding that graph needs onion routing (future work).
+// Plaintext RELAYED envelopes remain accepted for compatibility unless
+// the endpoint sets requireE2E; send(..., {encrypt:false}) is the only
+// plaintext path and is explicit. Identity creation is free, so
+// registration/bandwidth caps only bound one actor's share.
+import { createCipheriv, createDecipheriv, createHash, createPublicKey,
+  diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from 'node:crypto';
+import nodeCrypto from 'node:crypto';
+// encapsulate/decapsulate are absent on older Node: a named import
+// would break module load for classical-only users (see
+// file-key-sharing.js); hybrid use feature-detects and fails closed.
+const { encapsulate, decapsulate } = nodeCrypto;
 import { ReplayGuard, signPeerMessage, verifyPeerMessage }
   from './peer-security.js';
 
 export const RELAY_TYPES = Object.freeze(['RELAY_REGISTER',
-  'RELAY_REGISTERED', 'RELAY_SEND', 'RELAY_DELIVER', 'RELAY_RESULT']);
+  'RELAY_REGISTERED', 'RELAY_SEND', 'RELAY_DELIVER', 'RELAY_RESULT',
+  'RELAY_KEY_QUERY', 'RELAY_KEY']);
+const E2E_PROTOCOL = 'zion-relay-e2e-v1';
+const SUITES = Object.freeze(['x25519', 'x25519+ml-kem-768']);
+const KEM_CIPHERTEXT_BYTES = 1088;
+const PAD_BUCKETS = [1024, 4096, 16384, 65536];
+let mlKemCache = null;
+export function isRelayMlKemSupported() {
+  if (mlKemCache === null) {
+    try {
+      if (typeof encapsulate !== 'function' || typeof decapsulate !== 'function') throw new Error('no KEM');
+      const { publicKey, privateKey } = generateKeyPairSync('ml-kem-768');
+      const { sharedKey, ciphertext } = encapsulate(publicKey);
+      mlKemCache = ciphertext.length === KEM_CIPHERTEXT_BYTES &&
+        decapsulate(privateKey, ciphertext).equals(sharedKey);
+      sharedKey.fill(0);
+    } catch { mlKemCache = false; }
+  }
+  return mlKemCache;
+}
+const keyIdOf = key => createHash('sha256')
+  .update(key.export({ type: 'spki', format: 'der' })).digest('hex');
+const b64 = (v, bytes) => typeof v === 'string' && v.length <= 200_000 &&
+  Buffer.from(v, 'base64').length === bytes &&
+  Buffer.from(v, 'base64').toString('base64') === v;
+const parseKey = (pem, type, maxLen) => {
+  if (typeof pem !== 'string' || pem.length > maxLen) return null;
+  try {
+    const key = createPublicKey(pem);
+    return key.asymmetricKeyType === type ? key : null;
+  } catch { return null; }
+};
 const NODE_ID = /^[a-f0-9]{64}$/;
 const REQUEST_ID = /^[a-f0-9]{32}$/;
 // Inner payloads may not smuggle control planes through the relay.
@@ -31,40 +81,174 @@ const boundedInt = (v, name, lo, hi) => {
   return v;
 };
 
-/** Validate one inner envelope for `toNodeId`; pure, no replay state. */
+/**
+ * Validate one inner envelope for `toNodeId`; pure, no replay state.
+ * Accepts legacy plaintext RELAYED and sealed RELAYED_E2E; for the
+ * latter only shape/sizes are checked here -- the relay cannot (and
+ * need not) read the payload, the recipient decrypts and re-checks
+ * the inner type against the same control-plane denial.
+ */
 export function verifyRelayEnvelope(envelope, { toNodeId,
     maxEnvelopeBytes = 128 * 1024, now = Date.now() } = {}) {
   const checked = verifyPeerMessage(envelope,
     { now, maxBytes: maxEnvelopeBytes });
   if (!checked.ok) return Object.freeze({ ok: false, reason: checked.reason });
   const p = checked.payload;
-  if (p.type !== 'RELAYED' || p.toNodeId !== toNodeId ||
-      !p.payload || typeof p.payload !== 'object' || Array.isArray(p.payload) ||
-      typeof p.payload.type !== 'string' || DENIED_INNER.test(p.payload.type)) {
+  if (p.toNodeId !== toNodeId) {
     return Object.freeze({ ok: false, reason: 'invalid-relayed-payload' });
   }
-  return Object.freeze({ ok: true, fromNodeId: checked.nodeId,
-    payload: p.payload, bytes: checked.payloadBytes });
+  if (p.type === 'RELAYED') {
+    if (!p.payload || typeof p.payload !== 'object' || Array.isArray(p.payload) ||
+        typeof p.payload.type !== 'string' || DENIED_INNER.test(p.payload.type)) {
+      return Object.freeze({ ok: false, reason: 'invalid-relayed-payload' });
+    }
+    return Object.freeze({ ok: true, encrypted: false,
+      fromNodeId: checked.nodeId, payload: p.payload, bytes: checked.payloadBytes });
+  }
+  if (p.type === 'RELAYED_E2E') {
+    const hybrid = p.suite === 'x25519+ml-kem-768';
+    const fields = ['type', 'toNodeId', 'suite', 'recipientKeyId',
+      'ephemeralPublicKeyPem', 'salt', 'nonce', 'ciphertext', 'tag',
+      ...(hybrid ? ['kemCiphertext'] : [])];
+    if (!SUITES.includes(p.suite) ||
+        Reflect.ownKeys(p).length !== fields.length ||
+        Reflect.ownKeys(p).some(k => !fields.includes(k)) ||
+        !NODE_ID.test(p.recipientKeyId ?? '') ||
+        !parseKey(p.ephemeralPublicKeyPem, 'x25519', 512) ||
+        !b64(p.salt, 32) || !b64(p.nonce, 12) || !b64(p.tag, 16) ||
+        (hybrid && !b64(p.kemCiphertext, KEM_CIPHERTEXT_BYTES)) ||
+        typeof p.ciphertext !== 'string' || p.ciphertext.length < 24 ||
+        Buffer.from(p.ciphertext, 'base64').toString('base64') !== p.ciphertext) {
+      return Object.freeze({ ok: false, reason: 'invalid-relayed-payload' });
+    }
+    return Object.freeze({ ok: true, encrypted: true, suite: p.suite,
+      fromNodeId: checked.nodeId, sealed: p, bytes: checked.payloadBytes });
+  }
+  return Object.freeze({ ok: false, reason: 'invalid-relayed-payload' });
+}
+
+/**
+ * Verify a signed E2E key advertisement for `nodeId`. The relay serves
+ * these but cannot forge one: signature + nodeId binding + expiry are
+ * checked by the sender, so substitution is detected, withholding is
+ * the relay's only move (and send() then fails closed).
+ */
+export function verifyRelayE2EKey(advertisement, { nodeId, now = Date.now() } = {}) {
+  const fail = reason => Object.freeze({ ok: false, reason });
+  const checked = verifyPeerMessage(advertisement, { now, maxBytes: 16 * 1024 });
+  if (!checked.ok) return fail(checked.reason);
+  const p = checked.payload;
+  if (checked.nodeId !== nodeId || p.type !== 'RELAY_E2E_KEY' ||
+      !Number.isSafeInteger(p.expiresAt) || p.expiresAt <= now ||
+      p.expiresAt > now + 3_600_000) return fail('invalid-e2e-key');
+  const x25519 = parseKey(p.x25519PublicKeyPem, 'x25519', 512);
+  if (!x25519) return fail('invalid-e2e-key');
+  let mlKem = null;
+  if (p.mlKemPublicKeyPem !== undefined) {
+    mlKem = parseKey(p.mlKemPublicKeyPem, 'ml-kem-768', 4096);
+    if (!mlKem) return fail('invalid-e2e-key');
+  }
+  return Object.freeze({ ok: true, nodeId, expiresAt: p.expiresAt,
+    recipientKeyId: keyIdOf(x25519), x25519PublicKey: x25519,
+    mlKemPublicKey: mlKem, hybrid: mlKem !== null });
+}
+
+const e2eAad = ({ suite, fromNodeId, toNodeId, recipientKeyId }) =>
+  Buffer.from([E2E_PROTOCOL, suite, fromNodeId, toNodeId, recipientKeyId].join(':'));
+
+/** Seal one payload to a verified recipient key (see header). */
+export function sealRelayPayload(identity, key, payload, { now = Date.now() } = {}) {
+  const plain = Buffer.from(JSON.stringify(payload));
+  const framed = Buffer.alloc(4 + plain.length);
+  framed.writeUInt32BE(plain.length, 0); plain.copy(framed, 4);
+  const bucket = PAD_BUCKETS.find(b => b >= framed.length) ?? framed.length;
+  const padded = Buffer.alloc(bucket); framed.copy(padded);
+  const { publicKey: ephPub, privateKey: ephPriv } = generateKeyPairSync('x25519');
+  const suite = key.hybrid ? 'x25519+ml-kem-768' : 'x25519';
+  if (key.hybrid && !isRelayMlKemSupported()) {
+    throw Object.assign(new Error('Recipient advertises ML-KEM-768 but this runtime cannot encapsulate'),
+      { code: 'ZION_RELAY_MLKEM_UNSUPPORTED' });
+  }
+  let ssX; let ssKem; let wrapping;
+  try {
+    ssX = diffieHellman({ privateKey: ephPriv, publicKey: key.x25519PublicKey });
+    let kemCiphertext;
+    if (key.hybrid) {
+      const enc = encapsulate(key.mlKemPublicKey);
+      ssKem = enc.sharedKey; kemCiphertext = enc.ciphertext;
+    }
+    const salt = randomBytes(32); const nonce = randomBytes(12);
+    const ikm = ssKem ? Buffer.concat([ssKem, ssX]) : ssX;
+    wrapping = Buffer.from(hkdfSync('sha256', ikm, salt,
+      Buffer.from(`${E2E_PROTOCOL}:${suite}`), 32));
+    const cipher = createCipheriv('aes-256-gcm', wrapping, nonce);
+    cipher.setAAD(e2eAad({ suite, fromNodeId: identity.nodeId,
+      toNodeId: key.nodeId, recipientKeyId: key.recipientKeyId }));
+    const ciphertext = Buffer.concat([cipher.update(padded), cipher.final()]);
+    return signPeerMessage(identity, {
+      type: 'RELAYED_E2E', toNodeId: key.nodeId, suite,
+      recipientKeyId: key.recipientKeyId,
+      ephemeralPublicKeyPem: ephPub.export({ type: 'spki', format: 'pem' }).toString(),
+      salt: salt.toString('base64'), nonce: nonce.toString('base64'),
+      ciphertext: ciphertext.toString('base64'),
+      tag: cipher.getAuthTag().toString('base64'),
+      ...(kemCiphertext ? { kemCiphertext: kemCiphertext.toString('base64') } : {}),
+    }, { now });
+  } finally { ssX?.fill(0); ssKem?.fill(0); wrapping?.fill(0); padded.fill(0); }
+}
+
+/** Open a sealed envelope with the recipient session keypair. */
+function openRelayPayload(identity, keypair, verified) {
+  const p = verified.sealed;
+  const hybrid = p.suite === 'x25519+ml-kem-768';
+  if (hybrid && !keypair.mlKemPrivateKey) return null;
+  let ssX; let ssKem; let wrapping;
+  try {
+    ssX = diffieHellman({ privateKey: keypair.x25519PrivateKey,
+      publicKey: parseKey(p.ephemeralPublicKeyPem, 'x25519', 512) });
+    if (hybrid) ssKem = decapsulate(keypair.mlKemPrivateKey,
+      Buffer.from(p.kemCiphertext, 'base64'));
+    const ikm = ssKem ? Buffer.concat([ssKem, ssX]) : ssX;
+    wrapping = Buffer.from(hkdfSync('sha256', ikm,
+      Buffer.from(p.salt, 'base64'),
+      Buffer.from(`${E2E_PROTOCOL}:${p.suite}`), 32));
+    const decipher = createDecipheriv('aes-256-gcm', wrapping,
+      Buffer.from(p.nonce, 'base64'));
+    decipher.setAAD(e2eAad({ suite: p.suite, fromNodeId: verified.fromNodeId,
+      toNodeId: identity.nodeId, recipientKeyId: p.recipientKeyId }));
+    decipher.setAuthTag(Buffer.from(p.tag, 'base64'));
+    const padded = Buffer.concat([decipher.update(
+      Buffer.from(p.ciphertext, 'base64')), decipher.final()]);
+    const len = padded.readUInt32BE(0);
+    if (len < 2 || 4 + len > padded.length) return null;
+    const payload = JSON.parse(padded.subarray(4, 4 + len).toString('utf8'));
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+        typeof payload.type !== 'string' || DENIED_INNER.test(payload.type)) return null;
+    return payload;
+  } catch { return null; }
+  finally { ssX?.fill(0); ssKem?.fill(0); wrapping?.fill(0); }
 }
 
 /**
  * Relay endpoint bound to one node's transport. `sendFrame(socket,
  * payload)` writes a signed outer frame. Options: serve (accept
  * registrations; default false = client only), onRelayMessage
- * ({fromNodeId, payload, relayNodeId}), and server limits:
+ * ({fromNodeId, payload, relayNodeId, encrypted, suite}), requireE2E
+ * (refuse plaintext deliveries; default false), and server limits:
  * maxRegistrations, leaseMs, maxEnvelopeBytes,
  * maxMessagesPerMinute / maxBytesPerMinute (per registered sender).
  */
 export function createRelayEndpoint(options = {}) {
   const known = ['identity', 'sendFrame', 'serve', 'onRelayMessage',
-    'maxRegistrations', 'leaseMs', 'maxEnvelopeBytes',
+    'requireE2E', 'maxRegistrations', 'leaseMs', 'maxEnvelopeBytes',
     'maxMessagesPerMinute', 'maxBytesPerMinute', 'now'];
   if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) {
     throw new TypeError('Unknown relay endpoint option');
   }
-  const { identity, sendFrame, serve = false,
+  const { identity, sendFrame, serve = false, requireE2E = false,
     onRelayMessage = async () => {}, now = () => Date.now() } = options;
+  if (typeof requireE2E !== 'boolean') throw new TypeError('Invalid relay endpoint options');
   if (!identity?.privateKey || !NODE_ID.test(identity.nodeId ?? '')) {
     throw new TypeError('A node identity is required');
   }
@@ -85,7 +269,12 @@ export function createRelayEndpoint(options = {}) {
   const pending = new Map(); // requestId -> {resolve, socket, expectedNodeId, timer}
   const serverReplay = new ReplayGuard();
   const clientReplay = new ReplayGuard();
-  const stats = { registered: 0, forwarded: 0, delivered: 0, refused: 0 };
+  const stats = { registered: 0, forwarded: 0, delivered: 0, refused: 0,
+    keyQueries: 0, encryptedDelivered: 0 };
+  // Recipient session keys by recipientKeyId, kept until advertisement
+  // expiry so a sender with a just-rotated cached key still delivers;
+  // pruned on use, never persisted.
+  const keyring = new Map();
 
   const live = (nodeId) => {
     const entry = registry.get(nodeId);
@@ -127,9 +316,18 @@ export function createRelayEndpoint(options = {}) {
     if (!existing && registry.size >= maxRegistrations) {
       stats.refused++; return reply(false, { reason: 'relay-full' });
     }
+    // Optional signed E2E key advertisement: verified here so a bad
+    // one fails registration closed instead of poisoning senders; the
+    // relay stores it verbatim and cannot substitute its own.
+    let e2eKey = existing?.e2eKey ?? null;
+    if (payload.e2eKey !== undefined) {
+      const v = verifyRelayE2EKey(payload.e2eKey, { nodeId, now: now() });
+      if (!v.ok) { stats.refused++; return reply(false, { reason: 'invalid-e2e-key' }); }
+      e2eKey = payload.e2eKey;
+    }
     // Newest socket for an identity wins (same key proved by the outer
     // signed frame); the displaced socket simply stops receiving.
-    const entry = { socket, expiresAt: now() + leaseMs,
+    const entry = { socket, e2eKey, expiresAt: now() + leaseMs,
       windowStart: existing?.windowStart ?? now(),
       count: existing?.count ?? 0, bytes: existing?.bytes ?? 0 };
     registry.set(nodeId, entry);
@@ -175,6 +373,31 @@ export function createRelayEndpoint(options = {}) {
     reply(true);
   }
 
+  function handleKeyQuery(nodeId, payload, socket) {
+    const reply = (ok, extra = {}) => {
+      try { sendFrame(socket, { type: 'RELAY_KEY',
+        requestId: payload.requestId, ok, ...extra }); } catch { /* dead socket */ }
+    };
+    if (!REQUEST_ID.test(payload.requestId ?? '')) return;
+    const sender = live(nodeId);
+    if (!sender || sender.socket !== socket) {
+      stats.refused++; return reply(false, { reason: 'sender-not-registered' });
+    }
+    // Own bounded budget (same cap, separate counter): key lookup must
+    // not be a free enumeration channel, nor eat the send budget.
+    if (now() - (sender.keyWindowStart ?? 0) >= 60_000) {
+      sender.keyWindowStart = now(); sender.keyCount = 0;
+    }
+    if ((sender.keyCount ?? 0) + 1 > maxMessagesPerMinute) {
+      stats.refused++; return reply(false, { reason: 'rate-limited' });
+    }
+    sender.keyCount++; stats.keyQueries++;
+    const dest = NODE_ID.test(payload.toNodeId ?? '') ? live(payload.toNodeId) : null;
+    if (!dest) return reply(false, { reason: 'not-registered' });
+    if (!dest.e2eKey) return reply(false, { reason: 'e2e-key-unavailable' });
+    reply(true, { toNodeId: payload.toNodeId, e2eKey: dest.e2eKey });
+  }
+
   // --- client side -----------------------------------------------------
   async function handleDeliver(nodeId, payload, socket) {
     const session = [...sessions].find(s => s.socket === socket &&
@@ -182,12 +405,22 @@ export function createRelayEndpoint(options = {}) {
     if (!session) { stats.refused++; return; } // unsolicited: drop
     const v = verifyRelayEnvelope(payload.envelope,
       { toNodeId: identity.nodeId, maxEnvelopeBytes, now: now() });
-    if (!v.ok || !clientReplay.accept(payload.envelope, now())) {
+    if (!v.ok || (!v.encrypted && requireE2E) ||
+        !clientReplay.accept(payload.envelope, now())) {
       stats.refused++; return;
+    }
+    let inner = v.payload;
+    if (v.encrypted) {
+      for (const [id, k] of keyring) if (k.expiresAt <= now()) keyring.delete(id);
+      const keypair = keyring.get(v.sealed.recipientKeyId);
+      inner = keypair ? openRelayPayload(identity, keypair, v) : null;
+      if (!inner) { stats.refused++; return; } // unknown key / bad seal: drop
+      stats.encryptedDelivered++;
     }
     stats.delivered++;
     await onRelayMessage(Object.freeze({ fromNodeId: v.fromNodeId,
-      payload: v.payload, relayNodeId: nodeId }));
+      payload: inner, relayNodeId: nodeId, encrypted: v.encrypted,
+      ...(v.encrypted ? { suite: v.suite } : {}) }));
   }
 
   /** Returns true when the frame was a relay frame (handled/dropped). */
@@ -210,6 +443,14 @@ export function createRelayEndpoint(options = {}) {
         settle(payload.requestId, socket, nodeId,
           payload.ok ? { ok: true }
             : { ok: false, reason: payload.reason ?? 'relay-refused' });
+        return true;
+      case 'RELAY_KEY_QUERY':
+        if (serve) handleKeyQuery(nodeId, payload, socket);
+        return true;
+      case 'RELAY_KEY':
+        settle(payload.requestId, socket, nodeId,
+          payload.ok ? { ok: true, toNodeId: payload.toNodeId, e2eKey: payload.e2eKey }
+            : { ok: false, reason: payload.reason ?? 'e2e-key-unavailable' });
         return true;
       case 'RELAY_DELIVER':
         await handleDeliver(nodeId, payload, socket);
@@ -234,10 +475,28 @@ export function createRelayEndpoint(options = {}) {
     }
     const session = { socket, relayNodeId, closed: false,
       expiresAt: 0, timer: null };
+    // Fresh E2E keypair per session: a later session (or a relay that
+    // kept old ciphertext) cannot open this session's messages once
+    // the advertisement expires and the keyring entry is pruned.
+    const x = generateKeyPairSync('x25519');
+    const kem = isRelayMlKemSupported() ? generateKeyPairSync('ml-kem-768') : null;
+    const recipientKeyId = keyIdOf(x.publicKey);
+    const keyCache = new Map(); // toNodeId -> {key, cachedUntil}
+    const advertisement = () => {
+      const expiresAt = now() + 600_000;
+      keyring.set(recipientKeyId, { x25519PrivateKey: x.privateKey,
+        mlKemPrivateKey: kem?.privateKey ?? null, expiresAt });
+      return signPeerMessage(identity, { type: 'RELAY_E2E_KEY', expiresAt,
+        x25519PublicKeyPem: x.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+        ...(kem ? { mlKemPublicKeyPem: kem.publicKey
+          .export({ type: 'spki', format: 'pem' }).toString() } : {}) },
+        { now: now() });
+    };
     const renew = async () => {
       const requestId = randomBytes(16).toString('hex');
       const replyPromise = awaitReply(requestId, socket, relayNodeId, timeoutMs);
-      try { sendFrame(socket, { type: 'RELAY_REGISTER', requestId }); }
+      try { sendFrame(socket, { type: 'RELAY_REGISTER', requestId,
+        e2eKey: advertisement() }); }
       catch (error) {
         pending.delete(requestId);
         return { ok: false, reason: error?.message ?? 'send-failed' };
@@ -265,7 +524,28 @@ export function createRelayEndpoint(options = {}) {
       get expiresAt() { return session.expiresAt; },
       get closed() { return session.closed; },
       renew,
-      async send(toNodeId, payload, { timeoutMs: sendTimeout = timeoutMs } = {}) {
+      // Fetch+verify the destination's signed E2E key via the relay.
+      // Cached briefly; a substituted advertisement fails verification.
+      async recipientKey(toNodeId, sendTimeout) {
+        const hit = keyCache.get(toNodeId);
+        if (hit && hit.cachedUntil > now()) return { key: hit.key };
+        const requestId = randomBytes(16).toString('hex');
+        const replyPromise = awaitReply(requestId, socket, relayNodeId, sendTimeout);
+        try {
+          sendFrame(socket, { type: 'RELAY_KEY_QUERY', requestId, toNodeId });
+        } catch { pending.delete(requestId);
+          return { reason: 'e2e-key-unavailable' }; }
+        const reply = await replyPromise;
+        if (!reply.ok) return { reason: reply.reason };
+        if (reply.toNodeId !== toNodeId) return { reason: 'e2e-key-unavailable' };
+        const key = verifyRelayE2EKey(reply.e2eKey, { nodeId: toNodeId, now: now() });
+        if (!key.ok) return { reason: 'e2e-key-unavailable' };
+        keyCache.set(toNodeId, { key,
+          cachedUntil: Math.min(key.expiresAt, now() + 30_000) });
+        return { key };
+      },
+      async send(toNodeId, payload,
+          { timeoutMs: sendTimeout = timeoutMs, encrypt = true } = {}) {
         boundedInt(sendTimeout, 'timeoutMs', 100, 30_000);
         if (session.closed || socket.destroyed) {
           return Object.freeze({ ok: false, reason: 'relay-session-closed' });
@@ -277,8 +557,17 @@ export function createRelayEndpoint(options = {}) {
         }
         let envelope;
         try {
-          envelope = signPeerMessage(identity,
-            { type: 'RELAYED', toNodeId, payload }, { now: now() });
+          if (encrypt) {
+            // Fail closed: no verified recipient key, no send -- never
+            // a silent plaintext downgrade.
+            const { key, reason } = await this.recipientKey(toNodeId, sendTimeout);
+            if (!key) return Object.freeze({ ok: false,
+              reason: reason ?? 'e2e-key-unavailable' });
+            envelope = sealRelayPayload(identity, key, payload, { now: now() });
+          } else {
+            envelope = signPeerMessage(identity,
+              { type: 'RELAYED', toNodeId, payload }, { now: now() });
+          }
         } catch (error) {
           return Object.freeze({ ok: false,
             reason: error?.message ?? 'envelope-too-large' });

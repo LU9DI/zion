@@ -9,6 +9,8 @@
 import { randomBytes } from 'node:crypto';
 import { PeerTransport } from './peer-transport.js';
 import { createRelayEndpoint } from './peer-relay.js';
+import { createRelayHealth, relayFailover, selectRelays }
+  from './relay-selection.js';
 import { verifyBootstrapManifestWithLifecycle }
   from './bootstrap-key-lifecycle.js';
 import { PeerBook, classifyHost, handlePeerDiscoveryFrame,
@@ -271,6 +273,28 @@ export function createBootstrapNode(options = {}) {
    * dialPeer first (PING/PONG), so deliveries are only accepted from
    * that identity on that socket. Requires relayOptions at creation.
    */
+  const relayHealth = createRelayHealth();
+  /**
+   * Register via a ranked, diversity-capped relay set with bounded
+   * failover (relay-selection.js): candidates are
+   * [{announcement, introducedBy?}]; selection options pass through
+   * (limit/maxPerSubnet/maxPerIntroducer/minDistinctSubnets/seed),
+   * timeoutMs/keepalive go to each attempt. Result carries attempts[]
+   * and diversityOk -- false means the set could not span enough
+   * subnets (reported, not hidden); the session is result.result.
+   */
+  async function registerWithRelayPool(candidates, options = {}) {
+    if (!relay) throw new TypeError('relayOptions are required to use a relay');
+    const { timeoutMs = 5_000, keepalive, maxAttempts, ...selectionOptions } = options;
+    const selection = selectRelays(candidates, {
+      selfNodeId: identity.nodeId, health: relayHealth,
+      allowPrivateAddresses: book.allowPrivateAddresses,
+      ...selectionOptions });
+    return relayFailover(selection, { health: relayHealth, maxAttempts,
+      attempt: ({ announcement }) =>
+        registerWithRelay(announcement, { timeoutMs, keepalive }) });
+  }
+
   async function registerWithRelay(announcement, options = {}) {
     if (!relay) throw new TypeError('relayOptions are required to use a relay');
     const dialed = await dialPeer(announcement,
@@ -312,7 +336,7 @@ export function createBootstrapNode(options = {}) {
   }
 
   return Object.freeze({ identity, book, transport, join, joinFromManifest, dialPeer,
-    dialDiscovered, registerWithRelay, openPeerChannel,
+    dialDiscovered, registerWithRelay, registerWithRelayPool, openPeerChannel,
     relayStats: () => relay?.stats() ?? null,
     listen: () => transport.listen(),
     close: () => transport.close() });

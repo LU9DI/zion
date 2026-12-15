@@ -32,7 +32,7 @@ const CONTENT_REVOCATION_TYPES = ['CONTENT_REVOCATION'];
 const PEER_DISCOVERY_TYPES = ['PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE'];
 // Relay frames let outbound-only nodes reach each other via a reachable
 // relay; opt-in both ends, see peer-relay.js for the trust limits.
-const RELAY_TYPES = ['RELAY_REGISTER', 'RELAY_REGISTERED', 'RELAY_SEND', 'RELAY_DELIVER', 'RELAY_RESULT'];
+const RELAY_TYPES = ['RELAY_REGISTER', 'RELAY_REGISTERED', 'RELAY_SEND', 'RELAY_DELIVER', 'RELAY_RESULT', 'RELAY_KEY_QUERY', 'RELAY_KEY'];
 
 /**
  * Minimal authenticated newline-framed TCP transport.

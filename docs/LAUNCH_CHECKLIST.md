@@ -48,9 +48,13 @@ Opt-in relay now exists (`src/peer-relay.js`, `test/peer-relay.test.js`):
 two outbound-only nodes that never listen exchange signed,
 destination-bound envelopes via an operator-chosen reachable relay
 (registration cap, per-sender bandwidth budget, lease/renewal, no
-store-and-forward, replay/forgery refused). The relay can read inner
-payloads and see metadata -- no E2E encryption against it yet, and
-no public relay is deployed.
+store-and-forward, replay/forgery refused). Sends are E2E-sealed by
+default (per-session X25519 + ML-KEM-768 hybrid when supported,
+signed key advertisement the relay cannot substitute, bucket
+padding, fail-closed) and relay selection/failover is diversity-capped
+(`src/relay-selection.js`, `test/relay-e2e-selection.test.js`). The
+relay still sees who talks to whom; no public relay is deployed and
+nothing here is proven beyond loopback.
 Baseline (definitions from 2026-12-11, recorded 2026-12-15): voucher
 admission, distributed state, distributed restoration; Reed-Solomon
 and discovery are evolutions of that baseline, not replacements.
