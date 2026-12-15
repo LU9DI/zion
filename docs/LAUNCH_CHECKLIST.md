@@ -20,9 +20,23 @@ npm run cloud:preview  # UI preview at http://127.0.0.1:4173 (demo data)
 What this proves: encrypted chunk storage primitives, fair-share
 quota logic, content-safety screening/quarantine, signed witness
 recovery, and bounded peer transport behave as tested on this
-revision. What it does not prove: a live public network. There is
+revision. Locally verified: two real nodes over loopback TCP exchange have/want
+probes (duplicate = 0 data frames), transfer a wanted chunk with a
+verified receipt, fetch it back, and propagate a signed content
+revocation that applies only where the operator trusts the revoker
+(`test/live-two-node.test.js`; opt-in `allowHaveWant` /
+`allowContentRevocation` on transport and service, off by default).
+What it does not prove: a live public network. There is
 no validated libp2p/Kademlia deployment, bootstrap network, or NAT
 traversal yet; the cloud UI is a preview, not a connected service.
+
+Next steps (recorded, not done): full chaos test (kill/revoke/
+rebuild across processes), mTLS 3-node flow with production-like cert
+lifecycle, parser fuzzing beyond the seeded mutation harness
+(`test/protocol-fuzz.test.js`), erasure coding, NAT/bootstrap.
+Threat model: `docs/THREAT_MODEL.md`; vulnerability disclosure:
+`SECURITY.md`. Crypto uses standard libraries only (Node/OpenSSL
+Ed25519, AES-256-GCM, X25519/ML-KEM) -- no home-grown primitives.
 
 ## Launch checklist
 
@@ -39,7 +53,8 @@ traversal yet; the cloud UI is a preview, not a connected service.
 - [ ] OS-level quotas (CPU/memory/disk/bandwidth) enforced, not only
       application-level accounting
 - [ ] Sybil/eclipse/DDoS defenses validated under adversarial load
-- [ ] Default witness policy decided (open decision, not assumed)
+- [x] Default witness policy decided 2026-12-15: n=21/k=12, opt-in,
+      reversible (`docs/WITNESS_DEFAULT_POLICY.md`)
 - [ ] Security review of the exact release revision; release manifest
       signed (`npm run manifest:sign`)
 - [ ] Version bump, changelog entry, and tagged release — only on

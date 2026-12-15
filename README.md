@@ -1,6 +1,8 @@
 # Zion v0.33.32 — Production-oriented decentralized storage platform
 
-**Mission: build Zion as a production-grade decentralized storage and peer-to-peer cloud platform.** Production is the target for the architecture and engineering roadmap; production use must be gated by verified deployment, operational controls, and release-specific validation—not by the project label or passing unit tests alone.
+**Mission: build Zion as a production-grade decentralized storage and peer-to-peer cloud platform** — the complete, fair decentralized cloud (verified contributed space earns quota; nodes hold encrypted chunks without keys). That full objective stands; nothing below lowers it.
+
+**Current stage: alpha / research preview.** Alpha is a stage on the way to the objective above, not the ceiling: what is verified today is marked as such, and the remaining gates are listed honestly. Production is the target for the architecture and engineering roadmap; production use must be gated by verified deployment, operational controls, and release-specific validation—not by the project label or passing unit tests alone.
 
 Zion includes local storage and cryptographic primitives, resource-policy logic, signed Witness recovery, a bounded TCP peer transport with mutual-TLS admission requirements, and a cloud UI preview. The project is being engineered toward production operation. Capabilities described as experimental, adapter-based, local-only, or incomplete below must not be treated as fully deployed product features.
 

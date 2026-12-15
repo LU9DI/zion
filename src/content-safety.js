@@ -1174,6 +1174,37 @@ export class ContentRevocationRegistry {
   }
 }
 
+
+/**
+ * Revocation propagation (opt-in both sides): a signed revocation may be
+ * forwarded peer-to-peer unchanged -- the signature travels with it, so
+ * relaying needs no trust in the relay. Each receiving node applies it
+ * ONLY if the revoker key is in its own operator-configured trusted set
+ * (scope stays 'local-node': propagation shares evidence, it does not
+ * create a central/global authority). Requires PeerTransport
+ * allowContentRevocation on both ends. Invalid/forged/untrusted frames
+ * are dropped with a result, never thrown, so one bad frame cannot kill
+ * an otherwise healthy peer connection.
+ */
+export function sendContentRevocation(transport, socket, revocation) {
+  if (!transport || typeof transport.send !== 'function') {
+    throw new TypeError('transport must expose send(socket, payload)');
+  }
+  transport.send(socket, { type: 'CONTENT_REVOCATION', revocation });
+}
+export function handleContentRevocationFrame(registry, payload) {
+  if (!registry || typeof registry.apply !== 'function') {
+    throw new TypeError('registry must be a ContentRevocationRegistry');
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+      Reflect.ownKeys(payload).length !== 2 ||
+      payload.type !== 'CONTENT_REVOCATION' ||
+      !Object.hasOwn(payload, 'revocation')) {
+    return Object.freeze({ valid: false, applied: false, reason: 'invalid-frame' });
+  }
+  return registry.apply(payload.revocation);
+}
+
 // ---------- facade ----------
 export class ContentSafetyLayer {
   constructor(options = {}) {

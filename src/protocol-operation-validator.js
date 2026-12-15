@@ -1,6 +1,6 @@
 const HEX32 = /^[a-f0-9]{32}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
-const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED']);
+const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT', 'CONTENT_REVOCATION']);
 
 function int(value, min, max) { return Number.isSafeInteger(value) && value >= min && value <= max; }
 function text(value, max = 256) { return typeof value === 'string' && value.length > 0 && value.length <= max; }
@@ -86,6 +86,33 @@ export function validateProtocolOperation(payload, { genesis, now = Date.now() }
         if (!Number.isSafeInteger(total)) return fail('invalid-manifest-size');
       }
       return total === m.totalBytes ? { ok: true } : fail('invalid-manifest-size');
+    }
+    case 'HAVE_CHUNK':
+      return exactKeys(payload, ['type', 'requestId', 'chunkId']) &&
+        HEX32.test(payload.requestId ?? '') && HEX64.test(payload.chunkId ?? '')
+        ? { ok: true } : fail('invalid-have-chunk');
+    case 'HAVE_CHUNK_RESULT':
+      return exactKeys(payload, ['type', 'requestId', 'chunkId', 'present']) &&
+        HEX32.test(payload.requestId ?? '') && HEX64.test(payload.chunkId ?? '') &&
+        typeof payload.present === 'boolean' ? { ok: true } : fail('invalid-have-chunk-result');
+    case 'CONTENT_REVOCATION': {
+      // Shape only: signature, trusted-revoker and replay checks belong to
+      // ContentRevocationRegistry.apply() on the receiving node.
+      const r = payload.revocation;
+      return exactKeys(payload, ['type', 'revocation']) &&
+        exactKeys(r, ['schemaVersion', 'protocol', 'cid', 'contentSha256', 'scope',
+          'reasonCode', 'issuedAt', 'expiresAt', 'nonce', 'revokerPublicKeyPem', 'signature']) &&
+        r.schemaVersion === 1 && r.protocol === 'zion-content-revocation-v1' &&
+        r.scope === 'local-node' &&
+        (r.cid === null || HEX64.test(r.cid ?? '')) &&
+        (r.contentSha256 === null || HEX64.test(r.contentSha256 ?? '')) &&
+        (r.cid !== null || r.contentSha256 !== null) &&
+        typeof r.reasonCode === 'string' && /^[a-z0-9-]{1,64}$/.test(r.reasonCode) &&
+        int(r.issuedAt, 0, now + limits.maxClockSkewMs) &&
+        int(r.expiresAt, r.issuedAt + 1, Number.MAX_SAFE_INTEGER) && r.expiresAt >= now &&
+        typeof r.nonce === 'string' && /^[a-f0-9]{32,128}$/.test(r.nonce) &&
+        text(r.revokerPublicKeyPem, 512) && text(r.signature, 128) &&
+        canonicalBase64(r.signature) ? { ok: true } : fail('invalid-content-revocation');
     }
     default: return fail('unsupported-operation');
   }
