@@ -44,9 +44,52 @@ the receiving node's peer book decides locally what to keep.
   Sybil identities expensive. Admission vouchers / contribution
   proofs remain the layer for that.
 
+## Bootstrap join and NAT (2026-12-15)
+
+`src/bootstrap-join.js` (`createBootstrapNode`) wires discovery to the
+live transport: the node's transport answers `PEER_EXCHANGE_REQUEST`
+from its own book, books `PEER_ANNOUNCE` under the caps, auto-replies
+`PONG`, and forwards all other frames to the application handler.
+Pre-registered gate, all in `test/bootstrap-join.test.js`:
+
+1. Fresh A knowing only bootstrap B (B's book seeded with C) joins,
+   learns C into its `PeerBook`, dials C, and fetches a chunk
+   byte-identical over that socket.
+2. Fail closed: a bootstrap announcement pointing at an impostor
+   endpoint (answers as a different identity) teaches A nothing; a
+   dead bootstrap falls back to the next seed; an unsolicited
+   `PEER_EXCHANGE_RESPONSE` never populates the book. Only the dialed
+   bootstrap, answering A's requestId as its announced identity, may
+   populate the book via `join()` (learned peers still enter as `pex`
+   under the Sybil caps).
+3. Dialing a discovered peer proves identity before transfer: fresh
+   nonce `PING`, signed `PONG` echo from the announced nodeId on the
+   same socket; mismatch/timeout destroys the socket.
+
+NAT, honestly: there is NO hole punching and NO relay in this slice.
+TCP simultaneous-open is not attempted. What exists: (a) an
+outbound-only node behind NAT joins and transfers by dialing out and
+simply omits `selfAnnouncement` instead of announcing a private
+endpoint; (b) `classifyReachability()` / `dialPeer()` report
+`direct`, `private-endpoint`, `identity-mismatch`, or
+`unreachable-relay-required` -- a peer that cannot be dialed directly
+is reported as needing a relay/public endpoint, never silently
+treated as reachable. Relay (with bandwidth/privacy limits) and any
+hole-punching transport remain future, separately gated work.
+Public (non-loopback) endpoints still require mutual TLS in the
+transport; loopback tests use the explicit `allowPrivateAddresses`
+opt-in and prove nothing about real NATs.
+
 ## Not claimed
 
-No public bootstrap list, no NAT traversal/hole punching, no
-multi-operator deployment, no eclipse proof under a real adversary
+No public bootstrap list, no NAT traversal/hole punching, no relay,
+no multi-operator deployment, no eclipse proof under a real adversary
 with many subnets and introducers. This is the minimum discovery
 mechanism those steps build on; launch checklist items stay open.
+
+Baseline note (recorded 2026-12-15, definitions from 2026-12-11):
+Zion's architecture baseline is voucher-based admission, distributed
+state, and distributed restoration. Reed-Solomon erasure coding and
+this discovery/bootstrap layer are evolutions in service of that
+baseline, not replacements for it; recovering the baseline does not
+authorize architectural changes that contradict it.

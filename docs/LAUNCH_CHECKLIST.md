@@ -37,6 +37,16 @@ self-signed, IP-literal only, private ranges refused by default, and
 per-subnet/per-introducer/book caps bound a 200-announcement Sybil
 flood to 4 (one /24) / 32 (one introducer) accepted. That is the
 discovery mechanism only -- no public bootstrap list or NAT traversal.
+Bootstrap join is now wired to the transport (`src/bootstrap-join.js`,
+`test/bootstrap-join.test.js`): a fresh node joins via operator seeds,
+populates its peer book only from the dialed bootstrap answering as
+its announced identity, identity-verifies discovered peers by
+PING/PONG before transfer, and reports undialable peers as
+`unreachable-relay-required`. Still no hole punching and no relay;
+an outbound-only (behind-NAT) node dials out and announces nothing.
+Baseline (definitions from 2026-12-11, recorded 2026-12-15): voucher
+admission, distributed state, distributed restoration; Reed-Solomon
+and discovery are evolutions of that baseline, not replacements.
 Next steps (recorded, not done): full chaos test (kill/revoke/
 rebuild across processes), mTLS 3-node flow with production-like cert
 lifecycle, parser fuzzing beyond the seeded mutation harness
