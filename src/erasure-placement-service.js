@@ -14,7 +14,9 @@ const digest = data => createHash('sha256').update(data).digest('hex');
  * and store each missing index on a fresh node in an unused failure domain.
  *
  * Transport is injected: storeShard({nodeId, failureDomain, chunkId, index,
- * data, digest}) and fetchShard(nodeId, {chunkId, index, digest}) -> Buffer.
+ * data, digest}) -> optional {blobId}, and fetchShard(nodeId, {chunkId,
+ * index, digest, blobId}) -> Buffer. src/erasure-wire.js is the live-peer
+ * transport (shards as opaque blobs over STORE_CHUNK/GET_CHUNK).
  * A stored catalog record is a claim, not proof of continued availability;
  * repair discovers loss by fetching and digest-checking every catalog shard.
  * Callers pass ciphertext envelopes, never plaintext (any k shards decode).
@@ -135,7 +137,7 @@ export class ErasurePlacementService {
     const live = [], liveRecords = [], present = new Set();
     for (const record of set.shards) {
       let data = null;
-      try { data = await this.fetchShard(record.nodeId, { chunkId: set.chunkId, index: record.index, digest: record.digest }); }
+      try { data = await this.fetchShard(record.nodeId, { chunkId: set.chunkId, index: record.index, digest: record.digest, blobId: record.blobId }); }
       catch { data = null; }
       if (Buffer.isBuffer(data) && data.length === set.shardBytes && digest(data) === record.digest) {
         live.push({ index: record.index, data, digest: record.digest });
@@ -176,9 +178,12 @@ export class ErasurePlacementService {
         if (next >= placements.length) { retry.push(shard); continue; }
         const { nodeId, failureDomain } = placements[next++];
         try {
-          await this.storeShard({ nodeId, failureDomain, chunkId, index: shard.index, data: shard.data, digest: shard.digest });
+          const stored = await this.storeShard({ nodeId, failureDomain, chunkId, index: shard.index, data: shard.data, digest: shard.digest });
           records.push({ index: shard.index, nodeId, failureDomain, digest: shard.digest,
-            storedBytes: shard.data.length, storedAt: this.#timestamp() });
+            storedBytes: shard.data.length, storedAt: this.#timestamp(),
+            // Wire transports return the content address of the stored shard
+            // blob; injected transports may omit it (record stays legacy).
+            ...(typeof stored?.blobId === 'string' ? { blobId: stored.blobId } : {}) });
         } catch {
           failures.push({ index: shard.index, nodeId, reason: 'store-failed' });
           retry.push(shard);

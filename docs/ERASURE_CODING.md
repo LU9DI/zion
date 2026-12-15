@@ -43,11 +43,42 @@ Placement/repair integration (`src/erasure-placement-service.js` +
   failure domains (previous holders rank last). Below k valid shards it
   fails closed and stores nothing. `recover()` reconstructs the envelope
   from any k valid shards.
-- Transport is injected (`storeShard`/`fetchShard` callbacks); wiring shard
-  store/fetch into the peer wire protocol and `ReplicationCoordinator`
-  (which still places full replicas) is the remaining step, so this is not
-  yet a network durability guarantee. Catalog records are claims, not proof
-  of continued availability; repair discovers loss by probing.
+- Transport is injected (`storeShard`/`fetchShard` callbacks); the live-peer
+  transport is `src/erasure-wire.js` (below). Catalog records are claims,
+  not proof of continued availability; repair discovers loss by probing.
+
+Wire integration (`src/erasure-wire.js`, `ReplicationCoordinator.erasureWire()`):
+
+- Each shard travels as a deterministic opaque blob
+  (`REAC1|ZES1|chunkId|index|k|n|shardBytes|shard data`, 48-byte overhead)
+  over the existing `STORE_CHUNK`/`GET_CHUNK` frames — no new frame types.
+  Stores go through `ReplicationCoordinator.replicate(replicaCount=1)`, so
+  signed receipts, capacity/fair-use rejection with fallback to other
+  failure domains, the per-peer abuse guard and holder storage quota all
+  apply per shard; fetches go through `PeerStorageService.fetchChunk` and
+  are header- and digest-checked against the catalog record (which now
+  carries the shard blob's content address, `blobId`; legacy records
+  without it still load but cannot be fetched over the wire).
+- Fair-share quota is charged cumulatively: committed shard-blob bytes are
+  added to `personalStoredBytes`, so the owner pays the full ~2x erasure
+  overhead against quota, not one shard at a time.
+- Revocation: a holder whose operator wires a `ContentRevocationRegistry`
+  into `PeerStorageService` refuses to store (new `STORE_REJECTED` code
+  `CONTENT_REVOKED`) or serve a chunk whose id is revoked, including any
+  shard blob whose header names a revoked parent chunk. Default is
+  unchanged (no registry = no storage-layer enforcement). The header
+  reveals chunkId/index/k/n to the holder; shard data is ciphertext.
+- `test/erasure-wire.test.js` proves it live over loopback TCP with 31
+  holder nodes (real identities, transports, on-disk stores): place
+  k=10/n=20 with one quota-full holder rejected (19/20, catalog
+  `under-placed`), repair to 20/20, kill 9 holders + delete 1 shard,
+  reconstruct byte-identical from the remaining 10, repair all 10 onto
+  spare domains with identical digests, then a trusted signed revocation
+  on 11 holders makes recovery fail closed at 9 valid shards and new
+  shard stores are refused `CONTENT_REVOKED`. A second live test shows a
+  fair-share quota of exactly 12 shard blobs places exactly 12 shards.
+  This is loopback evidence, not a public-network durability guarantee:
+  no NAT traversal, no public bootstrap, holders are cooperative.
 - `test/erasure-placement-service.test.js` proves end to end: 20 shards in
   20 domains, catalog restart, 9 holders killed + 1 shard corrupted,
   recovery from the remaining 10, repair of all 10 onto fresh domains with

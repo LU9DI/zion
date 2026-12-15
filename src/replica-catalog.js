@@ -319,7 +319,9 @@ function validErasureParams(bytes, k, n, shardBytes) {
 function validateShardRecords(shards, n, shardBytes) {
   const indexes = new Set(), nodes = new Set(), domains = new Set(), clean = [];
   for (const shard of shards) {
-    if (!exactFields(shard, ['index', 'nodeId', 'failureDomain', 'digest', 'storedBytes', 'storedAt']) ||
+    if (!(exactFields(shard, ['index', 'nodeId', 'failureDomain', 'digest', 'storedBytes', 'storedAt']) ||
+          exactFields(shard, ['index', 'nodeId', 'failureDomain', 'digest', 'storedBytes', 'storedAt', 'blobId'])) ||
+        (shard.blobId !== undefined && !HASH.test(shard.blobId ?? '')) ||
         !Number.isSafeInteger(shard.index) || shard.index < 0 || shard.index >= n ||
         !NODE.test(shard.nodeId ?? '') || typeof shard.failureDomain !== 'string' || !DOMAIN.test(shard.failureDomain) ||
         !HASH.test(shard.digest ?? '') || shard.storedBytes !== shardBytes ||
@@ -329,7 +331,8 @@ function validateShardRecords(shards, n, shardBytes) {
     }
     indexes.add(shard.index); nodes.add(shard.nodeId); domains.add(shard.failureDomain);
     clean.push({ index: shard.index, nodeId: shard.nodeId, failureDomain: shard.failureDomain,
-      digest: shard.digest, storedBytes: shard.storedBytes, storedAt: shard.storedAt });
+      digest: shard.digest, storedBytes: shard.storedBytes, storedAt: shard.storedAt,
+      ...(shard.blobId !== undefined ? { blobId: shard.blobId } : {}) });
   }
   return clean.sort((a, b) => a.index - b.index);
 }

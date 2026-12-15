@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createStoreReceipt, validateStoreRequest } from './replication-receipts.js';
 import { PeerAbuseGuard } from './fair-share-policy.js';
 import { readBoundedFile, readLockOwnerFile } from './bounded-file-read.js';
+import { parseShardBlobHeader } from './erasure-wire.js';
 
 const SHA256 = /^[a-f0-9]{64}$/;
 const TRANSFER_ID = /^[a-f0-9]{32}$/;
@@ -402,7 +403,7 @@ export class OpaqueReplicaStore {
 export class PeerStorageService {
   constructor(options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
-        Reflect.ownKeys(options).some(k => !['identity', 'store', 'maxChunkBytes', 'partBytes', 'maxTransfers', 'maxBufferedBytes', 'transferTtlMs', 'abuseGuard', 'integrityGuard', 'now', 'maxTransfersPerPeer', 'maxBufferedBytesPerPeer', 'maxConcurrentGets', 'maxConcurrentGetsPerPeer', 'maxPendingGets', 'maxPendingGetsPerPeer', 'getByteBudgetPerPeerPerMinute', 'allowHaveWant', 'haveWantProbeByteBudgetPerPeerPerMinute'].includes(k))) {
+        Reflect.ownKeys(options).some(k => !['identity', 'store', 'maxChunkBytes', 'partBytes', 'maxTransfers', 'maxBufferedBytes', 'transferTtlMs', 'abuseGuard', 'integrityGuard', 'now', 'maxTransfersPerPeer', 'maxBufferedBytesPerPeer', 'maxConcurrentGets', 'maxConcurrentGetsPerPeer', 'maxPendingGets', 'maxPendingGetsPerPeer', 'getByteBudgetPerPeerPerMinute', 'allowHaveWant', 'haveWantProbeByteBudgetPerPeerPerMinute', 'revocationRegistry'].includes(k))) {
       throw new TypeError('Unknown peer storage service option');
     }
     let { identity, store, maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES, partBytes = DEFAULT_PART_BYTES,
@@ -420,7 +421,7 @@ export class PeerStorageService {
     // Have/want probe budget (optimization cycle 7): hasVerified reads+hashes
     // the whole chunk, so probes are charged by chunk bytes per peer per
     // minute (same default as GET). 0 disables (cycle-5 behaviour).
-    haveWantProbeByteBudgetPerPeerPerMinute = 128 * 1024 * 1024 } = options;
+    haveWantProbeByteBudgetPerPeerPerMinute = 128 * 1024 * 1024, revocationRegistry = null } = options;
     if (!identity?.privateKey || !store || !Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 33 ||
       !Number.isSafeInteger(partBytes) || partBytes < 1024 || partBytes > 128 * 1024 ||
       !Number.isSafeInteger(maxTransfers) || maxTransfers < 1 || !Number.isSafeInteger(maxBufferedBytes) || maxBufferedBytes < maxChunkBytes ||
@@ -441,6 +442,8 @@ export class PeerStorageService {
     this.identity = identity; this.store = store; this.maxChunkBytes = maxChunkBytes; this.partBytes = partBytes;
     if (abuseGuard !== null && typeof abuseGuard.reserve !== 'function') throw new TypeError('Invalid peer abuse guard');
     if (integrityGuard !== null && typeof integrityGuard.assertHealthy !== 'function') throw new TypeError('Invalid integrity guard');
+    if (revocationRegistry !== null && typeof revocationRegistry.isRevokedCid !== 'function') throw new TypeError('Invalid revocation registry');
+    this.revocationRegistry = revocationRegistry;
     this.maxTransfers = maxTransfers; this.maxBufferedBytes = maxBufferedBytes; this.transferTtlMs = transferTtlMs; this.abuseGuard = abuseGuard; this.integrityGuard = integrityGuard; this.now = now;
     this.maxTransfersPerPeer = maxTransfersPerPeer; this.maxBufferedBytesPerPeer = maxBufferedBytesPerPeer;
     this.maxConcurrentGets = maxConcurrentGets; this.maxConcurrentGetsPerPeer = maxConcurrentGetsPerPeer;
@@ -455,6 +458,18 @@ export class PeerStorageService {
       ? integrityGuard.addQuarantineListener(report => this.#enterQuarantine(report?.reason ?? 'Zion integrity quarantine'))
       : null;
     if (integrityGuard?.status?.quarantined) this.#enterQuarantine(integrityGuard.status.reason ?? 'Zion integrity quarantine');
+  }
+  // Opt-in local revocation enforcement: when the operator wires a
+  // ContentRevocationRegistry, this node refuses to store or serve a chunk
+  // whose id is revoked, and any erasure shard blob whose parent chunkId is
+  // revoked (header names it; no decoding needed). Default null = previous
+  // behaviour (registry only informed content-safety admission).
+  #isRevoked(chunkId, blob = null) {
+    if (!this.revocationRegistry) return false;
+    const parent = blob ? parseShardBlobHeader(blob)?.chunkId : null;
+    return [chunkId, parent].some(id => id &&
+      (this.revocationRegistry.isRevokedCid(id) === true ||
+       this.revocationRegistry.isRevokedHash?.(id) === true));
   }
   async handle({ nodeId, payload }, socket, transport) {
     await this.#assertIntegrity();
@@ -596,8 +611,10 @@ export class PeerStorageService {
         const error = new Error('Chunk read byte budget exceeded for peer'); error.code = 'REA_GET_BUDGET_EXCEEDED'; throw error;
       }
       charged = estimate;
+      if (this.#isRevoked(payload.chunkId)) throw new Error('Chunk revoked locally');
       const bytes = await this.store.get(payload.chunkId);
       if (!Buffer.isBuffer(bytes) || bytes.length < 33 || bytes.length > this.maxChunkBytes) throw new Error('Invalid stored replica file');
+      if (this.#isRevoked(payload.chunkId, bytes)) throw new Error('Chunk revoked locally');
       if (bytes.length > charged) {
         if (!this.#chargeGetBudget(nodeId, bytes.length - charged)) {
           const error = new Error('Chunk read byte budget exceeded for peer'); error.code = 'REA_GET_BUDGET_EXCEEDED'; throw error;
@@ -680,6 +697,10 @@ export class PeerStorageService {
       if (!pending) throw new Error('Unsolicited chunk response');
       if (pending.chunkId !== transfer.chunkId) throw new Error('Chunk response does not match request');
       this.pendingGets.delete(key); clearTimeout(pending.timeout); pending.resolve(Buffer.from(complete)); return;
+    }
+    if (this.#isRevoked(transfer.chunkId, complete)) {
+      transport.send(socket, { type: 'STORE_REJECTED', requestId: transfer.request?.requestId, chunkId: transfer.chunkId, code: 'CONTENT_REVOKED', availableBytes: 0 });
+      return;
     }
     const admission = await this.abuseGuard?.reserve(nodeId, complete.length);
     if (admission && !admission.ok) {

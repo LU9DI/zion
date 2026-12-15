@@ -47,7 +47,13 @@ envelope (E2E test loses 9 shard dirs + corrupts 1, then decrypts);
 shard placement in distinct failure domains, catalog shard-set metadata,
 and repair-by-reconstruction landed (`src/erasure-placement-service.js`,
 E2E test loses 9 holders + corrupts 1, repairs all 10 onto fresh domains);
-wiring shard store/fetch into the peer wire protocol is still pending.
+shard store/fetch is wired into the peer wire protocol
+(`src/erasure-wire.js` via `ReplicationCoordinator.erasureWire()`, shards
+as opaque blobs over STORE_CHUNK/GET_CHUNK with receipts, quota/fair-share
+and revocation enforcement; live 31-holder loopback E2E in
+`test/erasure-wire.test.js` places 20, loses 10, reconstructs, repairs,
+and fails closed after revocation on 11 holders). Loopback only -- not a
+public-network durability claim.
 Threat model: `docs/THREAT_MODEL.md`; vulnerability disclosure:
 `SECURITY.md`. Crypto uses standard libraries only (Node/OpenSSL
 Ed25519, AES-256-GCM, X25519/ML-KEM) -- no home-grown primitives.

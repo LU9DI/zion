@@ -75,7 +75,7 @@ export function validateProtocolOperation(payload, { genesis, now = Date.now() }
       return (exactKeys(payload, ['type', 'chunkId', 'code', 'availableBytes']) ||
           (exactKeys(payload, ['type', 'requestId', 'chunkId', 'code', 'availableBytes']) && HEX32.test(payload.requestId ?? ''))) &&
         HEX64.test(payload.chunkId ?? '') &&
-        ['CAPACITY_EXHAUSTED', 'FAIR_USE_LIMIT'].includes(payload.code) && int(payload.availableBytes, 0, Number.MAX_SAFE_INTEGER) ? { ok: true } : fail('invalid-store-rejected');
+        ['CAPACITY_EXHAUSTED', 'FAIR_USE_LIMIT', 'CONTENT_REVOKED'].includes(payload.code) && int(payload.availableBytes, 0, Number.MAX_SAFE_INTEGER) ? { ok: true } : fail('invalid-store-rejected');
     case 'MANIFEST': {
       // Closed schema mirroring the signed-manifest v1 shape (B8): exact field
       // sets, bounded chunk list, no duplicate chunk ids, totalBytes must be

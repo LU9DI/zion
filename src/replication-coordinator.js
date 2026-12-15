@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createStoreRequest, ReplicaReceiptTracker } from './replication-receipts.js';
 import { planReplicas } from './replica-scheduler.js';
+import { ErasureWireService } from './erasure-wire.js';
 
 const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
 
@@ -26,12 +27,12 @@ export class ReplicationCoordinator {
   async handleMessage(message, socket) {
     if (message?.payload?.type === 'STORE_REJECTED') {
       const payload = message.payload;
-      if (!/^[a-f0-9]{32}$/.test(payload.requestId ?? '') || !/^[a-f0-9]{64}$/.test(payload.chunkId ?? '') || !['CAPACITY_EXHAUSTED', 'FAIR_USE_LIMIT'].includes(payload.code) || !Number.isSafeInteger(payload.availableBytes) || payload.availableBytes < 0) return { ok: false, reason: 'invalid-capacity-rejection' };
+      if (!/^[a-f0-9]{32}$/.test(payload.requestId ?? '') || !/^[a-f0-9]{64}$/.test(payload.chunkId ?? '') || !['CAPACITY_EXHAUSTED', 'FAIR_USE_LIMIT', 'CONTENT_REVOKED'].includes(payload.code) || !Number.isSafeInteger(payload.availableBytes) || payload.availableBytes < 0) return { ok: false, reason: 'invalid-capacity-rejection' };
       const waiter = this.waiting.get(payload.requestId);
       if (!waiter || waiter.nodeId !== message.nodeId || waiter.chunkId !== payload.chunkId) return { ok: false, reason: 'unsolicited-capacity-rejection' };
       this.waiting.delete(payload.requestId);
-      waiter.reject(Object.assign(new Error(payload.code === 'CAPACITY_EXHAUSTED' ? 'Target replica capacity exhausted' : 'Target peer fair-use limit reached'), { code: payload.code, availableBytes: payload.availableBytes }));
-      return { ok: true, reason: payload.code === 'CAPACITY_EXHAUSTED' ? 'capacity-exhausted' : 'fair-use-limit' };
+      waiter.reject(Object.assign(new Error(payload.code === 'CAPACITY_EXHAUSTED' ? 'Target replica capacity exhausted' : payload.code === 'CONTENT_REVOKED' ? 'Target peer revoked this content' : 'Target peer fair-use limit reached'), { code: payload.code, availableBytes: payload.availableBytes }));
+      return { ok: true, reason: payload.code === 'CAPACITY_EXHAUSTED' ? 'capacity-exhausted' : payload.code === 'CONTENT_REVOKED' ? 'content-revoked' : 'fair-use-limit' };
     }
     if (message?.payload?.type === 'STORE_RECEIPT') {
       const result = this.tracker.accept(message.envelope);
@@ -43,6 +44,21 @@ export class ReplicationCoordinator {
     }
     if (message?.payload?.type === 'CHUNK_DATA') return this.storageService.handle(message, socket, this.transport);
     return { ok: false, reason: 'unsupported-coordinator-message' };
+  }
+
+  /**
+   * Erasure-coded durability over this coordinator's wire: shards are stored
+   * as opaque blobs via replicate(replicaCount=1) and fetched via the same
+   * storage service, so receipts, fair-share, quota and revocation apply
+   * per shard. Incoming frames still route through handleMessage(). The
+   * catalog passed here records erasure sets; this coordinator should not
+   * also carry a catalog or each shard blob gets a replication entry too.
+   */
+  erasureWire({ transport, catalog, peersById, revocationRegistry = null,
+      personalStoredBytes = 0, fetchTimeoutMs } = {}) {
+    return new ErasureWireService({ coordinator: this, storageService: this.storageService,
+      transport, catalog, peersById, revocationRegistry, personalStoredBytes,
+      ...(fetchTimeoutMs !== undefined ? { fetchTimeoutMs } : {}) });
   }
 
   async replicate(args = {}) {
@@ -144,7 +160,7 @@ export class ReplicationCoordinator {
         return { ok: true, nodeId: peer.nodeId, receipt };
       } catch (error) {
         clearTimeout(timeout); this.waiting.delete(request.requestId); this.tracker.pending.delete(request.requestId);
-        return { ok: false, nodeId: peer.nodeId, reason: error?.code === 'CAPACITY_EXHAUSTED' ? 'capacity-exhausted' : error?.code === 'FAIR_USE_LIMIT' ? 'fair-use-limit' : error?.message === 'Receipt timeout' ? 'receipt-timeout' : 'send-or-receipt-failed' };
+        return { ok: false, nodeId: peer.nodeId, reason: error?.code === 'CAPACITY_EXHAUSTED' ? 'capacity-exhausted' : error?.code === 'FAIR_USE_LIMIT' ? 'fair-use-limit' : error?.code === 'CONTENT_REVOKED' ? 'content-revoked' : error?.message === 'Receipt timeout' ? 'receipt-timeout' : 'send-or-receipt-failed' };
       }
     } catch (error) {
       if (request) this.tracker.pending.delete(request.requestId);
