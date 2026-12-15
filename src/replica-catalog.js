@@ -1,5 +1,5 @@
 import { randomBytes, createHash } from 'node:crypto';
-import { mkdir, lstat, open, rename, unlink, chmod } from 'node:fs/promises';
+import { mkdir, lstat, open, rename, unlink, chmod, rm } from 'node:fs/promises';
 import { readBoundedFile } from './bounded-file-read.js';
 import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
@@ -29,15 +29,22 @@ const exactArray = value => Array.isArray(value) &&
 export class ReplicaCatalog {
   constructor(root, options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
-        Reflect.ownKeys(options).some(k => !['maxEntries', 'lockTimeoutMs', 'now', 'maxFileBytes'].includes(k))) {
+        Reflect.ownKeys(options).some(k => !['maxEntries', 'lockTimeoutMs', 'now', 'maxFileBytes',
+          'chunkLeaseWaitMs', 'chunkLeaseStaleMs', 'lockDeadGraceMs'].includes(k))) {
       throw new TypeError('Unknown replica catalog option');
     }
-    const { maxEntries = 100_000, lockTimeoutMs = 2_000, now = () => Date.now(), maxFileBytes = MAX_FILE_BYTES } = options;
+    const { maxEntries = 100_000, lockTimeoutMs = 2_000, now = () => Date.now(), maxFileBytes = MAX_FILE_BYTES,
+      chunkLeaseWaitMs = 120_000, chunkLeaseStaleMs = 30_000, lockDeadGraceMs = 1_000 } = options;
     if (typeof root !== 'string' || !root || !Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 1_000_000 ||
       !Number.isSafeInteger(lockTimeoutMs) || lockTimeoutMs < 50 || lockTimeoutMs > 30_000 || typeof now !== 'function' ||
-      !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1024 || maxFileBytes > MAX_FILE_BYTES) throw new TypeError('Invalid replica catalog configuration');
+      !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1024 || maxFileBytes > MAX_FILE_BYTES ||
+      !Number.isSafeInteger(chunkLeaseWaitMs) || chunkLeaseWaitMs < 50 || chunkLeaseWaitMs > 600_000 ||
+      !Number.isSafeInteger(chunkLeaseStaleMs) || chunkLeaseStaleMs < 1_000 || chunkLeaseStaleMs > 600_000 ||
+      !Number.isSafeInteger(lockDeadGraceMs) || lockDeadGraceMs < 0 || lockDeadGraceMs > 60_000) throw new TypeError('Invalid replica catalog configuration');
     this.root = path.resolve(root); this.file = path.join(this.root, 'catalog.json'); this.lock = path.join(this.root, '.catalog.lock');
     this.maxEntries = maxEntries; this.lockTimeoutMs = lockTimeoutMs; this.now = now; this.maxFileBytes = maxFileBytes; this.queue = Promise.resolve();
+    this.chunkLeaseWaitMs = chunkLeaseWaitMs; this.chunkLeaseStaleMs = chunkLeaseStaleMs; this.lockDeadGraceMs = lockDeadGraceMs;
+    this.leaseDir = path.join(this.root, '.chunk-leases');
   }
 
   async init() {
@@ -196,6 +203,79 @@ export class ReplicaCatalog {
     return Object.values(state.erasureSets ?? {}).slice(0, limit).map(item => structuredClone(item));
   }
 
+  /**
+   * Cross-process per-chunk lease (docs/chunk-lease-lock.md): held across a
+   * whole place/repair so two coordinators sharing this catalog root cannot
+   * double-store shards or regress the set. Returns an async release
+   * function, or null when the wait budget expires (caller fails closed).
+   * A live owner is never stolen from; a dead owner's lease is reclaimed.
+   */
+  async acquireChunkLease(chunkId) {
+    this.#assertHash(chunkId);
+    await mkdir(this.root, { recursive: true, mode: 0o700 });
+    await mkdir(this.leaseDir, { recursive: true, mode: 0o700 });
+    for (const dir of [this.root, this.leaseDir]) {
+      const st = await lstat(dir);
+      if (!st.isDirectory() || st.isSymbolicLink()) throw new Error('Catalog lease path must be a real directory');
+    }
+    const leasePath = path.join(this.leaseDir, `${chunkId}.lease`);
+    const token = randomBytes(16).toString('hex');
+    const deadline = Date.now() + this.chunkLeaseWaitMs;
+    while (true) {
+      let handle;
+      try { handle = await open(leasePath, 'wx', 0o600); }
+      catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+        await this.#reapDeadLock(leasePath, this.chunkLeaseStaleMs);
+        if (Date.now() >= deadline) return null;
+        await new Promise(resolve => setTimeout(resolve, 15 + Math.floor(Math.random() * 25)));
+        continue;
+      }
+      try {
+        await handle.writeFile(JSON.stringify({ pid: process.pid, token, createdAt: this.now() }));
+        await handle.sync();
+      } catch (e) {
+        await handle.close().catch(() => {});
+        await unlink(leasePath).catch(() => {});
+        throw e;
+      }
+      await handle.close();
+      let released = false;
+      return async () => {
+        if (released) return;
+        released = true;
+        try {
+          const owner = JSON.parse((await readBoundedFile(leasePath, 4096)).toString('utf8'));
+          if (owner?.pid === process.pid && owner?.token === token) await unlink(leasePath);
+        } catch { /* fail closed: never unlink a replaced lease */ }
+      };
+    }
+  }
+
+  // Reclaim a lock/lease file only when its owner is provably gone: owner
+  // pid dead (ESRCH) past the dead grace, or an unreadable owner record
+  // older than staleMs (crash between create and owner write). Rename is
+  // atomic, so exactly one contender reclaims. Symlink/non-file throws.
+  async #reapDeadLock(lockPath, staleMs) {
+    let info;
+    try { info = await lstat(lockPath); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
+    if (info.isSymbolicLink()) throw new Error('Catalog lock is not a real file; refusing to follow it');
+    if (!info.isFile()) return; // e.g. a planted directory: never reclaimed, waiter fails closed
+    const ageMs = Date.now() - info.mtimeMs;
+    let owner = null;
+    try { owner = JSON.parse((await readBoundedFile(lockPath, 4096)).toString('utf8')); } catch { owner = null; }
+    if (owner && Number.isSafeInteger(owner.pid) && owner.pid >= 1 && typeof owner.token === 'string') {
+      if (ageMs < this.lockDeadGraceMs) return;
+      try { process.kill(owner.pid, 0); return; }
+      catch (e) { if (e.code !== 'ESRCH') return; }
+    } else if (ageMs < staleMs) return;
+    const quarantine = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString('hex')}`;
+    try {
+      await rename(lockPath, quarantine);
+      await rm(quarantine, { force: true });
+    } catch (e) { if (!['ENOENT', 'EEXIST', 'ENOTEMPTY'].includes(e.code)) throw e; }
+  }
+
   async #read() {
     let st;
     try { st = await lstat(this.file); } catch (e) { throw e; }
@@ -262,6 +342,8 @@ export class ReplicaCatalog {
       try { handle = await open(this.lock, 'wx', 0o600); }
       catch (e) {
         if (e.code !== 'EEXIST') throw e;
+        // A crashed owner's lock must not wedge the catalog forever.
+        await this.#reapDeadLock(this.lock, this.chunkLeaseStaleMs);
         if (this.now() >= deadline) throw new Error('Replica catalog lock is busy; refusing unsafe concurrent update');
         await new Promise(resolve => setTimeout(resolve, 10));
       }

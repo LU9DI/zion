@@ -44,7 +44,10 @@ export class ErasurePlacementService {
   async place(args = {}) {
     if (Buffer.isBuffer(args?.envelope)) {
       const chunkId = digest(args.envelope);
-      const queued = this.mutations.run(chunkId, () => this.#place(args));
+      const queued = this.mutations.run(chunkId, () => this.#withChunkLease(chunkId,
+        () => this.#place(args),
+        () => Object.freeze({ ok: false, chunkId, k: args.k ?? ERASURE_DEFAULTS.k,
+          n: args.n ?? ERASURE_DEFAULTS.n, placed: 0, reason: 'chunk-lease-busy' })));
       if (!queued) {
         return Object.freeze({ ok: false, chunkId, k: args.k ?? ERASURE_DEFAULTS.k,
           n: args.n ?? ERASURE_DEFAULTS.n, placed: 0, reason: 'mutation-queue-full' });
@@ -52,6 +55,18 @@ export class ErasurePlacementService {
       return queued;
     }
     return this.#place(args);
+  }
+
+  // Cross-process lease when the catalog provides one (ReplicaCatalog):
+  // serializes place/repair across coordinators sharing a catalog root, so
+  // a concurrent heal in another process cannot double-store shards or
+  // regress the catalog set. Busy lease = fail closed, nothing stored.
+  // Fake catalogs without acquireChunkLease keep in-process-only behavior.
+  async #withChunkLease(chunkId, operation, busyResult) {
+    if (typeof this.catalog.acquireChunkLease !== 'function') return operation();
+    const release = await this.catalog.acquireChunkLease(chunkId);
+    if (!release) return busyResult();
+    try { return await operation(); } finally { await release(); }
   }
 
   async #place(args = {}) {
@@ -98,7 +113,9 @@ export class ErasurePlacementService {
    */
   async repair(args = {}) {
     if (args && typeof args === 'object' && !Array.isArray(args) && SHA256.test(args.chunkId ?? '')) {
-      const queued = this.mutations.run(args.chunkId, () => this.#repair(args));
+      const queued = this.mutations.run(args.chunkId, () => this.#withChunkLease(args.chunkId,
+        () => this.#repair(args),
+        () => Object.freeze({ ok: false, chunkId: args.chunkId, repaired: 0, reason: 'chunk-lease-busy' })));
       if (!queued) {
         return Object.freeze({ ok: false, chunkId: args.chunkId, repaired: 0, reason: 'mutation-queue-full' });
       }

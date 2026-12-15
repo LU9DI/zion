@@ -6,8 +6,8 @@ repair) previously both probed the same degraded set, both stored the same
 missing shards (double quota charge), and the last catalog write could
 regress a fuller set to a partial one. Concurrent wire place/repair for one
 chunk also raced the seeded k/n params. This slice serializes mutating
-operations per chunk; it proves nothing about cross-process races (two
-coordinators sharing one catalog still need a catalog-spanning lock),
+operations per chunk; it proves nothing about cross-process races (closed
+for a shared catalog root by `docs/chunk-lease-lock.md`),
 public-network durability, NAT, or mTLS defaults.
 
 Criteria registered before implementation
