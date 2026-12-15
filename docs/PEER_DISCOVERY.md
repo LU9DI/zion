@@ -97,6 +97,17 @@ key match, binding; `use`/`rotate-soon`/`rotate-now` for rotation), and
 each frame's signing nodeId must equal the peer certificate binding.
 Default off; CA-only mTLS behavior is unchanged.
 
+`src/bootstrap-key-lifecycle.js` adds operator key rotation/revocation
+on top of the pin: a transition dual-signed by predecessor and
+successor (network-bound, sequenced, linear from the pin, bounded
+overlap where both may sign) lets `joinFromManifest`
+(`operatorTransitions`) accept successor-signed manifests from an old
+pin; a revocation (`operatorRevocations`) signed by the revoked key or
+an ancestor kills that key and all descendants, fail-closed, with
+recovery only via a new out-of-band pin. Clients that never receive
+the transition/revocation objects cannot learn of them -- distribution
+is the operator's job; no revocation gossip is implemented.
+
 ## Not claimed
 
 No deployed public bootstrap list or operator, no NAT
