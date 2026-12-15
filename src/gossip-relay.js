@@ -62,7 +62,14 @@ function validateOriginSignature(event) {
   } catch { return false; }
 }
 
-function validEvent(event) {
+// Cheap structural checks only (shape, bounds, eventId hash): no PEM
+// parse, no Ed25519 verify. accept() runs these plus expiry/duplicate/
+// stale/capacity rejections before the signature check, so replayed,
+// expired or stale floods never reach the expensive verification. Those
+// pre-signature rejections mutate no state and mark nothing seen, so
+// deciding them on unauthenticated fields cannot accept or poison
+// anything; only a verified event is ever recorded.
+function structuralEvent(event) {
   if (!event || typeof event !== 'object' || Array.isArray(event)) return false;
   if (typeof event.originId !== 'string' || !HASH.test(event.originId) ||
       typeof event.eventId !== 'string' || !HASH.test(event.eventId) ||
@@ -74,8 +81,11 @@ function validEvent(event) {
       (event.peerId !== undefined && (typeof event.peerId !== 'string' || !HASH.test(event.peerId)))) return false;
   const expectedKeys = new Set([...EVENT_FIELDS, 'eventId', 'hopsRemaining', 'originPublicKeyPem', 'originSignature']);
   if (Reflect.ownKeys(event).some(key => !expectedKeys.has(key))) return false;
-  const body = stableBody(event);
-  return calculateEventId(body) === event.eventId && validateOriginSignature(event);
+  return calculateEventId(stableBody(event)) === event.eventId;
+}
+
+function validEvent(event) {
+  return structuralEvent(event) && validateOriginSignature(event);
 }
 
 function transitionSubject(event) {
@@ -143,7 +153,9 @@ export class GossipRelay {
   accept(event) {
     const now = this.now();
     this.#prune(now);
-    if (!validEvent(event) || event.ttlMs > this.maxTtlMs) return { accepted: false, reason: 'invalid-event' };
+    // Cheap-first: every rejection above the signature check is decided
+    // without PEM parsing or Ed25519 verification and mutates nothing.
+    if (!structuralEvent(event) || event.ttlMs > this.maxTtlMs) return { accepted: false, reason: 'invalid-event' };
     if (event.createdAt > now + 30_000 || now - event.createdAt > event.ttlMs) return { accepted: false, reason: 'expired-event' };
     if (this.seen.has(event.eventId)) return { accepted: false, reason: 'duplicate' };
     const subject = transitionSubject(event);
@@ -157,6 +169,7 @@ export class GossipRelay {
         (key && !previous && this.transitions.size >= this.maxEvents)) {
       return { accepted: false, reason: 'capacity' };
     }
+    if (!validateOriginSignature(event)) return { accepted: false, reason: 'invalid-event' };
     this.seen.set(event.eventId, event.createdAt + event.ttlMs);
     let transition = null;
     if (key) {

@@ -1,8 +1,9 @@
 import { GossipRelay } from './gossip-relay.js';
 import { GossipForwardScheduler } from './gossip-forward-scheduler.js';
+import { GossipIngressBudget } from './gossip-ingress-budget.js';
 
 const HASH = /^[a-f0-9]{64}$/;
-const KNOWN = ['transport', 'identity', 'relay', 'fanout', 'maxPeers', 'onTransition', 'forwardBudget'];
+const KNOWN = ['transport', 'identity', 'relay', 'fanout', 'maxPeers', 'onTransition', 'forwardBudget', 'ingressBudget'];
 
 /**
  * Opt-in origin-signed gossip over the authenticated PeerTransport
@@ -12,7 +13,10 @@ const KNOWN = ['transport', 'identity', 'relay', 'fanout', 'maxPeers', 'onTransi
  * transitions, only drop/delay them. Amplification is bounded three ways:
  * only first-seen accepted events forward (dedup), hopsRemaining decrements
  * per hop (<=16), and each forward goes to at most `fanout` peers, never
- * back to the sender or to the origin. Events are hints only: consumers
+ * back to the sender or to the origin. Inbound frames additionally pay
+ * an ingress budget (global/per-sender/per-claimed-origin) before any
+ * signature verification, so forged-event floods cannot burn unbounded
+ * verify CPU or starve other senders. Events are hints only: consumers
  * must independently verify peer liveness / chunk availability.
  * Not wired into bootstrap-join by default; operator opts in explicitly.
  * A peer socket is known only after attach() or after that peer sends a
@@ -27,7 +31,7 @@ export class GossipMesh {
     }
     const { transport, identity, relay = new GossipRelay(),
       fanout = 8, maxPeers = 64, onTransition = null,
-      forwardBudget = {} } = options;
+      forwardBudget = {}, ingressBudget = {} } = options;
     if (!transport || typeof transport.send !== 'function') {
       throw new TypeError('transport must expose send(socket, payload)');
     }
@@ -48,13 +52,14 @@ export class GossipMesh {
       throw new TypeError('onTransition must be a function');
     }
     this.scheduler = new GossipForwardScheduler(forwardBudget);
+    this.ingress = new GossipIngressBudget(ingressBudget);
     this.transport = transport; this.identity = identity; this.relay = relay;
     this.fanout = fanout; this.maxPeers = maxPeers;
     this.onTransition = onTransition;
     this.peers = new Map(); // nodeId -> socket
     this.cursor = 0; this.drainTimer = null;
     this.stats = { published: 0, accepted: 0, rejected: 0, forwarded: 0,
-      sendFailures: 0 };
+      sendFailures: 0, ingressLimited: 0 };
   }
 
   /** Register an established peer socket. Returns false at capacity. */
@@ -96,6 +101,15 @@ export class GossipMesh {
         payload.type !== 'GOSSIP_EVENT' ||
         Reflect.ownKeys(payload).length !== 2 ||
         !Object.hasOwn(payload, 'event')) return bad('invalid-frame');
+    // Charged before relay.accept() so signature verification is inside
+    // the budget; a denied frame is not marked seen and may be retried.
+    const claimedOrigin = payload.event && typeof payload.event === 'object'
+      ? payload.event.originId : null;
+    if (!this.ingress.tryAcquire(
+      { senderId: fromNodeId, originId: claimedOrigin })) {
+      this.stats.ingressLimited++;
+      return bad('ingress-limited');
+    }
     const result = this.relay.accept(payload.event);
     if (!result.accepted) return bad(result.reason);
     this.stats.accepted++;
@@ -124,6 +138,7 @@ export class GossipMesh {
     return Object.freeze({ peers: this.peers.size,
       transitions: this.relay.transitionSnapshot(),
       stats: Object.freeze({ ...this.stats }),
+      ingressBudget: this.ingress.snapshot(),
       forwardScheduler: this.scheduler.snapshot() });
   }
 
