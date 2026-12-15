@@ -66,19 +66,58 @@ Pre-registered gate, all in `test/bootstrap-join.test.js`:
    nonce `PING`, signed `PONG` echo from the announced nodeId on the
    same socket; mismatch/timeout destroys the socket.
 
-NAT, honestly: there is NO hole punching and NO relay in this slice.
-TCP simultaneous-open is not attempted. What exists: (a) an
-outbound-only node behind NAT joins and transfers by dialing out and
-simply omits `selfAnnouncement` instead of announcing a private
-endpoint; (b) `classifyReachability()` / `dialPeer()` report
-`direct`, `private-endpoint`, `identity-mismatch`, or
+NAT, honestly: there is NO hole punching. TCP simultaneous-open is
+not attempted. What exists: (a) an outbound-only node behind NAT
+joins and transfers by dialing out and simply omits
+`selfAnnouncement` instead of announcing a private endpoint;
+(b) `classifyReachability()` / `dialPeer()` report `direct`,
+`private-endpoint`, `identity-mismatch`, or
 `unreachable-relay-required` -- a peer that cannot be dialed directly
 is reported as needing a relay/public endpoint, never silently
-treated as reachable. Relay (with bandwidth/privacy limits) and any
-hole-punching transport remain future, separately gated work.
-Public (non-loopback) endpoints still require mutual TLS in the
-transport; loopback tests use the explicit `allowPrivateAddresses`
-opt-in and prove nothing about real NATs.
+treated as reachable; (c) the opt-in relay below. Any hole-punching
+transport remains future, separately gated work. Public
+(non-loopback) endpoints still require mutual TLS in the transport;
+loopback tests use the explicit `allowPrivateAddresses` opt-in and
+prove nothing about real NATs.
+
+## Relay for outbound-only nodes (2026-12-15)
+
+`src/peer-relay.js`, wired into `createBootstrapNode` via
+`relayOptions` (null = off, the default) + `onRelayMessage`; wire
+types are opt-in on the transport (`allowRelay`, both ends). A
+reachable node with `relayOptions: { serve: true }` accepts
+registrations; outbound-only nodes `registerWithRelay(announcement)`
+(identity-verified dial first) and keep the outbound socket alive
+with half-lease renewal. `openPeerChannel()` tries direct dial first
+and only then falls back to a relay session, reporting
+`via: 'relay'` / `reachability: 'relay'`, never `direct`.
+Pre-registered gate, all in `test/peer-relay.test.js`:
+
+1. E2E loopback: A and C never listen; both register with relay R
+   and exchange signed payloads both ways (40 KiB chunk byte-identical
+   by hash); after C leaves, sends return `not-registered`.
+2. No open relay / no forgery: unregistered sender, envelope signed
+   by another identity, envelope bound to a different destination,
+   nested control-plane payload (`RELAY_*`/`PEER_*`/handshake), and
+   replayed envelope are all refused at the relay; an unsolicited
+   `RELAY_DELIVER` (not on the recipient's registered socket from the
+   relay identity it dialed) is dropped even with a valid envelope.
+3. Bounds: registration cap (`relay-full`), per-sender
+   messages/bytes-per-minute budget (`rate-limited`), envelope size
+   cap, lease expiry frees the slot and `renew()` re-registers.
+4. Default off: no `relayOptions` = `registerWithRelay` throws and
+   the transport destroys sockets speaking relay frames.
+
+Trust limits, honestly: the inner envelope is signed by the origin
+and bound to the destination, so the relay cannot forge or retarget
+-- but it CAN read inner payloads and sees who talks to whom
+(signed is not encrypted; E2E encryption against the relay is future
+work, as is hiding metadata). No store-and-forward: offline/expired
+destinations are refused, never queued. Identity creation is free,
+so caps bound one actor's share, they do not make relay abuse
+expensive; voucher admission remains that layer. No relay discovery,
+selection, payment, or public relay deployment exists; a relay is
+operator-chosen like a bootstrap seed.
 
 ## Signed bootstrap manifest and mTLS identity binding (2026-12-15)
 
@@ -111,7 +150,9 @@ is the operator's job; no revocation gossip is implemented.
 ## Not claimed
 
 No deployed public bootstrap list or operator, no NAT
-traversal/hole punching, no relay, no multi-operator deployment, no
+traversal/hole punching, no public/deployed relay (loopback-proven
+opt-in relay only, payloads readable by the relay), no
+multi-operator deployment, no
 eclipse proof under a real adversary with many subnets and introducers,
 no certificate issuance/CA operation. Loopback tests prove none of
 these; launch checklist items stay open.

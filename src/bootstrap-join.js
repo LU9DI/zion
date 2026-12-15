@@ -3,10 +3,12 @@
 // operator-chosen bootstrap announcements can populate its PeerBook,
 // dial discovered peers, and verify it reached the identity the signed
 // announcement promised. See docs/PEER_DISCOVERY.md ("Bootstrap join
-// and NAT") for the gate and the honest NAT limits: direct dial or
-// "relay-required" -- no hole punching, no relay is implemented here.
+// and NAT", "Relay for outbound-only nodes") for the gates and the
+// honest NAT limits: direct dial, opt-in relay, or
+// "relay-required" -- no hole punching is implemented here.
 import { randomBytes } from 'node:crypto';
 import { PeerTransport } from './peer-transport.js';
+import { createRelayEndpoint } from './peer-relay.js';
 import { verifyBootstrapManifestWithLifecycle }
   from './bootstrap-key-lifecycle.js';
 import { PeerBook, classifyHost, handlePeerDiscoveryFrame,
@@ -45,21 +47,26 @@ export function classifyReachability(announcement, dial = null) {
  * selfNodeId is forced), selfAnnouncement (optional; omit it for an
  * outbound-only node behind NAT -- it then announces nothing rather
  * than announcing a private endpoint), transportOptions (PeerTransport;
- * identity/onMessage/allowPeerDiscovery are forced).
+ * identity/onMessage/allowPeerDiscovery are forced), relayOptions
+ * (peer-relay.js endpoint options minus identity/sendFrame; null =
+ * relay off, the default) and onRelayMessage for relayed payloads.
  */
 export function createBootstrapNode(options = {}) {
   const known = ['identity', 'onMessage', 'bookOptions',
-    'selfAnnouncement', 'transportOptions'];
+    'selfAnnouncement', 'transportOptions', 'relayOptions', 'onRelayMessage'];
   if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) {
     throw new TypeError('Unknown bootstrap node option');
   }
   const { identity, onMessage = async () => {}, bookOptions = {},
-    selfAnnouncement = null, transportOptions = {} } = options;
+    selfAnnouncement = null, transportOptions = {},
+    relayOptions = null, onRelayMessage = async () => {} } = options;
   if (!identity?.privateKey || !/^[a-f0-9]{64}$/.test(identity.nodeId ?? '')) {
     throw new TypeError('A node identity is required');
   }
   if (typeof onMessage !== 'function') throw new TypeError('onMessage must be a function');
+  if (relayOptions !== null && (typeof relayOptions !== 'object' ||
+      Array.isArray(relayOptions))) throw new TypeError('relayOptions must be an object or null');
   const book = new PeerBook({ ...bookOptions, selfNodeId: identity.nodeId });
   if (selfAnnouncement !== null) {
     const v = verifyPeerAnnouncement(selfAnnouncement,
@@ -82,9 +89,14 @@ export function createBootstrapNode(options = {}) {
     return Boolean(p);
   };
 
+  const relay = relayOptions === null ? null : createRelayEndpoint({
+    ...relayOptions, identity, onRelayMessage,
+    sendFrame: (socket, payload) => transport.send(socket, payload) });
   transport = new PeerTransport({ ...transportOptions, identity,
     allowPeerDiscovery: true,
+    allowRelay: Boolean(relay) || transportOptions.allowRelay === true,
     onMessage: async (message, socket) => {
+      if (relay && await relay.handle(message, socket)) return;
       const { payload, nodeId } = message;
       switch (payload.type) {
         case 'PING':
@@ -254,8 +266,54 @@ export function createBootstrapNode(options = {}) {
       manifestExpiresAt: v.expiresAt, operatorNodeId: v.operatorNodeId });
   }
 
+  /**
+   * Register with a relay whose announcement identity is verified by
+   * dialPeer first (PING/PONG), so deliveries are only accepted from
+   * that identity on that socket. Requires relayOptions at creation.
+   */
+  async function registerWithRelay(announcement, options = {}) {
+    if (!relay) throw new TypeError('relayOptions are required to use a relay');
+    const dialed = await dialPeer(announcement,
+      { timeoutMs: options.timeoutMs ?? 5_000 });
+    if (!dialed.ok) return Object.freeze({ ok: false, reason: dialed.reason,
+      reachability: dialed.reachability });
+    return relay.register(dialed.socket, announcement.nodeId, options);
+  }
+
+  /**
+   * Message channel to a peer: direct dial first; when NAT makes the
+   * peer undialable and a relay session is supplied, fall back to
+   * relayed messages (reachability 'relay', never reported 'direct').
+   * send(payload) resolves {ok} / {ok:false, reason} on both paths;
+   * the direct path also exposes the verified socket for transfers.
+   */
+  async function openPeerChannel(announcement,
+      { relaySession = null, timeoutMs = 5_000 } = {}) {
+    const dialed = await dialPeer(announcement, { timeoutMs });
+    if (dialed.ok) {
+      return Object.freeze({ ok: true, via: 'direct',
+        reachability: 'direct', socket: dialed.socket,
+        send: async payload => {
+          try { transport.send(dialed.socket, payload); return Object.freeze({ ok: true }); }
+          catch (error) { return Object.freeze({ ok: false,
+            reason: error?.message ?? 'send-failed' }); }
+        },
+        close: () => dialed.socket.destroy() });
+    }
+    if (relaySession?.ok) {
+      return Object.freeze({ ok: true, via: 'relay',
+        reachability: 'relay', socket: null, directReason: dialed.reason,
+        send: payload => relaySession.send(announcement.nodeId, payload,
+          { timeoutMs }),
+        close: () => {} });
+    }
+    return Object.freeze({ ok: false, via: null, socket: null,
+      reason: dialed.reason, reachability: dialed.reachability });
+  }
+
   return Object.freeze({ identity, book, transport, join, joinFromManifest, dialPeer,
-    dialDiscovered,
+    dialDiscovered, registerWithRelay, openPeerChannel,
+    relayStats: () => relay?.stats() ?? null,
     listen: () => transport.listen(),
     close: () => transport.close() });
 }

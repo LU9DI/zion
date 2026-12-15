@@ -42,8 +42,15 @@ Bootstrap join is now wired to the transport (`src/bootstrap-join.js`,
 populates its peer book only from the dialed bootstrap answering as
 its announced identity, identity-verifies discovered peers by
 PING/PONG before transfer, and reports undialable peers as
-`unreachable-relay-required`. Still no hole punching and no relay;
-an outbound-only (behind-NAT) node dials out and announces nothing.
+`unreachable-relay-required`. Still no hole punching; an
+outbound-only (behind-NAT) node dials out and announces nothing.
+Opt-in relay now exists (`src/peer-relay.js`, `test/peer-relay.test.js`):
+two outbound-only nodes that never listen exchange signed,
+destination-bound envelopes via an operator-chosen reachable relay
+(registration cap, per-sender bandwidth budget, lease/renewal, no
+store-and-forward, replay/forgery refused). The relay can read inner
+payloads and see metadata -- no E2E encryption against it yet, and
+no public relay is deployed.
 Baseline (definitions from 2026-12-11, recorded 2026-12-15): voucher
 admission, distributed state, distributed restoration; Reed-Solomon
 and discovery are evolutions of that baseline, not replacements.
