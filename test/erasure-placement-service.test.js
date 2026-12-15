@@ -161,3 +161,29 @@ test('catalog rejects duplicate domain/node/index and tampered persisted erasure
   await writeFile(file, JSON.stringify(state), { mode: 0o600 });
   await assert.rejects(new ReplicaCatalog(root).getErasureSet(chunkId), /erasure set validation failed/);
 });
+
+test('H4: probe fetches bounded-concurrency, parallel, index-ordered semantics', async t => {
+  const { catalog } = await setup(t);
+  const { nodes, peers } = fleet(20);
+  const base = service(catalog, nodes);
+  const envelope = randomBytes(60_000);
+  const placed = await base.place({ envelope, peers });
+  assert.equal(placed.ok, true);
+  let inFlight = 0, maxInFlight = 0;
+  const slow = new ErasurePlacementService({ catalog,
+    storeShard: base.storeShard,
+    fetchShard: async (nodeId, ref) => {
+      inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await new Promise(r => setTimeout(r, 15));
+        return await base.fetchShard(nodeId, ref);
+      } finally { inFlight--; }
+    } });
+  const recovered = await slow.recover(placed.chunkId);
+  assert.equal(recovered.ok, true);
+  assert.ok(recovered.envelope.equals(envelope));
+  assert.equal(recovered.validShards, 20);
+  assert.deepEqual(recovered.missingIndexes, []);
+  assert.ok(maxInFlight > 1, `probe must not be serial (max ${maxInFlight})`);
+  assert.ok(maxInFlight <= 8, `probe must be bounded (max ${maxInFlight})`);
+});

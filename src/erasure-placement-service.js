@@ -4,6 +4,7 @@ import { planReplicas } from './replica-scheduler.js';
 
 const SHA256 = /^[a-f0-9]{64}$/;
 const MAX_ENVELOPE_BYTES = 4 * 1024 * 1024; // same bound as ReplicationCoordinator chunks
+const PROBE_CONCURRENCY = 8; // max shard fetches in flight during recover/repair
 const digest = data => createHash('sha256').update(data).digest('hex');
 
 /**
@@ -133,16 +134,32 @@ export class ErasurePlacementService {
   }
 
   // Fetch and digest-check every catalog shard; corrupt/unreachable = missing.
+  // Bounded concurrency: dead holders each burn a fetch timeout, so a serial
+  // probe makes recover/repair latency O(n x timeout) exactly when the set is
+  // degraded; unbounded fan-out would let one repair storm every holder.
+  // Results are reassembled in catalog order, semantics unchanged.
   async #probe(set) {
-    const live = [], liveRecords = [], present = new Set();
-    for (const record of set.shards) {
-      let data = null;
-      try { data = await this.fetchShard(record.nodeId, { chunkId: set.chunkId, index: record.index, digest: record.digest, blobId: record.blobId }); }
-      catch { data = null; }
-      if (Buffer.isBuffer(data) && data.length === set.shardBytes && digest(data) === record.digest) {
-        live.push({ index: record.index, data, digest: record.digest });
-        liveRecords.push(record); present.add(record.index);
+    const results = new Array(set.shards.length).fill(null);
+    let next = 0;
+    const worker = async () => {
+      while (next < set.shards.length) {
+        const slot = next++;
+        const record = set.shards[slot];
+        let data = null;
+        try { data = await this.fetchShard(record.nodeId, { chunkId: set.chunkId, index: record.index, digest: record.digest, blobId: record.blobId }); }
+        catch { data = null; }
+        if (Buffer.isBuffer(data) && data.length === set.shardBytes && digest(data) === record.digest) {
+          results[slot] = { record, shard: { index: record.index, data, digest: record.digest } };
+        }
       }
+    };
+    await Promise.all(Array.from(
+      { length: Math.min(PROBE_CONCURRENCY, set.shards.length) }, worker));
+    const live = [], liveRecords = [], present = new Set();
+    for (const result of results) {
+      if (!result) continue;
+      live.push(result.shard); liveRecords.push(result.record);
+      present.add(result.record.index);
     }
     const missing = Array.from({ length: set.n }, (_, i) => i).filter(i => !present.has(i));
     return { live, liveRecords, missing };
