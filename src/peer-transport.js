@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { signPeerFrame, verifyPeerMessage, ReplayGuard, PeerRateLimiter } from './peer-security.js';
 import { calculateNetworkId, validateGenesisDocument } from './protocol-genesis.js';
 import { validateProtocolOperation } from './protocol-operation-validator.js';
+import { assessTlsMaterial, peerCertificateNodeId } from './tls-identity.js';
 
 const MAX_FRAME_BYTES = 256 * 1024;
 const isLoopbackAddress = host => {
@@ -55,7 +56,7 @@ export class PeerTransport {
     socketRateLimiter = new PeerRateLimiter({ capacity: 256, refillPerSecond: 200 }),
     // Global pre-verification budget caps CPU across rapid reconnects that obtain fresh socket IDs.
     globalRateLimiter = new PeerRateLimiter({ capacity: 4096, refillPerSecond: 2000, maxPeers: 1 }), transferScheduler = null,
-    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery'], 'peer transport');
+    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, requireTlsIdentityBinding = false } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'requireTlsIdentityBinding'], 'peer transport');
     if (!identity?.privateKey || typeof identity.nodeId !== 'string') throw new TypeError('A node identity is required');
     if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid bind address');
     if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 256) throw new RangeError('Invalid transport limits');
@@ -63,7 +64,7 @@ export class PeerTransport {
     if (!Number.isSafeInteger(frameAssemblyTimeoutMs) || frameAssemblyTimeoutMs < 100 || frameAssemblyTimeoutMs > 60_000) throw new RangeError('Invalid frame assembly timeout');
     if (!Number.isSafeInteger(admissionRecheckIntervalMs) || admissionRecheckIntervalMs < 0 || admissionRecheckIntervalMs > 3_600_000) throw new RangeError('Invalid admission recheck interval');
     if (typeof onMessage !== 'function') throw new TypeError('onMessage must be a function');
-    if (typeof allowHaveWant !== 'boolean' || typeof allowContentRevocation !== 'boolean' || typeof allowPeerDiscovery !== 'boolean') throw new TypeError('allowHaveWant/allowContentRevocation/allowPeerDiscovery must be boolean');
+    if (typeof allowHaveWant !== 'boolean' || typeof allowContentRevocation !== 'boolean' || typeof allowPeerDiscovery !== 'boolean' || typeof requireTlsIdentityBinding !== 'boolean') throw new TypeError('allowHaveWant/allowContentRevocation/allowPeerDiscovery/requireTlsIdentityBinding must be boolean');
     if (!['legacy', 'official'].includes(networkMode)) throw new TypeError('networkMode must be legacy or official');
     if (networkMode === 'official' && protocolGenesis === null) throw new Error('Official Zion network mode requires a reviewed protocol genesis');
     if (trustedPeerIds !== null && (!Array.isArray(trustedPeerIds) || trustedPeerIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)))) throw new TypeError('trustedPeerIds must be null or an array of SHA-256 node IDs');
@@ -76,6 +77,19 @@ export class PeerTransport {
     if (!isLoopbackHost(host) && !tlsReady) throw new Error('Non-loopback binding requires mutual TLS options (key, cert, ca); signed messages alone do not encrypt transport');
     if (tlsOptions !== null && !tlsReady) throw new TypeError('tlsOptions must provide key, cert, and CA material for mutual TLS');
     this.tlsOptions = tlsReady ? tlsOptions : null;
+    this.requireTlsIdentityBinding = requireTlsIdentityBinding;
+    if (requireTlsIdentityBinding) {
+      if (!this.tlsOptions) throw new Error('requireTlsIdentityBinding requires mutual TLS options');
+      // Fail at startup, not at first peer handshake: own certificate must
+      // be in its validity window, match its key, and be bound to this
+      // nodeId (URI SAN zion:node:<nodeId> or CN=nodeId; see tls-identity.js).
+      const assessed = assessTlsMaterial(this.tlsOptions,
+        { expectedNodeId: identity.nodeId, now: now() });
+      if (assessed.action === 'rotate-now') {
+        throw new Error(`TLS material unusable for identity binding: ${assessed.problems.join(', ')}`);
+      }
+      this.tlsLifecycle = assessed;
+    }
     this.tlsHandshakeTimeoutMs = tlsHandshakeTimeoutMs;
     this.frameAssemblyTimeoutMs = frameAssemblyTimeoutMs;
     this.admissionRecheckIntervalMs = admissionRecheckIntervalMs;
@@ -470,6 +484,17 @@ export class PeerTransport {
     const session = socket.__zionSession;
     const trustedByAllowlist = !this.trustedPeerIds || this.trustedPeerIds.has(checked.nodeId);
     if (!trustedByAllowlist && !this.admissionController) { socket.destroy(); return; }
+    // Identity binding: the TLS principal must be bound to the same nodeId
+    // that signed this frame. Without it any CA-issued certificate could
+    // carry frames for any nodeId, so certificate revocation/rotation
+    // would not fence the identity. Checked per frame (legacy mode has no
+    // handshake binding); the peer-certificate lookup is cached per socket.
+    if (this.requireTlsIdentityBinding) {
+      if (session && session.tlsNodeId === undefined) {
+        session.tlsNodeId = peerCertificateNodeId(socket);
+      }
+      if (!session || session.tlsNodeId !== checked.nodeId) { socket.destroy(); return; }
+    }
     // A genesis session is bound to the single identity that completed (or is
     // completing) its handshake. Without this binding, one admitted peer could
     // send application frames signed by fresh, never-admitted Sybil identities

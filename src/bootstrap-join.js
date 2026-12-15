@@ -7,6 +7,7 @@
 // "relay-required" -- no hole punching, no relay is implemented here.
 import { randomBytes } from 'node:crypto';
 import { PeerTransport } from './peer-transport.js';
+import { verifyBootstrapManifest } from './bootstrap-manifest.js';
 import { PeerBook, classifyHost, handlePeerDiscoveryFrame,
   sendPeerAnnouncement, sendPeerExchangeRequest,
   verifyPeerAnnouncement } from './peer-discovery.js';
@@ -229,7 +230,28 @@ export function createBootstrapNode(options = {}) {
     return Object.freeze(results);
   }
 
-  return Object.freeze({ identity, book, transport, join, dialPeer,
+  /**
+   * Join from a signed public bootstrap manifest. Verification is
+   * fail-closed and happens before any dial: an expired, substituted,
+   * wrong-network, or unpinned-operator manifest joins nothing.
+   */
+  async function joinFromManifest(manifest, { pinnedOperatorNodeId,
+      networkId, requireSubnetDiversity = false, ...joinOptions } = {}) {
+    const v = verifyBootstrapManifest(manifest, { pinnedOperatorNodeId,
+      networkId, now: Date.now(),
+      allowPrivateAddresses: book.allowPrivateAddresses,
+      requireSubnetDiversity });
+    if (!v.ok) {
+      return Object.freeze({ ok: false, bootstrapNodeId: null, learned: 0,
+        offered: 0, bookSize: book.size, reason: v.reason,
+        failures: Object.freeze([]) });
+    }
+    const joined = await join(v.announcements, joinOptions);
+    return Object.freeze({ ...joined, subnetCount: v.subnetCount,
+      manifestExpiresAt: v.expiresAt });
+  }
+
+  return Object.freeze({ identity, book, transport, join, joinFromManifest, dialPeer,
     dialDiscovered,
     listen: () => transport.listen(),
     close: () => transport.close() });

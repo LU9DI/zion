@@ -80,12 +80,30 @@ Public (non-loopback) endpoints still require mutual TLS in the
 transport; loopback tests use the explicit `allowPrivateAddresses`
 opt-in and prove nothing about real NATs.
 
+## Signed bootstrap manifest and mTLS identity binding (2026-12-15)
+
+`src/bootstrap-manifest.js` is the distributable seed list: an operator
+identity pinned out of band signs 1..8 individually peer-signed
+announcements bound to one networkId, expiring within 7 days.
+`joinFromManifest` verifies fail-closed (pin, network, expiry, operator
+signature, each announcement, no duplicate nodeIds; subnet diversity
+reported and optionally required) before dialing anything. The operator
+can withhold/stale the list but cannot forge a peer announcement.
+
+`src/tls-identity.js` + opt-in `requireTlsIdentityBinding` bind the mTLS
+principal to the nodeId: certificates carry URI SAN `zion:node:<nodeId>`
+(or CN=nodeId); own material is assessed at startup (validity window,
+key match, binding; `use`/`rotate-soon`/`rotate-now` for rotation), and
+each frame's signing nodeId must equal the peer certificate binding.
+Default off; CA-only mTLS behavior is unchanged.
+
 ## Not claimed
 
-No public bootstrap list, no NAT traversal/hole punching, no relay,
-no multi-operator deployment, no eclipse proof under a real adversary
-with many subnets and introducers. This is the minimum discovery
-mechanism those steps build on; launch checklist items stay open.
+No deployed public bootstrap list or operator, no NAT
+traversal/hole punching, no relay, no multi-operator deployment, no
+eclipse proof under a real adversary with many subnets and introducers,
+no certificate issuance/CA operation. Loopback tests prove none of
+these; launch checklist items stay open.
 
 Baseline note (recorded 2026-12-15, definitions from 2026-12-11):
 Zion's architecture baseline is voucher-based admission, distributed
