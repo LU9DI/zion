@@ -26,8 +26,30 @@ flow: AES-256-GCM chunk envelope -> 20 shard directories -> 9 deleted +
 1 corrupted -> envelope reconstructed -> fresh store decrypts the
 original plaintext.
 
-Not yet wired into placement/repair: `ReplicationCoordinator` still
-places full replicas. Integrating shard placement (distinct failure
-domains per shard), repair-by-reconstruction, and catalog metadata for
-shard sets is the follow-up; until then this is a proven primitive, not a
-network durability guarantee.
+Placement/repair integration (`src/erasure-placement-service.js` +
+`ReplicaCatalog.recordErasureSet/getErasureSet/listErasureSets`):
+
+- `place()` encodes a ciphertext envelope and stores the n shards one per
+  node and one per failure domain (ranked by `planReplicas`, with fallback
+  to further domains when a target rejects). Fewer than n eligible failure
+  domains fails closed before storing anything. The catalog persists the
+  set (k/n/shardBytes/digests/node/domain per shard, status
+  `erasure-confirmed`/`under-placed`) and itself enforces one shard per
+  index, node, and failure domain, including on load of a tampered file.
+- `repair()` fetches and digest-checks every catalog shard, treats
+  unreachable/corrupt shards as missing, and—with at least k valid
+  survivors—reconstructs, re-encodes, verifies each rebuilt shard digest
+  against the catalog, and stores missing indexes on fresh nodes in unused
+  failure domains (previous holders rank last). Below k valid shards it
+  fails closed and stores nothing. `recover()` reconstructs the envelope
+  from any k valid shards.
+- Transport is injected (`storeShard`/`fetchShard` callbacks); wiring shard
+  store/fetch into the peer wire protocol and `ReplicationCoordinator`
+  (which still places full replicas) is the remaining step, so this is not
+  yet a network durability guarantee. Catalog records are claims, not proof
+  of continued availability; repair discovers loss by probing.
+- `test/erasure-placement-service.test.js` proves end to end: 20 shards in
+  20 domains, catalog restart, 9 holders killed + 1 shard corrupted,
+  recovery from the remaining 10, repair of all 10 onto fresh domains with
+  byte-identical digests, plus fail-closed placement/repair and catalog
+  tamper rejection.

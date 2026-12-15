@@ -1,0 +1,202 @@
+import { createHash } from 'node:crypto';
+import { erasureEncode, erasureDecode, ERASURE_DEFAULTS } from './erasure-coding.js';
+import { planReplicas } from './replica-scheduler.js';
+
+const SHA256 = /^[a-f0-9]{64}$/;
+const MAX_ENVELOPE_BYTES = 4 * 1024 * 1024; // same bound as ReplicationCoordinator chunks
+const digest = data => createHash('sha256').update(data).digest('hex');
+
+/**
+ * Places erasure shards (default k=10/n=20) one per node and per failure
+ * domain, records the set in the replica catalog, and repairs lost/corrupt
+ * shards by reconstruction: fetch >= k surviving shards, decode, re-encode
+ * (deterministic, so a repaired shard's digest must equal the catalog's),
+ * and store each missing index on a fresh node in an unused failure domain.
+ *
+ * Transport is injected: storeShard({nodeId, failureDomain, chunkId, index,
+ * data, digest}) and fetchShard(nodeId, {chunkId, index, digest}) -> Buffer.
+ * A stored catalog record is a claim, not proof of continued availability;
+ * repair discovers loss by fetching and digest-checking every catalog shard.
+ * Callers pass ciphertext envelopes, never plaintext (any k shards decode).
+ */
+export class ErasurePlacementService {
+  constructor(options = {}) {
+    const known = ['catalog', 'storeShard', 'fetchShard', 'now'];
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown erasure placement option');
+    const { catalog, storeShard, fetchShard, now = () => Date.now() } = options;
+    if (!catalog || typeof catalog.recordErasureSet !== 'function' || typeof catalog.getErasureSet !== 'function' ||
+      typeof storeShard !== 'function' || typeof fetchShard !== 'function' || typeof now !== 'function') {
+      throw new TypeError('Invalid erasure placement configuration');
+    }
+    this.catalog = catalog; this.storeShard = storeShard; this.fetchShard = fetchShard; this.now = now;
+  }
+
+  /** Encode an envelope and place all n shards in distinct failure domains. */
+  async place(args = {}) {
+    if (!args || typeof args !== 'object' || Array.isArray(args) ||
+      Reflect.ownKeys(args).some(k => !['envelope', 'peers', 'k', 'n', 'excludedNodeIds'].includes(k))) throw new TypeError('Unknown erasure placement field');
+    const { envelope, peers, k = ERASURE_DEFAULTS.k, n = ERASURE_DEFAULTS.n, excludedNodeIds = [] } = args;
+    if (!Buffer.isBuffer(envelope) || envelope.length < 33 || envelope.length > MAX_ENVELOPE_BYTES) throw new RangeError('Invalid encrypted chunk envelope');
+    if (!Array.isArray(peers) || peers.length > 10_000 || !Array.isArray(excludedNodeIds)) throw new TypeError('Invalid erasure placement request');
+    const chunkId = digest(envelope);
+    const encoded = erasureEncode(envelope, { k, n });
+    const plan = this.#plan({ chunkId, peers, count: Math.max(n, peers.length), shardBytes: encoded.shardBytes, excludedNodeIds });
+    // Fail closed before storing anything: a partial set spread over too few
+    // domains would silently weaken the n-k loss tolerance the caller asked for.
+    if (plan.placements.length < n) {
+      return Object.freeze({ ok: false, chunkId, k, n, placed: 0, reason: 'insufficient-failure-domains',
+        availableDomains: plan.placements.length, missingShards: n - plan.placements.length });
+    }
+    const { records, failures } = await this.#storeAll(chunkId, encoded.shards, plan.placements);
+    const catalogRecord = await this.catalog.recordErasureSet({
+      chunkId, bytes: envelope.length, k, n, shardBytes: encoded.shardBytes, shards: records });
+    return Object.freeze({ ok: records.length === n, chunkId, k, n, shardBytes: encoded.shardBytes,
+      placed: records.length, failures: Object.freeze(failures),
+      failureDomains: Object.freeze(records.map(r => r.failureDomain)), catalogRecord });
+  }
+
+  /** Reconstruct the envelope from any k catalog shards that still fetch valid. */
+  async recover(chunkId) {
+    const set = await this.#set(chunkId);
+    if (!set) return Object.freeze({ ok: false, chunkId, reason: 'chunk-not-in-catalog' });
+    const { live, missing } = await this.#probe(set);
+    if (live.length < set.k) {
+      return Object.freeze({ ok: false, chunkId, reason: 'insufficient-valid-shards',
+        validShards: live.length, neededShards: set.k, missingIndexes: Object.freeze(missing) });
+    }
+    const envelope = erasureDecode(live, meta(set));
+    if (digest(envelope) !== chunkId) return Object.freeze({ ok: false, chunkId, reason: 'reconstruction-digest-mismatch' });
+    return Object.freeze({ ok: true, chunkId, envelope, validShards: live.length, missingIndexes: Object.freeze(missing) });
+  }
+
+  /**
+   * Repair every missing/corrupt shard index by reconstruction onto fresh
+   * nodes in failure domains unused by the surviving shards. Needs >= k
+   * valid survivors; below that it fails closed and stores nothing.
+   */
+  async repair(args = {}) {
+    if (!args || typeof args !== 'object' || Array.isArray(args) ||
+      Reflect.ownKeys(args).some(k => !['chunkId', 'peers'].includes(k))) throw new TypeError('Unknown erasure repair field');
+    const { chunkId, peers } = args;
+    if (!SHA256.test(chunkId ?? '') || !Array.isArray(peers) || peers.length > 10_000) throw new TypeError('Invalid erasure repair request');
+    const set = await this.#set(chunkId);
+    if (!set) return Object.freeze({ ok: false, chunkId, repaired: 0, reason: 'chunk-not-in-catalog' });
+    const { live, liveRecords, missing } = await this.#probe(set);
+    if (missing.length === 0) {
+      return Object.freeze({ ok: true, chunkId, repaired: 0, validShards: live.length, reason: 'erasure-set-complete' });
+    }
+    if (live.length < set.k) {
+      return Object.freeze({ ok: false, chunkId, repaired: 0, reason: 'insufficient-valid-shards',
+        validShards: live.length, neededShards: set.k, missingIndexes: Object.freeze(missing) });
+    }
+    const envelope = erasureDecode(live, meta(set));
+    if (digest(envelope) !== chunkId) return Object.freeze({ ok: false, chunkId, repaired: 0, reason: 'reconstruction-digest-mismatch' });
+    const encoded = erasureEncode(envelope, { k: set.k, n: set.n });
+    const usedDomains = new Set(liveRecords.map(r => r.failureDomain));
+    const candidates = peers.filter(peer => peer && !usedDomains.has(peer.failureDomain ?? peer.nodeId));
+    // Previous holders of missing shards rank last: they lost or corrupted
+    // the shard, so fresh nodes/domains are preferred, reuse is a fallback.
+    const previousHolders = new Set(set.shards.filter(r => missing.includes(r.index)).map(r => r.nodeId));
+    const fresh = candidates.filter(peer => !previousHolders.has(peer.nodeId));
+    const holders = candidates.filter(peer => previousHolders.has(peer.nodeId));
+    const planFor = pool => this.#plan({ chunkId, peers: pool, count: Math.max(missing.length, pool.length),
+      shardBytes: set.shardBytes, excludedNodeIds: liveRecords.map(r => r.nodeId) }).placements;
+    const freshPlacements = planFor(fresh);
+    const placements = [...freshPlacements, ...planFor(holders)
+      .filter(p => !freshPlacements.some(f => f.failureDomain === p.failureDomain))];
+    const plan = { placements };
+    const targets = missing.slice(0, placements.length);
+    const shards = targets.map(index => encoded.shards[index]);
+    // A rebuilt shard must be byte-identical to the one the catalog recorded.
+    for (const shard of shards) {
+      const recorded = set.shards.find(r => r.index === shard.index);
+      if (recorded && recorded.digest !== shard.digest) {
+        return Object.freeze({ ok: false, chunkId, repaired: 0, reason: 'rebuilt-shard-digest-mismatch', index: shard.index });
+      }
+    }
+    const { records, failures } = await this.#storeAll(chunkId, shards, plan.placements);
+    const merged = [...liveRecords, ...records];
+    const catalogRecord = await this.catalog.recordErasureSet({
+      chunkId, bytes: set.bytes, k: set.k, n: set.n, shardBytes: set.shardBytes, shards: merged });
+    const stillMissing = missing.filter(index => !records.some(r => r.index === index));
+    return Object.freeze({ ok: stillMissing.length === 0, chunkId, repaired: records.length,
+      validShards: live.length, missingIndexes: Object.freeze(stillMissing),
+      failures: Object.freeze(failures), catalogRecord });
+  }
+
+  async #set(chunkId) {
+    if (!SHA256.test(chunkId ?? '')) throw new TypeError('Invalid chunk id');
+    return this.catalog.getErasureSet(chunkId);
+  }
+
+  // Fetch and digest-check every catalog shard; corrupt/unreachable = missing.
+  async #probe(set) {
+    const live = [], liveRecords = [], present = new Set();
+    for (const record of set.shards) {
+      let data = null;
+      try { data = await this.fetchShard(record.nodeId, { chunkId: set.chunkId, index: record.index, digest: record.digest }); }
+      catch { data = null; }
+      if (Buffer.isBuffer(data) && data.length === set.shardBytes && digest(data) === record.digest) {
+        live.push({ index: record.index, data, digest: record.digest });
+        liveRecords.push(record); present.add(record.index);
+      }
+    }
+    const missing = Array.from({ length: set.n }, (_, i) => i).filter(i => !present.has(i));
+    return { live, liveRecords, missing };
+  }
+
+  #plan({ chunkId, peers, count, shardBytes, excludedNodeIds }) {
+    const byId = new Map();
+    for (const peer of peers) {
+      if (!peer || !SHA256.test(peer.nodeId ?? '') || byId.has(peer.nodeId)) continue;
+      byId.set(peer.nodeId, peer);
+    }
+    const nodes = [...byId.values()]
+      .filter(peer => Number.isFinite(peer.availableBytes) && peer.availableBytes >= shardBytes)
+      .map(peer => ({
+        id: peer.nodeId, online: peer.online !== false, acceptingStorage: peer.acceptingStorage !== false,
+        quarantined: peer.quarantined === true, integrityStatus: peer.integrityStatus,
+        availableBytes: peer.availableBytes,
+        resourceBudget: { enabled: peer.resourceBudget?.enabled === true },
+        failureDomain: typeof peer.failureDomain === 'string' && peer.failureDomain ? peer.failureDomain : peer.nodeId
+      }));
+    return planReplicas({ chunkId, nodes, replicaCount: count, excludedNodeIds });
+  }
+
+  // Store shards over ranked placements (distinct failure domains). Failed
+  // shards retry on further placements in later passes, so one rejecting
+  // target cannot burn the whole pool before other shards get a first try.
+  async #storeAll(chunkId, shards, placements) {
+    const records = [], failures = [];
+    let pending = [...shards], next = 0;
+    while (pending.length && next < placements.length) {
+      const retry = [];
+      for (const shard of pending) {
+        if (next >= placements.length) { retry.push(shard); continue; }
+        const { nodeId, failureDomain } = placements[next++];
+        try {
+          await this.storeShard({ nodeId, failureDomain, chunkId, index: shard.index, data: shard.data, digest: shard.digest });
+          records.push({ index: shard.index, nodeId, failureDomain, digest: shard.digest,
+            storedBytes: shard.data.length, storedAt: this.#timestamp() });
+        } catch {
+          failures.push({ index: shard.index, nodeId, reason: 'store-failed' });
+          retry.push(shard);
+        }
+      }
+      pending = retry;
+    }
+    for (const shard of pending) failures.push({ index: shard.index, nodeId: null, reason: 'no-placement-available' });
+    records.sort((a, b) => a.index - b.index);
+    return { records, failures };
+  }
+
+  #timestamp() {
+    const timestamp = this.now();
+    if (!Number.isSafeInteger(timestamp) || timestamp < 0) throw new TypeError('Invalid timestamp');
+    return timestamp;
+  }
+}
+
+const meta = set => ({ k: set.k, n: set.n, originalLength: set.bytes,
+  shardBytes: set.shardBytes, originalDigest: set.originalDigest });

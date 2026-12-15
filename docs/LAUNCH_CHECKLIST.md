@@ -44,7 +44,10 @@ lifecycle, parser fuzzing beyond the seeded mutation harness
 primitive landed (`src/erasure-coding.js`, Reed-Solomon k=10/n=20,
 `docs/ERASURE_CODING.md`): any 10 of 20 shards reconstruct a ciphertext
 envelope (E2E test loses 9 shard dirs + corrupts 1, then decrypts);
-shard placement/repair integration into replication is still pending.
+shard placement in distinct failure domains, catalog shard-set metadata,
+and repair-by-reconstruction landed (`src/erasure-placement-service.js`,
+E2E test loses 9 holders + corrupts 1, repairs all 10 onto fresh domains);
+wiring shard store/fetch into the peer wire protocol is still pending.
 Threat model: `docs/THREAT_MODEL.md`; vulnerability disclosure:
 `SECURITY.md`. Crypto uses standard libraries only (Node/OpenSSL
 Ed25519, AES-256-GCM, X25519/ML-KEM) -- no home-grown primitives.

@@ -154,13 +154,67 @@ export class ReplicaCatalog {
     });
   }
 
+
+  /** Persist erasure shard-set metadata: one shard per node AND per failure domain, enforced here. */
+  async recordErasureSet(args = {}) {
+    const fields = ['chunkId', 'bytes', 'k', 'n', 'shardBytes', 'shards'];
+    if (!exactFields(args, fields)) throw new TypeError('Invalid erasure set metadata');
+    const { chunkId, bytes, k, n, shardBytes, shards } = args;
+    this.#assertHash(chunkId);
+    if (!validErasureParams(bytes, k, n, shardBytes) || !exactArray(shards) || shards.length > n) throw new TypeError('Invalid erasure set metadata');
+    const clean = validateShardRecords(shards, n, shardBytes);
+    const timestamp = this.#timestamp();
+    return this.#mutate(state => {
+      state.erasureSets ??= {};
+      if (!state.erasureSets[chunkId] && Object.keys(state.erasureSets).length >= this.maxEntries) throw new Error('Replica catalog capacity reached');
+      const previous = state.erasureSets[chunkId];
+      if (previous && (previous.bytes !== bytes || previous.k !== k || previous.n !== n || previous.shardBytes !== shardBytes)) {
+        throw new Error('Erasure set parameters are immutable for a chunk');
+      }
+      state.erasureSets[chunkId] = {
+        chunkId, bytes, k, n, shardBytes, originalDigest: chunkId, shards: clean,
+        createdAt: previous?.createdAt ?? timestamp, updatedAt: timestamp,
+        status: clean.length >= n ? 'erasure-confirmed' : 'under-placed'
+      };
+      return structuredClone(state.erasureSets[chunkId]);
+    });
+  }
+
+  async getErasureSet(chunkId) {
+    this.#assertHash(chunkId);
+    const state = await this.#read();
+    const item = state.erasureSets?.[chunkId];
+    return item ? structuredClone(item) : null;
+  }
+
+  async listErasureSets(options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options) ||
+        Reflect.ownKeys(options).some(k => k !== 'limit')) throw new TypeError('Unknown erasure set list option');
+    const { limit = 1000 } = options;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000) throw new RangeError('Invalid catalog list limit');
+    const state = await this.#read();
+    return Object.values(state.erasureSets ?? {}).slice(0, limit).map(item => structuredClone(item));
+  }
+
   async #read() {
     let st;
     try { st = await lstat(this.file); } catch (e) { throw e; }
     if (!st.isFile() || st.isSymbolicLink() || st.size > this.maxFileBytes) throw new Error('Invalid or oversized replica catalog file');
     const text = (await readBoundedFile(this.file, this.maxFileBytes)).toString('utf8');
     let state; try { state = JSON.parse(text); } catch { throw new Error('Replica catalog is corrupt; refusing to overwrite it'); }
-    if (!exactFields(state, ['version', 'entries']) || state.version !== VERSION || !state.entries || typeof state.entries !== 'object' || Array.isArray(state.entries)) throw new Error('Unsupported or invalid replica catalog schema');
+    if (!(exactFields(state, ['version', 'entries']) || exactFields(state, ['version', 'entries', 'erasureSets'])) || state.version !== VERSION || !state.entries || typeof state.entries !== 'object' || Array.isArray(state.entries) ||
+        (state.erasureSets !== undefined && (!state.erasureSets || typeof state.erasureSets !== 'object' || Array.isArray(state.erasureSets)))) throw new Error('Unsupported or invalid replica catalog schema');
+    const erasureSets = Object.entries(state.erasureSets ?? {});
+    if (erasureSets.length > this.maxEntries) throw new Error('Replica catalog exceeds configured entry limit');
+    for (const [id, item] of erasureSets) {
+      if (!HASH.test(id) || !exactFields(item, ['chunkId', 'bytes', 'k', 'n', 'shardBytes', 'originalDigest', 'shards', 'createdAt', 'updatedAt', 'status']) ||
+          item.chunkId !== id || item.originalDigest !== id || !validErasureParams(item.bytes, item.k, item.n, item.shardBytes) ||
+          !Array.isArray(item.shards) || item.shards.length > item.n ||
+          !Number.isSafeInteger(item.createdAt) || item.createdAt < 0 || !Number.isSafeInteger(item.updatedAt) || item.updatedAt < 0 ||
+          item.status !== (item.shards.length >= item.n ? 'erasure-confirmed' : 'under-placed')) throw new Error('Replica catalog erasure set validation failed');
+      try { validateShardRecords(item.shards, item.n, item.shardBytes); }
+      catch { throw new Error('Replica catalog erasure set validation failed'); }
+    }
     const entries = Object.entries(state.entries);
     if (entries.length > this.maxEntries) throw new Error('Replica catalog exceeds configured entry limit');
     for (const [id, item] of entries) {
@@ -191,7 +245,8 @@ export class ReplicaCatalog {
   #mutate(fn) {
     const operation = this.queue.then(() => this.#withLock(async () => {
       let state;
-      try { state = await this.#read(); } catch (e) { if (e.code !== 'ENOENT') throw e; state = { version: VERSION, entries: {} }; }
+      try { state = await this.#read(); } catch (e) { if (e.code !== 'ENOENT') throw e; state = { version: VERSION, entries: {}, erasureSets: {} }; }
+      state.erasureSets ??= {};
       const result = fn(state);
       await this.#write(state);
       return result;
@@ -250,6 +305,33 @@ export class ReplicaCatalog {
     if (!Number.isSafeInteger(timestamp) || timestamp < 0) throw new TypeError('Invalid catalog timestamp');
     return timestamp;
   }
+}
+
+
+const DOMAIN = /^[^\u0000-\u001f\u007f]{1,256}$/;
+function validErasureParams(bytes, k, n, shardBytes) {
+  return Number.isSafeInteger(bytes) && bytes >= 33 && bytes <= 64 * 1024 * 1024 &&
+    Number.isSafeInteger(k) && Number.isSafeInteger(n) && k >= 1 && n > k && n <= 64 &&
+    shardBytes === Math.max(1, Math.ceil(bytes / k));
+}
+// One shard per index, node, and failure domain: a single domain loss can
+// then destroy at most one shard of the set. Returns cleaned, index-sorted records.
+function validateShardRecords(shards, n, shardBytes) {
+  const indexes = new Set(), nodes = new Set(), domains = new Set(), clean = [];
+  for (const shard of shards) {
+    if (!exactFields(shard, ['index', 'nodeId', 'failureDomain', 'digest', 'storedBytes', 'storedAt']) ||
+        !Number.isSafeInteger(shard.index) || shard.index < 0 || shard.index >= n ||
+        !NODE.test(shard.nodeId ?? '') || typeof shard.failureDomain !== 'string' || !DOMAIN.test(shard.failureDomain) ||
+        !HASH.test(shard.digest ?? '') || shard.storedBytes !== shardBytes ||
+        !Number.isSafeInteger(shard.storedAt) || shard.storedAt < 0 ||
+        indexes.has(shard.index) || nodes.has(shard.nodeId) || domains.has(shard.failureDomain)) {
+      throw new TypeError('Invalid erasure shard record');
+    }
+    indexes.add(shard.index); nodes.add(shard.nodeId); domains.add(shard.failureDomain);
+    clean.push({ index: shard.index, nodeId: shard.nodeId, failureDomain: shard.failureDomain,
+      digest: shard.digest, storedBytes: shard.storedBytes, storedAt: shard.storedAt });
+  }
+  return clean.sort((a, b) => a.index - b.index);
 }
 
 export function catalogDigest(value) { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
