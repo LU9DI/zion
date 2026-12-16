@@ -489,6 +489,22 @@ export function createRelayEndpoint(options = {}) {
       { toNodeId: payload.toNodeId, maxEnvelopeBytes, now: now() });
     if (!v.ok) return refuse(v.reason);
     if (v.fromNodeId !== nodeId) return refuse('sender-mismatch');
+    // Stale recipient key: the destination restarted/re-registered
+    // with a fresh E2E keypair while the sender still holds the old
+    // advertisement in its 30 s cache. Forwarding would report ok
+    // and the destination would silently drop the unopenable seal,
+    // so refuse before replay/budget charging and let the sender
+    // invalidate its cache and retry once with the current key. The
+    // relay compares only key ids; it still cannot forge a key.
+    if (v.encrypted) {
+      const current = dest.e2eKey
+        ? verifyRelayE2EKey(dest.e2eKey,
+            { nodeId: payload.toNodeId, now: now() }) : null;
+      if (!current?.ok) return refuse('e2e-key-unavailable');
+      if (v.sealed.recipientKeyId !== current.recipientKeyId) {
+        return refuse('recipient-key-stale');
+      }
+    }
     if (serverReplay.has(payload.envelope)) return refuse('replay');
     // Sender + destination + global fixed-window budgets, all checked
     // before replay-accept and charged together on the forward attempt.
@@ -697,6 +713,22 @@ export function createRelayEndpoint(options = {}) {
         return { key };
       },
       async send(toNodeId, payload,
+          { timeoutMs: sendTimeout = timeoutMs, encrypt = true } = {}) {
+        const first = await this.sendOnceAttempt(toNodeId, payload,
+          { timeoutMs: sendTimeout, encrypt });
+        if (encrypt && !first.ok &&
+            first.reason === 'recipient-key-stale') {
+          // Destination re-registered with a fresh keypair: drop the
+          // cached advertisement and retry exactly once, resealed to
+          // the current verified key. A relay lying about staleness
+          // costs one bounded key query, never a plaintext downgrade.
+          keyCache.delete(toNodeId);
+          return this.sendOnceAttempt(toNodeId, payload,
+            { timeoutMs: sendTimeout, encrypt });
+        }
+        return first;
+      },
+      async sendOnceAttempt(toNodeId, payload,
           { timeoutMs: sendTimeout = timeoutMs, encrypt = true } = {}) {
         boundedInt(sendTimeout, 'timeoutMs', 100, 30_000);
         if (session.closed || socket.destroyed) {

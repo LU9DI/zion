@@ -14,7 +14,8 @@ import { createNodeIdentity } from '../src/peer-security.js';
 import { createPeerAnnouncement } from '../src/peer-discovery.js';
 import { createIntegrityManifestCore } from '../src/integrity-guard.js';
 import { planRig } from '../src/rig-plan.js';
-import { validateRigConfig, loadRigNode, createHealthServer }
+import { validateRigConfig, loadRigNode, createHealthServer,
+  listenHealthServer }
   from '../src/rig-node.js';
 import { runRigBench } from '../src/rig-bench.js';
 import { ephemeralMaterial, testnet3Genesis, PUBLIC_HOSTS, NAMES }
@@ -62,6 +63,30 @@ test('planRig refuses <3 nodes, shared subnet, private host, mismatch', () => {
     genesis, nodes: priv.nodes, releaseVersion: 'x' }), /public IP/);
   const bad = nodes.map((n, i) => i ? n : { ...n, port: n.port + 1 });
   assert.throws(() => plan(bad), /does not match/);
+  // Hostname (DNS rebinding surface) and special-purpose addresses,
+  // including IPv4-mapped loopback in hex form, are not public hosts.
+  for (const host of ['::ffff:7f00:1', '::ffff:127.0.0.1', '100::1',
+    '2001:2::1', '2001:20::1', '64:ff9b::a9fe:a9fe', '5f00::1',
+    '192.88.99.1', '169.254.1.1']) {
+    const special = rigInputs([host, '91.198.5.11', '185.60.216.11']);
+    assert.throws(() => planRig({ operatorIdentity: special.operator,
+      genesis, nodes: special.nodes, releaseVersion: 'x' }),
+      /public IP/, host);
+  }
+  const named = rigInputs();
+  named.nodes[0] = { ...named.nodes[0], host: 'node-a.example.com' };
+  assert.throws(() => planRig({ operatorIdentity: named.operator,
+    genesis, nodes: named.nodes, releaseVersion: 'x' }), /public IP/);
+  // Announcement expiring before the manifest TTL is refused: seeds
+  // must not die inside a still-valid signed bootstrap manifest.
+  const short = rigInputs();
+  short.nodes[0] = { ...short.nodes[0], announcement:
+    createPeerAnnouncement({ identity: short.identities[0],
+      host: short.nodes[0].host, port: short.nodes[0].port,
+      ttlMs: 60_000 }) };
+  assert.throws(() => planRig({ operatorIdentity: short.operator,
+    genesis, nodes: short.nodes, releaseVersion: 'x' }),
+    /expires before the manifest/);
 });
 
 test('validateRigConfig: closed schema, no inline secrets, pins required', () => {
@@ -122,7 +147,8 @@ test('loadRigNode from files validates profile; health serves loopback',
     assert.ok(!JSON.stringify(snap).includes('PRIVATE KEY'));
 
     const health = createHealthServer({ snapshot: rig.snapshot });
-    await new Promise(res => health.listen(0, '127.0.0.1', res));
+    const bound = await listenHealthServer(health, 0);
+    assert.equal(bound.address, '127.0.0.1'); // loopback bind, proven
     t.after(() => health.close());
     const base = `http://127.0.0.1:${health.address().port}`;
     assert.equal((await fetch(`${base}/healthz`)).status, 200);

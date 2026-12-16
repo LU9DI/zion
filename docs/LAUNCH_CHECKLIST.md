@@ -165,6 +165,22 @@ and fixed two official-mode breaks (dial before genesis handshake
 authentication; relay frames refused by the official validator).
 Loopback/simulated NAT only -- no public deployment, CA, host, or
 operator is defined; those remain owner decisions below.
+Alpha preparation (`docs/alpha-operator-pack.md`, `npm run
+alpha:stress`): Sybil/eclipse shapes measured on the real PeerBook
+(caps accept 4 same-/24 and 32 one-introducer of 200, a fully
+distributed Sybil accepts 200/200 under caps alone, and 0/200 with
+the trust-manifest allowlist as authorizer), NAT direct-to-relay
+fallback with no hole punching attempted, node/relay SIGKILL churn
+with reconnection measured, an operator kill-switch manifest
+(trusted=[operator], relay empty, all peers revoked, hot-applied;
+construction with it fails closed), availability/authentication
+metrics, and a fail-closed 3-host operator-pack preflight (distinct
+subnets/providers/regions, one relay host, sequence plan, metric
+gates). Churn exposed and fixed a stale relay E2E key cache that
+silently dropped messages after a recipient restart
+(`recipient-key-stale` refusal + one resealed retry). Still no
+public deployment, CA, host, or operator; those remain owner
+decisions below.
 Threat model: `docs/THREAT_MODEL.md`; vulnerability disclosure:
 `SECURITY.md`. Crypto uses standard libraries only (Node/OpenSSL
 Ed25519, AES-256-GCM, X25519/ML-KEM) -- no home-grown primitives.

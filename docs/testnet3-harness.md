@@ -4,9 +4,13 @@ Measurable milestone toward a closed alpha on 3 VPS + 2 NAT clients,
 without deploying anything: `npm run testnet3` validates the
 fail-closed public-network profile for 3 nodes and then runs those 3
 nodes plus 2 NAT clients as 5 separate local processes, measuring
-join, handshake, direct delivery, relay delivery, NAT behavior,
-revocation, stranger refusal, an accelerated 72-epoch soak, and
-correlated provider-failure (rho) / eclipse stress. Exit code is
+join, handshake, direct delivery, relay delivery, NAT behavior and
+relay fallback, node/relay churn (SIGKILL + restart), Sybil/eclipse
+pressure, the operator kill-switch, availability/reconnection/
+authentication metrics, revocation, stranger refusal, an
+accelerated 72-epoch soak, and correlated provider-failure (rho)
+stress. See `docs/alpha-operator-pack.md` for the 3-host pack these
+numbers gate. Exit code is
 non-zero if any gate fails; the report is JSON.
 
 ```sh
@@ -47,6 +51,14 @@ node scripts/testnet3.mjs --handshake-rounds=2 --soak-epochs=3
   failed provider holds at most half the seed set and cannot eclipse
   a node; isolation needs both seed providers down.
 
+Churn also exposed a relay bug, now fixed: a sender caching the
+recipient's E2E advertisement (30 s) sealed to the dead session key
+after the recipient restarted; the relay reported success and the
+message was silently dropped. The relay now refuses
+`recipient-key-stale` before replay/budget charging and the sender
+invalidates its cache and retries once resealed to the current
+verified key (`test/alpha-stress.test.js`).
+
 ## Gaps this harness exposed and fixed
 
 Running the public profile live for the first time found two
@@ -62,7 +74,7 @@ official-mode breaks that construction-only tests could not see:
    serve. Closed shape-only schemas were added; signature,
    admission, replay and budget checks remain in `peer-relay.js`.
 
-## Measured run (2026-12-16, this repo, loopback, 1 KiB payloads)
+## Measured run (2026-12-16, this repo, loopback, 1 KiB payloads; latencies are load-sensitive on one host)
 
 | Metric | Result |
 |---|---|
@@ -73,8 +85,14 @@ official-mode breaks that construction-only tests could not see:
 | Relay a→c via b | 30/30 received, 30/30 encrypted, median 4 ms |
 | NAT clients | join 2/2, outbound dial 4/4, inbound direct 0/2, relay d→e 30/30 encrypted |
 | Soak 72 epochs | dial 72/72, direct 144, relay 72, wall 28.0 s (≈9,271× acceleration) |
-| Stranger (valid cert, untrusted+revoked) | admitted 0/1 |
+| Stranger (valid cert, untrusted+revoked) | admitted 0/3 |
 | Revocation of node-c | post-revoke dials 0/3, trust-manifest seq 2 validated |
+| NAT fallback chain | direct 0/2, decision relay-fallback (no hole punch attempted), relay 35/35 encrypted |
+| Churn node-c SIGKILL+restart | dead dial 0/1, rejoin ok, redial 2/2, relay recovered, reconnect 701 ms |
+| Churn relay SIGKILL+restart | direct during relay loss 2/2, re-registrations 2/2, relay recovered, reconnect 835 ms |
+| Sybil flood 200 (2 honest seeds first) | same-/24: 4 accepted; 1 introducer: 32; distributed caps-only: 200; distributed + allowlist: 0, honest retained 2/2 in all shapes |
+| Kill-switch (trusted=[operator], relay=[], all revoked, seq 3) | hot-applied, relay registration refused, construction with it refused, live post-kill dials 0/2; empty-trusted manifest refused at creation |
+| Availability / auth | 110/110 non-chaos dials (1.0), reconnect median 768 ms p95 835 ms, auth 30 successes + 3 refusals, 0 unaccounted |
 
 Rho stress (down prob. 0.1/provider/epoch, 20,000 trials):
 
