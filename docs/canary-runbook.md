@@ -65,7 +65,9 @@ any policy other than relay-first.
   shutdown/repair are pre-authorized host service-manager actions,
   receipts/probes/gates are the unattended part.
 - H72: `--drill h72-killswitch` last; collect logs/metrics with run ID,
-  destroy hosts, evaluate: `--evaluate metrics.json` (exit 1 = fail).
+  destroy hosts, evaluate: `--evaluate metrics.json` (exit 1 = fail;
+  metrics must include h24/h48RepairMs + receiptsChainValid/Count
+  from `--verify-receipts`).
 
 ## Gates (fail-closed, `evaluateCanaryGates`)
 
