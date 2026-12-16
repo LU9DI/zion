@@ -236,12 +236,20 @@ function openRelayPayload(identity, keypair, verified) {
  * ({fromNodeId, payload, relayNodeId, encrypted, suite}), requireE2E
  * (refuse plaintext deliveries; default false), and server limits:
  * maxRegistrations, leaseMs, maxEnvelopeBytes,
- * maxMessagesPerMinute / maxBytesPerMinute (per registered sender).
+ * maxMessagesPerMinute / maxBytesPerMinute (per registered sender),
+ * maxInbound{Messages,Bytes}PerMinute (per destination, default 4x
+ * sender) and maxGlobal{Messages,Bytes}PerMinute (whole relay,
+ * default 16x sender): many in-budget senders cannot flood one
+ * destination or the relay's aggregate egress. Budgets survive
+ * re-registration/reconnect/lease expiry inside their minute window
+ * (bounded map, pruned on registration).
  */
 export function createRelayEndpoint(options = {}) {
   const known = ['identity', 'sendFrame', 'serve', 'onRelayMessage',
     'requireE2E', 'maxRegistrations', 'leaseMs', 'maxEnvelopeBytes',
-    'maxMessagesPerMinute', 'maxBytesPerMinute', 'now'];
+    'maxMessagesPerMinute', 'maxBytesPerMinute',
+    'maxInboundMessagesPerMinute', 'maxInboundBytesPerMinute',
+    'maxGlobalMessagesPerMinute', 'maxGlobalBytesPerMinute', 'now'];
   if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) {
     throw new TypeError('Unknown relay endpoint option');
@@ -263,14 +271,44 @@ export function createRelayEndpoint(options = {}) {
     'maxMessagesPerMinute', 1, 100_000);
   const maxBytesPerMinute = boundedInt(options.maxBytesPerMinute ?? 16 * 1024 * 1024,
     'maxBytesPerMinute', 1024, 1024 * 1024 * 1024);
+  const maxInboundMessages = boundedInt(
+    options.maxInboundMessagesPerMinute ?? Math.min(4 * maxMessagesPerMinute, 1_000_000),
+    'maxInboundMessagesPerMinute', 1, 1_000_000);
+  const maxInboundBytes = boundedInt(
+    options.maxInboundBytesPerMinute ?? Math.min(4 * maxBytesPerMinute, 16 * 1024 ** 3),
+    'maxInboundBytesPerMinute', 1024, 16 * 1024 ** 3);
+  const maxGlobalMessages = boundedInt(
+    options.maxGlobalMessagesPerMinute ?? Math.min(16 * maxMessagesPerMinute, 1_000_000),
+    'maxGlobalMessagesPerMinute', 1, 1_000_000);
+  const maxGlobalBytes = boundedInt(
+    options.maxGlobalBytesPerMinute ?? Math.min(16 * maxBytesPerMinute, 16 * 1024 ** 3),
+    'maxGlobalBytesPerMinute', 1024, 16 * 1024 ** 3);
+  // Per-identity minute budgets, retained past socket close / lease
+  // expiry / re-registration so reconnecting cannot reset them.
+  const budgets = new Map(); // nodeId -> {out, key, inbound} counters
+  const maxBudgets = Math.max(512, maxRegistrations * 8);
+  const globalBudget = { start: 0, count: 0, bytes: 0 };
+  const counter = () => ({ start: 0, count: 0, bytes: 0 });
+  const roll = c => {
+    if (now() - c.start >= 60_000) { c.start = now(); c.count = 0; c.bytes = 0; }
+    return c;
+  };
+  const over = (c, maxCount, maxBytes, bytes) =>
+    roll(c).count + 1 > maxCount || c.bytes + bytes > maxBytes;
+  const pruneBudgets = () => {
+    for (const [id, b] of budgets) {
+      if (!registry.has(id) && [b.out, b.key, b.inbound]
+          .every(c => now() - c.start >= 60_000)) budgets.delete(id);
+    }
+  };
 
-  const registry = new Map(); // nodeId -> {socket, expiresAt, windowStart, count, bytes}
+  const registry = new Map(); // nodeId -> {socket, e2eKey, expiresAt, budget}
   const sessions = new Set(); // client sessions this node holds
   const pending = new Map(); // requestId -> {resolve, socket, expectedNodeId, timer}
   const serverReplay = new ReplayGuard();
   const clientReplay = new ReplayGuard();
   const stats = { registered: 0, forwarded: 0, delivered: 0, refused: 0,
-    keyQueries: 0, encryptedDelivered: 0 };
+    keyQueries: 0, encryptedDelivered: 0, rateLimited: 0 };
   // Recipient session keys by recipientKeyId, kept until advertisement
   // expiry so a sender with a just-rotated cached key still delivers;
   // pruned on use, never persisted.
@@ -311,9 +349,12 @@ export function createRelayEndpoint(options = {}) {
     };
     if (!REQUEST_ID.test(payload.requestId ?? '')) return;
     if (nodeId === identity.nodeId) { stats.refused++; return reply(false, { reason: 'self-registration' }); }
-    pruneRegistry();
+    pruneRegistry(); pruneBudgets();
     const existing = registry.get(nodeId);
     if (!existing && registry.size >= maxRegistrations) {
+      stats.refused++; return reply(false, { reason: 'relay-full' });
+    }
+    if (!budgets.has(nodeId) && budgets.size >= maxBudgets) {
       stats.refused++; return reply(false, { reason: 'relay-full' });
     }
     // Optional signed E2E key advertisement: verified here so a bad
@@ -327,9 +368,10 @@ export function createRelayEndpoint(options = {}) {
     }
     // Newest socket for an identity wins (same key proved by the outer
     // signed frame); the displaced socket simply stops receiving.
+    if (!budgets.has(nodeId)) budgets.set(nodeId,
+      { out: counter(), key: counter(), inbound: counter() });
     const entry = { socket, e2eKey, expiresAt: now() + leaseMs,
-      windowStart: existing?.windowStart ?? now(),
-      count: existing?.count ?? 0, bytes: existing?.bytes ?? 0 };
+      budget: budgets.get(nodeId) };
     registry.set(nodeId, entry);
     socket.once('close', () => {
       if (registry.get(nodeId)?.socket === socket) registry.delete(nodeId);
@@ -358,14 +400,17 @@ export function createRelayEndpoint(options = {}) {
     if (!v.ok) return refuse(v.reason);
     if (v.fromNodeId !== nodeId) return refuse('sender-mismatch');
     if (serverReplay.has(payload.envelope)) return refuse('replay');
-    // Per-sender fixed-window bandwidth budget, charged before forward.
-    if (now() - sender.windowStart >= 60_000) {
-      sender.windowStart = now(); sender.count = 0; sender.bytes = 0;
+    // Sender + destination + global fixed-window budgets, all checked
+    // before replay-accept and charged together on the forward attempt.
+    if (over(sender.budget.out, maxMessagesPerMinute, maxBytesPerMinute, v.bytes) ||
+        over(dest.budget.inbound, maxInboundMessages, maxInboundBytes, v.bytes) ||
+        over(globalBudget, maxGlobalMessages, maxGlobalBytes, v.bytes)) {
+      stats.rateLimited++; return refuse('rate-limited');
     }
-    if (sender.count + 1 > maxMessagesPerMinute ||
-        sender.bytes + v.bytes > maxBytesPerMinute) return refuse('rate-limited');
     if (!serverReplay.accept(payload.envelope, now())) return refuse('replay');
-    sender.count++; sender.bytes += v.bytes;
+    for (const c of [sender.budget.out, dest.budget.inbound, globalBudget]) {
+      c.count++; c.bytes += v.bytes;
+    }
     try {
       sendFrame(dest.socket, { type: 'RELAY_DELIVER', envelope: payload.envelope });
     } catch { return refuse('destination-unreachable'); }
@@ -385,13 +430,11 @@ export function createRelayEndpoint(options = {}) {
     }
     // Own bounded budget (same cap, separate counter): key lookup must
     // not be a free enumeration channel, nor eat the send budget.
-    if (now() - (sender.keyWindowStart ?? 0) >= 60_000) {
-      sender.keyWindowStart = now(); sender.keyCount = 0;
+    if (over(sender.budget.key, maxMessagesPerMinute, Infinity, 0)) {
+      stats.refused++; stats.rateLimited++;
+      return reply(false, { reason: 'rate-limited' });
     }
-    if ((sender.keyCount ?? 0) + 1 > maxMessagesPerMinute) {
-      stats.refused++; return reply(false, { reason: 'rate-limited' });
-    }
-    sender.keyCount++; stats.keyQueries++;
+    sender.budget.key.count++; stats.keyQueries++;
     const dest = NODE_ID.test(payload.toNodeId ?? '') ? live(payload.toNodeId) : null;
     if (!dest) return reply(false, { reason: 'not-registered' });
     if (!dest.e2eKey) return reply(false, { reason: 'e2e-key-unavailable' });
