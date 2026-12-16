@@ -1,6 +1,11 @@
 const HASH = /^[a-f0-9]{64}$/;
 const DEFAULT_MAX_PROVIDERS = 32;
 const DEFAULT_TIMEOUT_MS = 8_000;
+// Untrusted answer streams get a work budget, not just a result cap and
+// a wall-clock timeout: at most this many entries scanned per wanted
+// provider, and this many multiaddrs examined per provider.
+const SCAN_PER_PROVIDER = 16;
+const MAX_MULTIADDRS_SCANNED = 64;
 
 function exactOptions(options, known, label) {
   if (!options || typeof options !== 'object' || Array.isArray(options) ||
@@ -103,17 +108,37 @@ export class DhtProviderDiscovery {
     let iterator;
     return runWithTimeout(async signal => {
       iterator = this.routing.findChunkProviders(chunkId, { signal })[Symbol.asyncIterator]();
-      while (found.size < this.maxProviders) {
-        const result = await iterator.next();
-        if (result.done) break;
-        const provider = result.value;
-        const peerId = provider?.id?.toString?.() ?? provider?.peerId;
-        if (typeof peerId !== 'string' || peerId.length < 1 || peerId.length > 256 || /[\r\n\0]/.test(peerId)) continue;
-        if (!found.has(peerId)) {
-          const multiaddrs = Array.isArray(provider.multiaddrs)
-            ? [...new Set(provider.multiaddrs.map(addr => typeof addr?.toString === 'function' ? addr.toString() : '').filter(addr => addr.length > 0 && addr.length <= 512 && !/[\r\n\0]/.test(addr)))].slice(0, 16)
-            : [];
-          found.set(peerId, Object.freeze({ peerId, multiaddrs: Object.freeze(multiaddrs) }));
+      const maxScanned = this.maxProviders * SCAN_PER_PROVIDER;
+      let scanned = 0;
+      let exhausted = false;
+      try {
+        while (found.size < this.maxProviders && scanned < maxScanned) {
+          const result = await iterator.next();
+          if (result.done) { exhausted = true; break; }
+          scanned += 1;
+          const provider = result.value;
+          let peerId;
+          try { peerId = provider?.id?.toString?.() ?? provider?.peerId; } catch { continue; }
+          if (typeof peerId !== 'string' || peerId.length < 1 || peerId.length > 256 || /[\r\n\0]/.test(peerId)) continue;
+          if (!found.has(peerId)) {
+            const multiaddrs = [];
+            if (Array.isArray(provider.multiaddrs)) {
+              for (const addr of provider.multiaddrs.slice(0, MAX_MULTIADDRS_SCANNED)) {
+                let text;
+                try { text = typeof addr?.toString === 'function' ? addr.toString() : ''; } catch { continue; }
+                if (typeof text === 'string' && text.length > 0 && text.length <= 512 &&
+                    !/[\r\n\0]/.test(text) && !multiaddrs.includes(text)) {
+                  multiaddrs.push(text);
+                  if (multiaddrs.length >= 16) break;
+                }
+              }
+            }
+            found.set(peerId, Object.freeze({ peerId, multiaddrs: Object.freeze(multiaddrs) }));
+          }
+        }
+      } finally {
+        if (!exhausted) {
+          try { await iterator.return?.(); } catch { /* cleanup is best-effort */ }
         }
       }
       return Object.freeze([...found.values()]);
