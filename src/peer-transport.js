@@ -77,8 +77,15 @@ export class PeerTransport {
     // source subnet (/24 v4, /64 v6). Per-peer/per-socket tiers reset when
     // an attacker rotates identities or sockets from one subnet; this tier
     // does not. The public-network profile forces it on.
-    subnetRateLimiter = null, transferScheduler = null,
-    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, requireTlsIdentityBinding = false, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null, authorizePeer = null, revokedNodeIds = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'subnetRateLimiter', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'requireTlsIdentityBinding', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt', 'authorizePeer', 'revokedNodeIds'], 'peer transport');
+    subnetRateLimiter = null,
+    // Pre-handshake subnet cap (opt-in, default off): max inbound
+    // sockets per /24|/64 that have not yet authenticated (pending TLS
+    // handshake or no verified frame/handshake ACK). The frame-tier
+    // subnet limiter only runs after TLS+frame arrival, so without
+    // this one subnet can fill maxConnections with stalled handshakes
+    // and starve honest peers (eclipse/DoS). Public profile forces it.
+    maxUnauthenticatedPerSubnet = null, transferScheduler = null,
+    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, requireTlsIdentityBinding = false, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null, authorizePeer = null, revokedNodeIds = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'subnetRateLimiter', 'maxUnauthenticatedPerSubnet', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'requireTlsIdentityBinding', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt', 'authorizePeer', 'revokedNodeIds'], 'peer transport');
     if (!identity?.privateKey || typeof identity.nodeId !== 'string') throw new TypeError('A node identity is required');
     if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid bind address');
     if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 256) throw new RangeError('Invalid transport limits');
@@ -89,6 +96,13 @@ export class PeerTransport {
     if (subnetRateLimiter !== null && typeof subnetRateLimiter?.allow !== 'function') {
       throw new TypeError('subnetRateLimiter must be null or a rate limiter with allow()');
     }
+    if (maxUnauthenticatedPerSubnet !== null &&
+        (!Number.isSafeInteger(maxUnauthenticatedPerSubnet) ||
+         maxUnauthenticatedPerSubnet < 1 ||
+         maxUnauthenticatedPerSubnet > maxConnections)) {
+      throw new RangeError('maxUnauthenticatedPerSubnet must be null or an integer in [1, maxConnections]');
+    }
+    this.maxUnauthenticatedPerSubnet = maxUnauthenticatedPerSubnet;
     // Opt-in peer authorizer + tombstones (default off; docs/peer-transport-authorizer.md):
     // authorizePeer(nodeId) synchronous exact-true fail-closed; revokedNodeIds
     // (array snapshot or live Set) wins over authorizer/allowlist/controller.
@@ -261,6 +275,7 @@ export class PeerTransport {
             socket.destroy();
             return;
           }
+          if (!this.#preAuthSubnetAdmit(socket)) { socket.destroy(); return; }
           this.pendingInboundTlsSockets.add(socket);
         }
       });
@@ -466,12 +481,44 @@ export class PeerTransport {
     // can temporarily exceed the configured total connection budget.
     if (this.connections.size + this.pendingConnections >= this.maxConnections) { socket.destroy(); return; }
     if (this.#tlsPeerRevoked(socket)) { socket.destroy(); return; }
-    this.#attach(socket);
+    // Re-check at accept: the pending-TLS slot was released on
+    // secureConnection, so counting only there would leave a gap.
+    if (!this.#preAuthSubnetAdmit(socket)) { socket.destroy(); return; }
+    this.#attach(socket, true);
   }
 
-  #attach(socket) {
+  // Count inbound sockets from this subnet that have not yet
+  // authenticated: pending TLS handshakes plus attached sessions with
+  // no verified identity (legacy) / no handshake ACK (genesis).
+  // Outbound dials we initiated never count. Unidentifiable source
+  // fails closed when the cap is on.
+  #preAuthSubnetAdmit(socket) {
+    if (this.maxUnauthenticatedPerSubnet === null) return true;
+    const key = subnetRateLimitKey(socket.remoteAddress);
+    if (!key) return false;
+    let count = 0;
+    for (const pending of this.pendingInboundTlsSockets) {
+      // Exclude this connection's own raw socket (matched by endpoint;
+      // the TLS socket object may differ) or cap=1 would self-reject.
+      if (pending !== socket &&
+          !(pending.remoteAddress === socket.remoteAddress &&
+            pending.remotePort === socket.remotePort) &&
+          subnetRateLimitKey(pending.remoteAddress) === key) count++;
+    }
+    for (const conn of this.connections) {
+      const session = conn.__zionSession;
+      const preAuth = session?.inbound &&
+        !(this.genesis ? session.authenticated : session.peerNodeId);
+      if (preAuth && subnetRateLimitKey(conn.remoteAddress) === key) {
+        count++;
+      }
+    }
+    return count < this.maxUnauthenticatedPerSubnet;
+  }
+
+  #attach(socket, inbound = false) {
     this.connections.add(socket);
-    const session = { id: randomBytes(16).toString('hex'), localNonce: randomBytes(32).toString('hex'), remoteNonce: null, authenticated: !this.genesis, authWaiters: [] };
+    const session = { id: randomBytes(16).toString('hex'), localNonce: randomBytes(32).toString('hex'), remoteNonce: null, authenticated: !this.genesis, authWaiters: [], inbound };
     if (this.tlsOptions) session.tlsFingerprint = peerCertificateFingerprint(socket);
     socket.__zionSession = session;
     socket.setTimeout(15_000, () => socket.destroy());

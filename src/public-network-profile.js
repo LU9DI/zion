@@ -32,6 +32,7 @@ const KNOWN = ['identity', 'host', 'port', 'protocolGenesis',
   'bootstrapManifest', 'pinnedOperatorNodeId', 'allowRelay',
   'allowPeerDiscovery', 'networkMode', 'requireTlsIdentityBinding',
   'onMessage', 'maxConnections', 'now', 'subnetRateLimiter',
+  'maxUnauthenticatedPerSubnet',
   'bootstrapMinSequence'];
 const fail = msg => { throw new TypeError(`public-network profile: ${msg}`); };
 
@@ -79,6 +80,7 @@ export function validatePublicNetworkProfile(options = {}) {
     tlsOptions, trustManifest, trustMinSequence, bootstrapManifest,
     pinnedOperatorNodeId, allowRelay = false, allowPeerDiscovery = false,
     networkMode, requireTlsIdentityBinding, now, subnetRateLimiter,
+    maxUnauthenticatedPerSubnet = 8,
     bootstrapMinSequence } = options;
   if (networkMode !== undefined && networkMode !== 'official') {
     fail('networkMode downgrade refused: public network is official-only');
@@ -147,6 +149,15 @@ export function validatePublicNetworkProfile(options = {}) {
       typeof subnetRateLimiter?.allow !== 'function') {
     fail('subnetRateLimiter downgrade refused: subnet rate limit is mandatory');
   }
+  // Pre-handshake cap is forced too: the frame-tier limiter cannot
+  // stop stalled TLS handshakes from one subnet filling every
+  // connection slot before any frame arrives.
+  if (!Number.isSafeInteger(maxUnauthenticatedPerSubnet) ||
+      maxUnauthenticatedPerSubnet < 1 ||
+      maxUnauthenticatedPerSubnet > 1024) {
+    fail('maxUnauthenticatedPerSubnet downgrade refused: ' +
+      'pre-handshake subnet cap is mandatory (1..1024)');
+  }
   const assessed = tlsMaterial(tlsOptions, identity, nowMs);
   if (revokedFingerprints.includes(normalizeTlsFingerprint(assessed.fingerprint256))) {
     fail('own TLS certificate is revoked in the trust manifest');
@@ -201,6 +212,7 @@ export function validatePublicNetworkProfile(options = {}) {
     revokedNodeIds: revoked, tlsRevokedFingerprints: revokedFingerprints,
     trustSequence: trust.sequence, trustExpiresAt: trust.expiresAt,
     subnetRateLimit: subnetRateLimiter ? 'operator-supplied' : 'forced-default',
+    maxUnauthenticatedPerSubnet,
     tlsFingerprint256: assessed.fingerprint256,
     tlsStatus: assessed.status,
   });
@@ -260,6 +272,8 @@ export function createPublicNetworkNode(options = {}) {
     tlsRevokedFingerprints: [...profile.tlsRevokedFingerprints],
     subnetRateLimiter: options.subnetRateLimiter ??
       new PeerRateLimiter({ capacity: 512, refillPerSecond: 250 }),
+    maxUnauthenticatedPerSubnet: Math.min(
+      profile.maxUnauthenticatedPerSubnet, options.maxConnections ?? 64),
     allowRelay: profile.allowRelay,
     allowPeerDiscovery: profile.allowPeerDiscovery,
     ...(options.onMessage ? { onMessage: options.onMessage } : {}),

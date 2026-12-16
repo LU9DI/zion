@@ -21,6 +21,8 @@ import { createBootstrapNode } from './bootstrap-join.js';
 import { createPeerAnnouncement } from './peer-discovery.js';
 import { IntegrityGuard } from './integrity-guard.js';
 import { PeerRateLimiter } from './peer-security.js';
+import { verifyTrustManifest } from './trust-manifest.js';
+import { normalizeTlsFingerprint } from './tls-identity.js';
 
 const ID = /^[a-f0-9]{64}$/;
 const FILE_KEYS = ['identityKey', 'tlsKey', 'tlsCert', 'tlsCa', 'genesis',
@@ -135,12 +137,18 @@ export function loadRigNode(config, { baseDir = process.cwd(),
     pinnedOperatorNodeId: cfg.pinnedOperatorNodeId, allowRelay: true });
   const metrics = { startedAt: null, joinOk: null, joinMs: null,
     messagesReceived: 0, relayMessagesReceived: 0, healthChecks: 0 };
-  const trusted = new Set(profile.trustedPeerIds);
+  // Governing trust state, hot-swappable via applyTrustManifest
+  // (renewal / revocation / kill-switch without restart). Closures
+  // below read this state, never the frozen construction profile.
+  const trustState = { sequence: profile.trustSequence,
+    expiresAt: profile.trustExpiresAt,
+    trusted: new Set(profile.trustedPeerIds),
+    relay: new Set(profile.relayNodeIds) };
   const node = createBootstrapNode({
     identity,
     selfAnnouncement: createPeerAnnouncement(
       { identity, host: cfg.host, port: cfg.port, ttlMs: 3_600_000 }),
-    bookOptions: { authorizePeer: id => trusted.has(id),
+    bookOptions: { authorizePeer: id => trustState.trusted.has(id),
       revokedNodeIds: [...profile.revokedNodeIds] },
     transportOptions: {
       host: cfg.host, port: cfg.port, protocolGenesis: genesis,
@@ -151,14 +159,14 @@ export function loadRigNode(config, { baseDir = process.cwd(),
       trustedPeerIds: [...profile.trustedPeerIds],
       revokedNodeIds: [...profile.revokedNodeIds],
       tlsRevokedFingerprints: [...profile.tlsRevokedFingerprints],
-      authorizePeer: () => Date.now() < profile.trustExpiresAt,
+      authorizePeer: () => Date.now() < trustState.expiresAt,
       subnetRateLimiter: new PeerRateLimiter(
         { capacity: 512, refillPerSecond: 250 }),
+      maxUnauthenticatedPerSubnet: profile.maxUnauthenticatedPerSubnet,
       allowRelay: true },
     relayOptions: { serve: true, requireE2E: true,
       authorizeRegistration: id =>
-        Date.now() < profile.trustExpiresAt &&
-        profile.relayNodeIds.includes(id),
+        Date.now() < trustState.expiresAt && trustState.relay.has(id),
       revokedNodeIds: [...profile.revokedNodeIds] },
     onMessage: async () => { metrics.messagesReceived++; },
     onRelayMessage: async () => { metrics.relayMessagesReceived++; },
@@ -169,8 +177,8 @@ export function loadRigNode(config, { baseDir = process.cwd(),
     port: cfg.port, uptimeMs: metrics.startedAt
       ? Date.now() - metrics.startedAt : 0,
     integrity: guard.status,
-    trustSequence: profile.trustSequence,
-    trustExpiresAt: profile.trustExpiresAt,
+    trustSequence: trustState.sequence,
+    trustExpiresAt: trustState.expiresAt,
     bootstrapSequence: profile.bootstrapSequence,
     bootstrapSubnets: profile.bootstrapSubnetCount,
     joinOk: metrics.joinOk, joinMs: metrics.joinMs,
@@ -179,6 +187,74 @@ export function loadRigNode(config, { baseDir = process.cwd(),
     messagesReceived: metrics.messagesReceived,
     relayMessagesReceived: metrics.relayMessagesReceived,
     relay: node.relayStats() });
+  const trustStateSnapshot = () => Object.freeze({
+    sequence: trustState.sequence, expiresAt: trustState.expiresAt,
+    expired: !(Date.now() < trustState.expiresAt),
+    trustedPeerIds: Object.freeze([...trustState.trusted].sort()),
+    relayNodeIds: Object.freeze([...trustState.relay].sort()),
+    revokedNodeIds: Object.freeze(
+      [...node.transport.revokedNodeIds].sort()) });
+  /**
+   * Hot-apply a successor trust manifest without restart: renewal,
+   * revocation and kill-switch (trusted=[operator], relay=[],
+   * revoked=[every peer]) all take this path. Candidate is fully
+   * verified first (pinned operator, this network, unexpired,
+   * sequence strictly greater); any refusal keeps the previous
+   * manifest governing. On success, synchronously: revocations
+   * tombstone transport/book/relay and destroy live sessions, the
+   * trusted and relay allowlists are replaced (removed relay
+   * registrations dropped). Revocations are one-way in-process.
+   * Persist trustState().sequence as the next config pin, or a
+   * restart could roll back to the construction-time manifest.
+   */
+  function applyTrustManifest(manifest) {
+    const refuse = reason => Object.freeze(
+      { ok: false, reason, sequence: trustState.sequence });
+    if (trustState.sequence >= Number.MAX_SAFE_INTEGER) {
+      return refuse('sequence-exhausted');
+    }
+    const verified = verifyTrustManifest(manifest, {
+      pinnedOperatorNodeId: profile.pinnedOperatorNodeId,
+      networkId: profile.networkId.slice('zion:'.length),
+      now: Date.now(), minSequence: trustState.sequence + 1 });
+    if (!verified.ok) return refuse(verified.reason);
+    if (verified.trustedPeerIds.includes(identity.nodeId)) {
+      return refuse('own-node-trusted');
+    }
+    if (verified.revokedNodeIds.includes(identity.nodeId)) {
+      return refuse('own-node-revoked');
+    }
+    if (verified.tlsRevokedFingerprints.includes(
+        normalizeTlsFingerprint(profile.tlsFingerprint256))) {
+      return refuse('own-certificate-revoked');
+    }
+    let destroyedSessions = 0;
+    for (const nodeId of verified.revokedNodeIds) {
+      if (!node.transport.revokedNodeIds.has(nodeId)) {
+        destroyedSessions += node.transport.revokePeer(nodeId).destroyed;
+      }
+      node.book.revokePeer(nodeId);
+      node.revokeRelayRegistration(nodeId);
+    }
+    for (const fingerprint of verified.tlsRevokedFingerprints) {
+      if (!node.transport.tlsRevokedFingerprints.has(fingerprint)) {
+        destroyedSessions +=
+          node.transport.revokeTlsCertificate(fingerprint).destroyed;
+      }
+    }
+    for (const nodeId of trustState.relay) {
+      if (!verified.relayNodeIds.includes(nodeId)) {
+        node.revokeRelayRegistration(nodeId);
+      }
+    }
+    node.transport.updateTrustedPeerIds([...verified.trustedPeerIds]);
+    trustState.trusted = new Set(verified.trustedPeerIds);
+    trustState.relay = new Set(verified.relayNodeIds);
+    trustState.sequence = verified.sequence;
+    trustState.expiresAt = verified.expiresAt;
+    return Object.freeze({ ok: true, destroyedSessions,
+      ...trustStateSnapshot() });
+  }
   async function start() {
     const verified = await guard.verify();
     if (!verified.ok) throw new Error(
@@ -187,10 +263,7 @@ export function loadRigNode(config, { baseDir = process.cwd(),
     metrics.startedAt = Date.now();
     health = createHealthServer({ snapshot,
       onCheck: () => { metrics.healthChecks++; } });
-    await new Promise((res, rej) => {
-      health.once('error', rej);
-      health.listen(cfg.healthPort, '127.0.0.1', res);
-    });
+    await listenHealthServer(health, cfg.healthPort);
     const t0 = performance.now();
     const joined = await node.join([...profile.bootstrapAnnouncements],
       { timeoutMs: 10_000 });
@@ -204,7 +277,20 @@ export function loadRigNode(config, { baseDir = process.cwd(),
     node.close();
   }
   return Object.freeze({ config: cfg, identity, profile, guard,
-    node, metrics, snapshot, start, close });
+    node, metrics, snapshot, start, close,
+    applyTrustManifest, trustState: trustStateSnapshot });
+}
+
+/**
+ * Bind the health server to loopback only -- the single bind path,
+ * used by start() and asserted by tests. There is no config surface
+ * for another address: health/metrics have no auth by design.
+ */
+export function listenHealthServer(server, port) {
+  return new Promise((res, rej) => {
+    server.once('error', rej);
+    server.listen(port, '127.0.0.1', () => res(server.address()));
+  });
 }
 
 /** Loopback-only health/metrics HTTP. No auth: never expose it. */

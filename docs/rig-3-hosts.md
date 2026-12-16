@@ -50,14 +50,54 @@ curl -s 127.0.0.1:47480/metrics   # joinOk, bookSize, conexões, relay
 ```
 
 Firewall por host: só `<port>` (47471–47473 no plano de exemplo)
-aberta para os outros dois hosts; health nunca sai do loopback.
-Manifestos vivem ≤ 1 h (vida do anúncio dentro do bootstrap): re-planejar
-com `--sequence=N+1` antes de expirar e reiniciar os nós com os arquivos
-novos — os pins `trustMinSequence`/`bootstrapMinSequence` do config
-impedem rollback para o plano anterior. Revogar um nó = novo plano sem
-ele (ou com revogação no trust manifest) + restart; hot-apply existe no
-perfil (`applyTrustManifest`), mas o rig-node ainda não o expõe — é o
-próximo slice se o restart incomodar.
+aberta para os outros dois hosts; health nunca sai do loopback
+(bind `127.0.0.1` é o único caminho, sem superfície de config, e o
+teste prova o endereço ligado). Host é sempre IP literal público:
+hostname (superfície de DNS rebinding), privado/loopback/link-local,
+TEST-NET, IPv4-mapped em hex (`::ffff:7f00:1`) e ranges especiais
+IANA não-globais (discard, NAT64, Teredo, benchmarking, ORCHID,
+SRv6) são recusados no plano e no perfil.
+Manifestos vivem ≤ 1 h (vida do anúncio dentro do bootstrap; o plano
+recusa anúncio que expira antes do TTL do manifesto): re-planejar
+com `--sequence=N+1` antes de expirar. O trust manifest aplica a
+quente, sem restart: substituir `trust-manifest.json` no host e
+enviar `SIGHUP` ao processo (`rig.applyTrustManifest` verifica
+operador pinado/rede/expiração/sequence estritamente maior e recusa
+inteiro mantendo o anterior; revogações derrubam sessões vivas e
+tombam book/relay). Bootstrap novo ainda exige restart com os
+arquivos novos — os pins `trustMinSequence`/`bootstrapMinSequence`
+do config impedem rollback para o plano anterior; persistir o maior
+sequence aplicado como pin seguinte. Expiração sem sucessor falha
+fechado (admissão/relay recusados), nunca degrada para aberto.
+Revogar um nó = trust manifest novo com ele em `revokedNodeIds`
+(fora de trusted/relay) + `SIGHUP`. Kill-switch = manifesto com
+`trustedPeerIds=[operador]`, `relayNodeIds=[]` e todos os pares
+revogados + `SIGHUP`: sessões caem, registro relay é recusado e
+nenhum dial novo é admitido, sem restart. Pré-handshake: no máximo
+8 sockets não-autenticados por /24|/64 (perfil força
+`maxUnauthenticatedPerSubnet`), para uma subnet não encher os slots
+de conexão com handshakes TLS parados antes de qualquer frame.
+Rotação: certificado TLS novo da CA para o mesmo `zion:node:<nodeId>`
++ restart do host (fingerprint revogado entra no trust manifest do
+plano seguinte); identidade do nó nova = nodeId novo = anúncio novo
++ plano novo com sequence maior em todos os hosts; chave do operador
+nova = pin novo em todos os configs + manifestos re-assinados,
+nunca reutilizar sequence. Recuperação após reinício: o nó relê
+config/manifestos do disco, revalida perfil+integridade antes do
+listen e rejoina pelos seeds assinados; persistir o maior sequence
+já aplicado como pin do config seguinte, senão um restart pode
+voltar ao plano anterior ainda não expirado. Segredos nunca entram
+em config, manifesto ou log: só caminhos, chaves 0600 fora do repo.
+
+## Evidência: local vs externa (não confundir)
+
+Tudo medido abaixo é **local/loopback em um host** — prova o
+protocolo, o plano e o entrypoint, não hosts independentes, WAN,
+NAT real ou alfa externa. Evidência externa futura exige 3 hosts/
+regiões realmente distintos, CA provisória controlada pelo
+operador, 1 nó revogado, 1 reconexão recusada e run ID correlacionado
+nos três hosts, com latência/perda/throughput/uptime/churn medidos
+lá. Até isso existir, este rig é preparação local, não testnet alfa.
 
 ## Medição local (2026-12-16, loopback, 2 execuções)
 
@@ -72,7 +112,10 @@ próximo slice se o restart incomodar.
 
 Leitura honesta: loopback em CPU compartilhada dá teto, não previsão
 WAN; throughput também é limitado por desenho (rate limiter por peer:
-burst 128, refill 100/s). O bench expôs um bug real do child do
+burst 128, refill 100/s; tier de subnet 512/250 por s; tier
+não-autenticado capacidade 16, refill 5/s por identidade — o p95 de
+handshake acima é esse tier, não a rede). O relatório do bench
+carrega o teto de desenho junto do throughput medido. O bench expôs um bug real do child do
 testnet3 — `direct-send` destruía o socket após pausa fixa de 50 ms e
 perdia bursts grandes ainda na fila; agora espera drenar
 (`writableLength`) antes de destruir.
