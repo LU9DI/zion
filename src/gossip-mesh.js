@@ -3,7 +3,7 @@ import { GossipForwardScheduler } from './gossip-forward-scheduler.js';
 import { GossipIngressBudget } from './gossip-ingress-budget.js';
 
 const HASH = /^[a-f0-9]{64}$/;
-const KNOWN = ['transport', 'identity', 'relay', 'fanout', 'maxPeers', 'onTransition', 'forwardBudget', 'ingressBudget'];
+const KNOWN = ['transport', 'identity', 'relay', 'fanout', 'maxPeers', 'onTransition', 'forwardBudget', 'ingressBudget', 'authorizePeer'];
 
 /**
  * Opt-in origin-signed gossip over the authenticated PeerTransport
@@ -18,6 +18,10 @@ const KNOWN = ['transport', 'identity', 'relay', 'fanout', 'maxPeers', 'onTransi
  * signature verification, so forged-event floods cannot burn unbounded
  * verify CPU or starve other senders. Events are hints only: consumers
  * must independently verify peer liveness / chunk availability.
+ * Optional authorizePeer(nodeId): synchronous voucher-admission gate
+ * (exact true, fail-closed; docs/gossip-mesh-authorizer.md) covering
+ * attach, inbound sender + event origin, and every delivery, so a
+ * not-admitted/revoked peer gets no slots, transitions or forwards.
  * Not wired into bootstrap-join by default; operator opts in explicitly.
  * A peer socket is known only after attach() or after that peer sends a
  * frame (e.g. a peer-seen announce on join); silent inbound peers receive
@@ -31,7 +35,7 @@ export class GossipMesh {
     }
     const { transport, identity, relay = new GossipRelay(),
       fanout = 8, maxPeers = 64, onTransition = null,
-      forwardBudget = {}, ingressBudget = {} } = options;
+      forwardBudget = {}, ingressBudget = {}, authorizePeer = null } = options;
     if (!transport || typeof transport.send !== 'function') {
       throw new TypeError('transport must expose send(socket, payload)');
     }
@@ -51,11 +55,14 @@ export class GossipMesh {
     if (onTransition !== null && typeof onTransition !== 'function') {
       throw new TypeError('onTransition must be a function');
     }
+    if (authorizePeer !== null && typeof authorizePeer !== 'function') {
+      throw new TypeError('authorizePeer must be a function');
+    }
     this.scheduler = new GossipForwardScheduler(forwardBudget);
     this.ingress = new GossipIngressBudget(ingressBudget);
     this.transport = transport; this.identity = identity; this.relay = relay;
     this.fanout = fanout; this.maxPeers = maxPeers;
-    this.onTransition = onTransition;
+    this.onTransition = onTransition; this.authorizePeer = authorizePeer;
     this.peers = new Map(); // nodeId -> socket
     this.cursor = 0; this.drainTimer = null;
     this.stats = { published: 0, accepted: 0, rejected: 0, forwarded: 0,
@@ -68,6 +75,7 @@ export class GossipMesh {
       throw new TypeError('attach requires a nodeId and socket');
     }
     if (nodeId === this.identity.nodeId) return false;
+    if (!this.#admitted(nodeId)) return false; // pre-slot, no Sybil fill
     this.#prune();
     if (!this.peers.has(nodeId) && this.peers.size >= this.maxPeers) return false;
     this.peers.set(nodeId, socket); // reconnect replaces stale socket
@@ -105,6 +113,13 @@ export class GossipMesh {
     // the budget; a denied frame is not marked seen and may be retried.
     const claimedOrigin = payload.event && typeof payload.event === 'object'
       ? payload.event.originId : null;
+    // Admission before ingress budget/verify: a not-admitted sender or
+    // origin is dropped unmarked (retryable if later admitted), and
+    // cannot burn budget or trigger transitions/forwards.
+    if (!this.#admitted(fromNodeId) ||
+        (HASH.test(claimedOrigin ?? '') && !this.#admitted(claimedOrigin))) {
+      return bad('not-admitted');
+    }
     if (!this.ingress.tryAcquire(
       { senderId: fromNodeId, originId: claimedOrigin })) {
       this.stats.ingressLimited++;
@@ -168,6 +183,7 @@ export class GossipMesh {
   }
 
   #deliver(nodeId, event) {
+    if (!this.#admitted(nodeId)) { this.peers.delete(nodeId); return false; }
     const socket = this.peers.get(nodeId);
     if (!socket || socket.destroyed || socket.writable === false) {
       this.peers.delete(nodeId); return false;
@@ -188,9 +204,16 @@ export class GossipMesh {
     this.drainTimer.unref?.();
   }
 
+  #admitted(nodeId) {
+    if (!this.authorizePeer) return true;
+    if (!HASH.test(nodeId ?? '')) return false;
+    try { return this.authorizePeer(nodeId) === true; } catch { return false; }
+  }
+
   #prune() {
     for (const [nodeId, socket] of this.peers) {
-      if (socket.destroyed || socket.writable === false) this.peers.delete(nodeId);
+      if (socket.destroyed || socket.writable === false ||
+          !this.#admitted(nodeId)) this.peers.delete(nodeId);
     }
   }
 }

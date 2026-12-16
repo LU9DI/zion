@@ -45,7 +45,9 @@ before any direct dial or relay fallback
 not-admitted/tombstoned peer are dropped silently -- no PONG,
 exchange answer, announce, NAT-probe or application delivery, with
 the tombstone also winning outbound over a per-call authorizer
-(`docs/peer-inbound-authorizer.md`); `RelayBook` mirrors it
+(`docs/peer-inbound-authorizer.md`), and the opt-in gossip mesh
+gates attach, inbound sender/origin and every delivery the same way
+(`docs/gossip-mesh-authorizer.md`); `RelayBook` mirrors it
 via `authorizeRelay`/`revokeRelay`
 (`docs/relay-discovery-authorizer.md`), and selection/failover/
 registration re-check it before dialing
