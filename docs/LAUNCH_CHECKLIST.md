@@ -71,8 +71,11 @@ admission, distributed state, distributed restoration; Reed-Solomon
 and discovery are evolutions of that baseline, not replacements.
 Next steps (recorded, not done): full chaos test (kill/revoke/
 rebuild across processes), mTLS 3-node flow with production-like cert
-lifecycle, parser fuzzing beyond the seeded mutation harness
-(`test/protocol-fuzz.test.js`), NAT/public bootstrap. Erasure coding
+lifecycle, NAT/public bootstrap. Parser fuzzing beyond the seeded
+mutation harness landed for the raw wire path (loopback, legacy
+transport; `docs/parser-fuzz-wire.md`, `test/parser-fuzz-wire.test.js`):
+garbage/truncated/bit-flipped/oversized frames never dispatch and the
+server closes the socket, honest frames still dispatch after each batch. Erasure coding
 primitive landed (`src/erasure-coding.js`, Reed-Solomon k=10/n=20,
 `docs/ERASURE_CODING.md`): any 10 of 20 shards reconstruct a ciphertext
 envelope (E2E test loses 9 shard dirs + corrupts 1, then decrypts);
