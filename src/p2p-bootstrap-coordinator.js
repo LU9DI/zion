@@ -26,12 +26,12 @@ function validatePeer(peer) {
  */
 export class P2PBootstrapCoordinator {
   constructor(options = {}) {
-    const known = ['bootstrapPeers', 'dialPeer', 'disconnectPeer', 'minConnected', 'maxConcurrent', 'timeoutMs'];
+    const known = ['bootstrapPeers', 'dialPeer', 'disconnectPeer', 'minConnected', 'maxConcurrent', 'timeoutMs', 'authorizePeer'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
         Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown bootstrap coordinator option');
     const {
       bootstrapPeers, dialPeer, disconnectPeer = async () => {},
-      minConnected = 2, maxConcurrent = 4, timeoutMs = 8_000,
+      minConnected = 2, maxConcurrent = 4, timeoutMs = 8_000, authorizePeer = null,
     } = options;
     if (!Array.isArray(bootstrapPeers) || bootstrapPeers.length < 2 || bootstrapPeers.length > MAX_BOOTSTRAP_PEERS ||
         typeof dialPeer !== 'function' || typeof disconnectPeer !== 'function' ||
@@ -50,7 +50,15 @@ export class P2PBootstrapCoordinator {
     this.disconnectPeer = disconnectPeer;
     this.minConnected = minConnected;
     this.maxConcurrent = maxConcurrent;
+    if (authorizePeer !== null && typeof authorizePeer !== 'function') {
+      throw new TypeError('authorizePeer must be a function or null');
+    }
     this.timeoutMs = timeoutMs;
+    // Opt-in admission re-check + operator tombstones
+    // (docs/bootstrap-coordinator-authorizer.md). Absent authorizer and
+    // no revocation = previous behavior.
+    this.authorizePeer = authorizePeer;
+    this.revoked = new Set();
     this.state = 'stopped';
     this.connected = new Map();
     this.startController = null;
@@ -68,6 +76,31 @@ export class P2PBootstrapCoordinator {
       minimumConnected: this.minConnected,
       lastFailures: this.lastFailures,
     });
+  }
+
+  /** Operator tombstone check, authorizer-independent. */
+  isRevoked(peerId) { return this.revoked.has(peerId); }
+
+  #admitted(peerId) {
+    if (this.revoked.has(peerId)) return false;
+    if (!this.authorizePeer) return true;
+    try { return this.authorizePeer(peerId) === true; } catch { return false; }
+  }
+
+  /**
+   * Revoke a configured bootstrap peer: tombstone it (never dialed
+   * again, revocation wins over an in-flight dial) and disconnect it
+   * now if connected. Unknown/already-revoked is a no-op report.
+   */
+  async revokePeer(peerId) {
+    if (typeof peerId !== 'string' || this.revoked.has(peerId) ||
+        !this.bootstrapPeers.some(peer => peer.peerId === peerId)) {
+      return Object.freeze({ revoked: false, disconnected: false });
+    }
+    this.revoked.add(peerId);
+    const wasConnected = this.connected.delete(peerId);
+    if (wasConnected) await this.disconnectPeer(peerId).catch(() => {});
+    return Object.freeze({ revoked: true, disconnected: wasConnected });
   }
 
   start(args = {}) {
@@ -143,6 +176,7 @@ export class P2PBootstrapCoordinator {
       while (cursor < this.bootstrapPeers.length && !signal.aborted) {
         const peer = this.bootstrapPeers[cursor++];
         try {
+          if (!this.#admitted(peer.peerId)) throw new Error('Bootstrap peer not admitted');
           await this.#dialOne(peer, signal);
           successes.push(Object.freeze({ peerId: peer.peerId, failureDomain: peer.failureDomain, multiaddrs: peer.multiaddrs }));
         } catch (error) {
@@ -197,6 +231,11 @@ export class P2PBootstrapCoordinator {
         if (result.peerId !== peer.peerId) {
           await this.disconnectPeer(result.peerId).catch(() => {});
           throw new Error('Authenticated remote peer ID does not match bootstrap configuration');
+        }
+        // Admission withdrawn / revoked while dialing: revocation wins.
+        if (!this.#admitted(peer.peerId)) {
+          await this.disconnectPeer(result.peerId).catch(() => {});
+          throw new Error('Bootstrap peer not admitted');
         }
         return result;
       });
