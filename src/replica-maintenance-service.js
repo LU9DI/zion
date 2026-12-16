@@ -14,10 +14,10 @@ const MAX_REVOKED_PEERS = 10_000;
  */
 export class ReplicaMaintenanceService {
   constructor(options = {}) {
-    const known = ['catalog', 'recoveryService', 'coordinator', 'sourceStore', 'maxPeers', 'networkMode', 'integrityGuard', 'authorizePeer'];
+    const known = ['catalog', 'recoveryService', 'coordinator', 'sourceStore', 'maxPeers', 'networkMode', 'integrityGuard', 'authorizePeer', 'revokedNodeIds'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown replica maintenance option');
-    const { catalog, recoveryService, coordinator, sourceStore = null, maxPeers = 64, networkMode = 'legacy', integrityGuard = null, authorizePeer = null } = options;
+    const { catalog, recoveryService, coordinator, sourceStore = null, maxPeers = 64, networkMode = 'legacy', integrityGuard = null, authorizePeer = null, revokedNodeIds = null } = options;
     if (!catalog || !recoveryService || !coordinator || !Number.isSafeInteger(maxPeers) || maxPeers < 1 || maxPeers > MAX_REPAIR_PEERS ||
       !['legacy', 'official'].includes(networkMode) ||
       (integrityGuard !== null && typeof integrityGuard.checkHealthy !== 'function' && typeof integrityGuard.assertHealthy !== 'function')) {
@@ -36,7 +36,17 @@ export class ReplicaMaintenanceService {
     this.networkMode = networkMode;
     this.integrityGuard = integrityGuard;
     if (authorizePeer !== null && typeof authorizePeer !== 'function') throw new TypeError('authorizePeer must be a function');
-    this.authorizePeer = authorizePeer; this.revokedPeers = new Set();
+    // Optional revokedNodeIds seed/live Set (docs/storage-tombstone-seeds.md):
+    // tombstones win over authorizePeer; absent = previous behavior.
+    if (revokedNodeIds !== null && (!(revokedNodeIds instanceof Set || Array.isArray(revokedNodeIds)) ||
+        revokedNodeIds.size > 4096 || revokedNodeIds.length > 4096 ||
+        [...revokedNodeIds].some(id => typeof id !== 'string' || id.length < 1 ||
+          id.length > 256 || /[\r\n\0]/.test(id)))) {
+      throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 peer IDs');
+    }
+    this.authorizePeer = authorizePeer;
+    this.revokedPeers = revokedNodeIds instanceof Set ? revokedNodeIds
+      : new Set(revokedNodeIds ?? []);
   }
 
   #admitted(nodeId) {

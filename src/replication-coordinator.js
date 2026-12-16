@@ -9,11 +9,11 @@ const MAX_REVOKED_PEERS = 10_000;
 /** Coordinates one bounded replication round. A receipt is an authenticated claim, not proof of continued availability. */
 export class ReplicationCoordinator {
   constructor(options = {}) {
-    const known = ['identity', 'transport', 'storageService', 'tracker', 'requestTimeoutMs', 'maxChunkBytes', 'fairSharePolicy', 'catalog', 'now', 'authorizePeer'];
+    const known = ['identity', 'transport', 'storageService', 'tracker', 'requestTimeoutMs', 'maxChunkBytes', 'fairSharePolicy', 'catalog', 'now', 'authorizePeer', 'revokedNodeIds'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown replication coordinator option');
     const { identity, transport, storageService, tracker = new ReplicaReceiptTracker(), requestTimeoutMs = 15_000,
-      maxChunkBytes = MAX_CHUNK_BYTES, fairSharePolicy = null, catalog = null, now = () => Date.now(), authorizePeer = null } = options;
+      maxChunkBytes = MAX_CHUNK_BYTES, fairSharePolicy = null, catalog = null, now = () => Date.now(), authorizePeer = null, revokedNodeIds = null } = options;
     if (!identity?.nodeId || !transport || !storageService || !tracker || typeof now !== 'function' ||
       !Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 100 || requestTimeoutMs > 120_000 ||
       !Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 33) throw new TypeError('Invalid replication coordinator configuration');
@@ -21,7 +21,17 @@ export class ReplicationCoordinator {
     if (fairSharePolicy !== null && typeof fairSharePolicy.reserve !== 'function') throw new TypeError('Invalid fair-share policy');
     if (catalog !== null && typeof catalog.recordReplication !== 'function') throw new TypeError('Invalid replica catalog');
     if (authorizePeer !== null && typeof authorizePeer !== 'function') throw new TypeError('authorizePeer must be a function');
-    this.authorizePeer = authorizePeer; this.revokedPeers = new Set();
+    // Optional revokedNodeIds seed/live Set (docs/storage-tombstone-seeds.md):
+    // tombstones win over authorizePeer; absent = previous behavior.
+    if (revokedNodeIds !== null && (!(revokedNodeIds instanceof Set || Array.isArray(revokedNodeIds)) ||
+        revokedNodeIds.size > 4096 || revokedNodeIds.length > 4096 ||
+        [...revokedNodeIds].some(id => typeof id !== 'string' || id.length < 1 ||
+          id.length > 256 || /[\r\n\0]/.test(id)))) {
+      throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 peer IDs');
+    }
+    this.authorizePeer = authorizePeer;
+    this.revokedPeers = revokedNodeIds instanceof Set ? revokedNodeIds
+      : new Set(revokedNodeIds ?? []);
     this.tracker = tracker; this.requestTimeoutMs = requestTimeoutMs; this.maxChunkBytes = maxChunkBytes; this.fairSharePolicy = fairSharePolicy; this.catalog = catalog; this.now = now;
     this.waiting = new Map();
   }

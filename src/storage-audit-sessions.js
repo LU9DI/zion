@@ -96,11 +96,11 @@ export function signStorageAuditResponse({ response, peerIdentity } = {}) {
 export class StorageAuditSessions {
   constructor(options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
-        Reflect.ownKeys(options).some(k => !['auditorIdentity', 'now', 'ttlMs', 'maxPending', 'isTrustedPeer', 'stateStore', 'authorizePeer'].includes(k))) {
+        Reflect.ownKeys(options).some(k => !['auditorIdentity', 'now', 'ttlMs', 'maxPending', 'isTrustedPeer', 'stateStore', 'authorizePeer', 'revokedNodeIds'].includes(k))) {
       throw new TypeError('Unknown storage audit sessions option');
     }
     const { auditorIdentity, now = () => Date.now(), ttlMs = 60_000, maxPending = 10_000,
-      isTrustedPeer = () => true, stateStore = null, authorizePeer = null } = options;
+      isTrustedPeer = () => true, stateStore = null, authorizePeer = null, revokedNodeIds = null } = options;
     if (!auditorIdentity?.privateKey || !validId(auditorIdentity.nodeId) ||
         nodeIdFromPublicKey(auditorIdentity.publicKeyPem) !== auditorIdentity.nodeId ||
         typeof now !== 'function' || !Number.isSafeInteger(ttlMs) || ttlMs < 1000 || ttlMs > 24*60*60_000 ||
@@ -109,7 +109,17 @@ export class StorageAuditSessions {
     this.auditorIdentity = auditorIdentity;
     this.now = now; this.ttlMs = ttlMs; this.maxPending = maxPending; this.isTrustedPeer = isTrustedPeer;
     this.pending = new Map(); this.consumed = new Map(); this.stateStore = stateStore;
-    this.authorizePeer = authorizePeer; this.revokedPeers = new Set();
+    // Optional revokedNodeIds seed/live Set (docs/storage-tombstone-seeds.md):
+    // tombstones win over authorizePeer; absent = previous behavior.
+    if (revokedNodeIds !== null && (!(revokedNodeIds instanceof Set || Array.isArray(revokedNodeIds)) ||
+        revokedNodeIds.size > 4096 || revokedNodeIds.length > 4096 ||
+        [...revokedNodeIds].some(id => typeof id !== 'string' || id.length < 1 ||
+          id.length > 256 || /[\r\n\0]/.test(id)))) {
+      throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 peer IDs');
+    }
+    this.authorizePeer = authorizePeer;
+    this.revokedPeers = revokedNodeIds instanceof Set ? revokedNodeIds
+      : new Set(revokedNodeIds ?? []);
     if (stateStore) {
       const state = stateStore.load();
       if (!state || !Array.isArray(state.pending) || !Array.isArray(state.consumed) ||
@@ -120,6 +130,7 @@ export class StorageAuditSessions {
         if (!item || !validChallengeId(item.id) || !validId(item.peerNodeId) || !Number.isSafeInteger(item.issuedAt) ||
             !Number.isSafeInteger(item.expiresAt) || !item.challenge || item.challenge.challengeId !== item.id ||
             this.pending.has(item.id)) throw Object.assign(new Error('Persisted pending audit record is invalid'), { code:'ZION_AUDIT_STATE_CORRUPT' });
+        if (this.revokedPeers.has(item.peerNodeId)) continue; // seeded tombstone purges persisted session
         this.pending.set(item.id, { challenge:item.challenge, peerNodeId:item.peerNodeId, issuedAt:item.issuedAt, expiresAt:item.expiresAt });
       }
       for (const item of state.consumed) {

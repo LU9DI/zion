@@ -404,7 +404,7 @@ export class OpaqueReplicaStore {
 export class PeerStorageService {
   constructor(options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
-        Reflect.ownKeys(options).some(k => !['identity', 'store', 'maxChunkBytes', 'partBytes', 'maxTransfers', 'maxBufferedBytes', 'transferTtlMs', 'abuseGuard', 'integrityGuard', 'now', 'maxTransfersPerPeer', 'maxBufferedBytesPerPeer', 'maxConcurrentGets', 'maxConcurrentGetsPerPeer', 'maxPendingGets', 'maxPendingGetsPerPeer', 'getByteBudgetPerPeerPerMinute', 'allowHaveWant', 'haveWantProbeByteBudgetPerPeerPerMinute', 'revocationRegistry', 'authorizePeer'].includes(k))) {
+        Reflect.ownKeys(options).some(k => !['identity', 'store', 'maxChunkBytes', 'partBytes', 'maxTransfers', 'maxBufferedBytes', 'transferTtlMs', 'abuseGuard', 'integrityGuard', 'now', 'maxTransfersPerPeer', 'maxBufferedBytesPerPeer', 'maxConcurrentGets', 'maxConcurrentGetsPerPeer', 'maxPendingGets', 'maxPendingGetsPerPeer', 'getByteBudgetPerPeerPerMinute', 'allowHaveWant', 'haveWantProbeByteBudgetPerPeerPerMinute', 'revocationRegistry', 'authorizePeer', 'revokedNodeIds'].includes(k))) {
       throw new TypeError('Unknown peer storage service option');
     }
     let { identity, store, maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES, partBytes = DEFAULT_PART_BYTES,
@@ -422,7 +422,7 @@ export class PeerStorageService {
     // Have/want probe budget (optimization cycle 7): hasVerified reads+hashes
     // the whole chunk, so probes are charged by chunk bytes per peer per
     // minute (same default as GET). 0 disables (cycle-5 behaviour).
-    haveWantProbeByteBudgetPerPeerPerMinute = 128 * 1024 * 1024, revocationRegistry = null, authorizePeer = null } = options;
+    haveWantProbeByteBudgetPerPeerPerMinute = 128 * 1024 * 1024, revocationRegistry = null, authorizePeer = null, revokedNodeIds = null } = options;
     if (!identity?.privateKey || !store || !Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 33 ||
       !Number.isSafeInteger(partBytes) || partBytes < 1024 || partBytes > 128 * 1024 ||
       !Number.isSafeInteger(maxTransfers) || maxTransfers < 1 || !Number.isSafeInteger(maxBufferedBytes) || maxBufferedBytes < maxChunkBytes ||
@@ -445,7 +445,17 @@ export class PeerStorageService {
     if (integrityGuard !== null && typeof integrityGuard.assertHealthy !== 'function') throw new TypeError('Invalid integrity guard');
     if (revocationRegistry !== null && typeof revocationRegistry.isRevokedCid !== 'function') throw new TypeError('Invalid revocation registry');
     if (authorizePeer !== null && typeof authorizePeer !== 'function') throw new TypeError('Invalid peer authorizer');
-    this.authorizePeer = authorizePeer; this.revokedPeers = new Set();
+    // Optional revokedNodeIds seed/live Set (docs/storage-tombstone-seeds.md):
+    // tombstones win over authorizePeer; absent = previous behavior.
+    if (revokedNodeIds !== null && (!(revokedNodeIds instanceof Set || Array.isArray(revokedNodeIds)) ||
+        revokedNodeIds.size > 4096 || revokedNodeIds.length > 4096 ||
+        [...revokedNodeIds].some(id => typeof id !== 'string' || id.length < 1 ||
+          id.length > 256 || /[\r\n\0]/.test(id)))) {
+      throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 peer IDs');
+    }
+    this.authorizePeer = authorizePeer;
+    this.revokedPeers = revokedNodeIds instanceof Set ? revokedNodeIds
+      : new Set(revokedNodeIds ?? []);
     this.revocationRegistry = revocationRegistry;
     this.maxTransfers = maxTransfers; this.maxBufferedBytes = maxBufferedBytes; this.transferTtlMs = transferTtlMs; this.abuseGuard = abuseGuard; this.integrityGuard = integrityGuard; this.now = now;
     this.maxTransfersPerPeer = maxTransfersPerPeer; this.maxBufferedBytesPerPeer = maxBufferedBytesPerPeer;
