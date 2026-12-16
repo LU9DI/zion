@@ -85,4 +85,17 @@ test('testnet3: 3 public + 2 NAT processes pass every gate',
     assert.equal(report.killSwitch.livePostKillDialOk, 0);
     assert.equal(report.availability.availability, 1);
     assert.equal(report.availability.authUnaccounted, 0);
+    // Canary gate: faults injected DURING the accelerated soak.
+    assert.equal(report.gates.canary72h, true);
+    assert.equal(report.canary72h.pass, true);
+    assert.equal(report.canary72h.measured.unauthenticatedAdmitted, 0);
+    assert.equal(report.canary72h.measured.controlPlaneAvailability, 1);
+    assert.equal(report.soak72h.epochsOk, 3);
+    assert.equal(report.soak72h.strangerProbes.admitted, 0);
+    assert.ok(report.soak72h.strangerProbes.attempts >= 1);
+    assert.equal(report.soak72h.churnDuringSoak.recovered, true);
+    assert.equal(report.soak72h.churnDuringSoak.deadDialOk, 0);
+    assert.equal(report.soak72h.revocationDuringSoak.effective, true);
+    assert.equal(report.soak72h.revocationDuringSoak.postRevokeDialOk, 0);
+    assert.ok(report.soak72h.directShare > report.soak72h.relayShare);
   });

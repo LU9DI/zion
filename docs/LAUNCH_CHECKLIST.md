@@ -181,6 +181,15 @@ silently dropped messages after a recipient restart
 (`recipient-key-stale` refusal + one resealed retry). Still no
 public deployment, CA, host, or operator; those remain owner
 decisions below.
+Canary 72h gate (`docs/canary-72h.md`): accelerated local soak now
+injects faults during the 72 epochs (stranger probes 0/12 admitted,
+node churn at epoch 24 recovered, admitted peer revoked at epoch 48
+with post-revoke dials 0/2) against explicit criteria (control-plane
+availability 108/108, reconnection max 947 ms local, zero
+unauthenticated admitted). The external 72h canary plan (3 hosts,
+private CA, hourly manifest re-issue, H24 revocation / H48 churn /
+H72 kill-switch drills, abort criteria) is ready for the owner
+decision; nothing public was deployed or spent.
 Threat model: `docs/THREAT_MODEL.md`; vulnerability disclosure:
 `SECURITY.md`. Crypto uses standard libraries only (Node/OpenSSL
 Ed25519, AES-256-GCM, X25519/ML-KEM) -- no home-grown primitives.

@@ -93,6 +93,10 @@ that is missing or downgraded; relay and peer discovery stay opt-in.
    every host; verify post-kill dials and relay registrations are
    refused; only then investigate.
 
+The 72h canary gate (accelerated local equivalent with churn,
+revocation, and stranger probes during the soak, plus the external
+72h plan and thresholds) is `docs/canary-72h.md`.
+
 Still open and not claimed here: real NAT/CGNAT and WAN behavior,
 hole punching, public bootstrap diversity beyond 3 hosts,
 certificate issuance/rotation operations, and any default-on public
