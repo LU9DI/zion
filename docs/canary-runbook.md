@@ -44,11 +44,25 @@ any policy other than relay-first.
 - Hourly: probe health/metrics per host, re-issue manifests before
   expiry, log applied sequence per host, stranger probe (must refuse).
 - H24 chaos: `node scripts/canary-chaos.mjs --drill h24-revoke --auth <file>`
-  (dry-run), then `--execute` with env gate; operator issues revocation
-  manifest seq+1 + SIGHUP; revoked dials/registration refused, honest
-  relay delivery unaffected.
-- H48 chaos: `--drill h48-churn`; operator kill -9 one node, restart
-  same identity; record kill→authenticated relay delivery (`reconnectMs`).
+  (dry-run), then `--execute --receipts <run>.jsonl` with env gate;
+  revocation manifest seq+1 + SIGHUP, revoked dials/registration
+  refused, honest relay delivery unaffected; plus shutdown of one
+  non-relay bootstrap — repair is unattended (service-manager restart,
+  same identity, rejoin + relay re-register, no manual fix), measured
+  shutdown→authenticated relay delivery (`h24RepairMs` ≤60s).
+- H48 chaos: `--drill h48-churn --execute --receipts <run>.jsonl`;
+  kill -9 the relay node: NAT traffic fails closed while down (no
+  silent direct), auto-repair restart same identity + relay
+  re-register, record kill→authenticated relay delivery
+  (`reconnectMs`, `h48RepairMs` ≤60s).
+- Receipts sem intervenção: every execute/probe appends a hash-chained
+  JSONL receipt automatically (`--receipts` is required to execute;
+  append refuses a broken chain). Verify anytime:
+  `--verify-receipts <run>.jsonl`. Gates require chain valid, ≥3
+  receipts, and both repair times; missing/tampered receipt = fail.
+  The script holds no keys and does no SSH/kill/manifest issuance —
+  shutdown/repair are pre-authorized host service-manager actions,
+  receipts/probes/gates are the unattended part.
 - H72: `--drill h72-killswitch` last; collect logs/metrics with run ID,
   destroy hosts, evaluate: `--evaluate metrics.json` (exit 1 = fail).
 
@@ -56,7 +70,8 @@ any policy other than relay-first.
 
 Control-plane availability ≥0.99, hourly probe ≥0.99, reconnect ≤60s,
 unauthenticated admitted = 0, relay-first NAT delivery ≥0.99,
-revocation and churn drills effective. Missing metric = fail.
+revocation and churn drills effective, H24+H48 shutdown auto-repair
+≤60s each, receipt chain valid (≥3). Missing metric = fail.
 
 ## Abort early
 

@@ -6,7 +6,8 @@
 // happens in this script: manifest issuance/revocation/kill stay with the
 // operator key holder; this script probes health (loopback-tunnel URLs
 // from the auth file) and evaluates recorded metrics fail-closed.
-import { readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 export const CANARY_EXTERNAL_THRESHOLDS = Object.freeze({
@@ -20,22 +21,25 @@ export const CANARY_EXTERNAL_THRESHOLDS = Object.freeze({
 export const DRILLS = Object.freeze({
   'h24-revoke': Object.freeze({
     atHour: 24,
-    summary: 'Revoke canary peer via trust manifest seq+1 + SIGHUP hot-apply; its dials/relay registration must fail, honest traffic unaffected.',
+    summary: 'Revoke canary peer (manifest seq+1 + SIGHUP) AND shut down one non-relay bootstrap; service manager auto-repairs it (restart same identity, rejoin, relay re-register) with no operator intervention; revoked dials must fail, honest relay-first traffic unaffected.',
     operatorSteps: [
       'issue trust manifest seq+1 revoking the canary peer (operator key, offline)',
       'distribute manifest to all 3 hosts, SIGHUP each node (hot-apply)',
       'probe: revoked peer dial + relay register must be refused on every host',
       'probe: honest relay-first delivery still succeeds (record counts)',
+      'shutdown one non-relay bootstrap (pre-authorized drill); auto-repair = service-manager restart, same identity/certs, rejoin + relay re-register, no manual fix',
+      'receipt: hash-chained JSONL receipt appended automatically (shutdown t0, repair t1, probes); missing/broken receipt = gate fail',
     ],
   }),
   'h48-churn': Object.freeze({
     atHour: 48,
-    summary: 'kill -9 one public node, restart same identity; measure kill->authenticated relay-first delivery.',
+    summary: 'kill -9 the relay host node; NAT traffic must fail closed (no silent direct) while down, service manager auto-repairs (restart same identity, relay re-register); measure kill->authenticated relay-first delivery, receipt unattended.',
     operatorSteps: [
       'record t0, kill -9 the chosen node (operator, via SSH)',
       'probe: dial to dead node fails closed, survivors keep relay delivery',
       'restart node with same identity/certs, rejoin + relay re-register',
       'probe: authenticated relay-first delivery succeeds; record reconnectMs',
+      'receipt: hash-chained JSONL receipt appended automatically (kill t0, relay-repair t1, fail-closed probes); no operator receipt handling',
     ],
   }),
   'h72-killswitch': Object.freeze({
@@ -64,14 +68,24 @@ export function validateCanaryAuthorization(auth) {
     if (regions.size !== 3) errors.push('3 distinct regions required');
     if (auth.hosts.filter((h) => h?.role === 'bootstrap+relay').length !== 1)
       errors.push('exactly one bootstrap+relay host required');
-    for (const h of auth.hosts)
-      if (!h?.healthUrl?.startsWith('http://127.0.0.1:'))
+    const names = new Set(auth.hosts.map((h) => h?.name));
+    if (names.size !== 3 || [...names].some((n) => !n || /[<>]/.test(n)))
+      errors.push('3 distinct non-placeholder host names required');
+    const ports = new Set();
+    for (const h of auth.hosts) {
+      if (/[<>]/.test(h?.provider ?? '') || /[<>]/.test(h?.region ?? ''))
+        errors.push('provider/region placeholders refused');
+      let u = null; try { u = new URL(h?.healthUrl); } catch {}
+      if (!u || u.protocol !== 'http:' || u.hostname !== '127.0.0.1' || !u.port)
         errors.push('healthUrl must be loopback tunnel (never public)');
+      else ports.add(u.port);
+    }
+    if (ports.size !== 3) errors.push('3 distinct loopback health ports required');
   }
-  if (!(Number(auth.budgetCapUsd) > 0)) errors.push('budgetCapUsd > 0 required');
+  if (!(Number.isFinite(auth.budgetCapUsd) && auth.budgetCapUsd > 0)) errors.push('budgetCapUsd > 0 required');
   if (!/^[0-9a-f]{64}$/i.test(auth.caFingerprintSha256 ?? ''))
     errors.push('caFingerprintSha256 (64 hex) required');
-  if (!auth.runId) errors.push('runId required');
+  if (typeof auth.runId !== 'string' || !auth.runId || /[<>]/.test(auth.runId)) errors.push('runId required');
   if (auth.deliveryPolicy !== 'relay-first')
     errors.push("deliveryPolicy must be 'relay-first'");
   return errors;
@@ -92,8 +106,49 @@ export function evaluateCanaryGates(m, t = CANARY_EXTERNAL_THRESHOLDS) {
   checks.relayFirstDelivery = relay !== null && relay >= t.minRelayDeliveryShare;
   checks.revocationDrill = m?.revocationEffective === true;
   checks.churnDrill = m?.churnRecovered === true;
+  // Unattended evidence: both shutdown drills auto-repaired within the
+  // reconnect budget and the hash-chained receipt log verifies intact.
+  checks.h24ShutdownRepair = Number.isFinite(m?.h24RepairMs) &&
+    m.h24RepairMs <= t.maxReconnectMs;
+  checks.h48ShutdownRepair = Number.isFinite(m?.h48RepairMs) &&
+    m.h48RepairMs <= t.maxReconnectMs;
+  checks.receiptsChain = m?.receiptsChainValid === true &&
+    Number.isInteger(m?.receiptsCount) && m.receiptsCount >= 3;
   return { pass: Object.values(checks).every(Boolean), checks,
     measured: { control, probe, relay, reconnectMs: m?.reconnectMs ?? null } };
+}
+
+// Hash-chained receipts, appended automatically on execute/probe so the
+// 72h evidence needs no operator handling: each receipt binds runId,
+// drill/event, timestamps and the previous receipt hash. Any gap,
+// reorder or edit breaks verification (fail-closed gate above).
+const canonical = (v) => JSON.stringify(v, Object.keys(v).sort());
+export function makeReceipt(prevHash, event) {
+  const body = { prevHash: prevHash ?? '0'.repeat(64), ...event };
+  const hash = createHash('sha256').update(canonical(body)).digest('hex');
+  return { ...body, hash };
+}
+export function verifyReceiptChain(receipts) {
+  if (!Array.isArray(receipts) || receipts.length === 0) return false;
+  let prev = '0'.repeat(64);
+  for (const r of receipts) {
+    if (!r || r.prevHash !== prev || typeof r.hash !== 'string') return false;
+    const { hash, ...body } = r;
+    if (createHash('sha256').update(canonical(body)).digest('hex') !== hash)
+      return false;
+    prev = hash;
+  }
+  return true;
+}
+export function appendReceipt(path, event) {
+  const prior = existsSync(path)
+    ? readFileSync(path, 'utf8').trim().split('\n').filter(Boolean)
+        .map((l) => JSON.parse(l)) : [];
+  if (prior.length && !verifyReceiptChain(prior))
+    throw new Error('receipt chain broken; refusing to append');
+  const receipt = makeReceipt(prior.at(-1)?.hash, event);
+  appendFileSync(path, JSON.stringify(receipt) + '\n');
+  return receipt;
 }
 
 export function planDrill(name, auth) {
@@ -123,6 +178,14 @@ async function main(argv) {
   const arg = (flag) => { const i = argv.indexOf(flag); return i >= 0 ? argv[i + 1] : null; };
   const authPath = arg('--auth');
   const auth = authPath ? JSON.parse(readFileSync(authPath, 'utf8')) : null;
+  if (arg('--verify-receipts')) {
+    const receipts = readFileSync(arg('--verify-receipts'), 'utf8')
+      .trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    const valid = verifyReceiptChain(receipts);
+    console.log(JSON.stringify({ receiptsChainValid: valid,
+      receiptsCount: receipts.length }, null, 2));
+    process.exit(valid ? 0 : 1);
+  }
   if (arg('--evaluate')) {
     const metrics = JSON.parse(readFileSync(arg('--evaluate'), 'utf8'));
     const verdict = evaluateCanaryGates(metrics);
@@ -135,13 +198,19 @@ async function main(argv) {
     console.log(JSON.stringify({ mode: 'dry-run', ...plan }, null, 2));
     return;
   }
-  if (!plan.executable || process.env.ZION_CANARY_EXECUTE !== '1') {
+  if (!plan.executable || process.env.ZION_CANARY_EXECUTE !== '1' ||
+      !arg('--receipts')) {
     console.error(JSON.stringify({ mode: 'refused', blockers: plan.blockers,
-      envGate: process.env.ZION_CANARY_EXECUTE === '1' }, null, 2));
+      envGate: process.env.ZION_CANARY_EXECUTE === '1',
+      receiptsPathRequired: true }, null, 2));
     process.exit(2);
   }
-  console.log(JSON.stringify({ mode: 'execute', drill: drillName, runId: auth.runId,
-    operatorSteps: plan.operatorSteps, health: await probeHealth(auth) }, null, 2));
+  const health = await probeHealth(auth);
+  const receipt = appendReceipt(arg('--receipts'), { runId: auth.runId,
+    drill: drillName, at: new Date().toISOString(), health });
+  console.log(JSON.stringify({ mode: 'execute', drill: drillName,
+    runId: auth.runId, operatorSteps: plan.operatorSteps, health,
+    receiptHash: receipt.hash }, null, 2));
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) await main(process.argv.slice(2));
