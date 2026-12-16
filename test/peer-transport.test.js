@@ -214,6 +214,38 @@ test('genesis-enabled peers authenticate a challenge-response handshake before a
   assert.equal(received.payload.nonce, 'genesis-handshake');
 });
 
+test('reconnect evicts the zombie session of the same peer and direction', async t => {
+  // Mass reconnect (e.g. relay restart): a peer redials while its old
+  // half-open session still occupies a connection slot. Without eviction
+  // every reconnect doubles slots until maxConnections refuses honest peers.
+  const genesis = testGenesis();
+  let received;
+  const server = new PeerTransport({ identity: createNodeIdentity(), protocolGenesis: genesis, maxConnections: 4, onMessage: async message => { received = message; } });
+  const address = await server.listen();
+  t.after(() => server.close());
+  const client = new PeerTransport({ identity: createNodeIdentity(), protocolGenesis: genesis });
+  const clientAddress = await client.listen();
+  t.after(() => client.close());
+  const authedOnServer = () => [...server.connections].filter(s => s.__zionSession?.authenticated && !s.destroyed);
+  // Mutual dial: server also holds an outbound session to the same peer.
+  const outbound = await server.connect('127.0.0.1', clientAddress.port);
+  t.after(() => outbound.destroy());
+  await waitFor(() => outbound.__zionSession?.authenticated);
+  // First inbound session, then a reconnect while the first is still open
+  // (zombie: no FIN ever arrives from the dead path).
+  const zombie = await client.connect('127.0.0.1', address.port);
+  t.after(() => zombie.destroy());
+  await waitFor(() => zombie.__zionSession?.authenticated && authedOnServer().length === 2);
+  const fresh = await client.connect('127.0.0.1', address.port);
+  t.after(() => fresh.destroy());
+  await waitFor(() => fresh.__zionSession?.authenticated);
+  // Newest inbound wins: zombie evicted, outbound session untouched.
+  await waitFor(() => zombie.destroyed && authedOnServer().length === 2);
+  assert.equal(outbound.destroyed, false, 'opposite-direction session must survive');
+  client.send(fresh, { type: 'PING', nonce: 'after-zombie-eviction' });
+  await waitFor(() => received?.payload?.nonce === 'after-zombie-eviction');
+});
+
 test('genesis-enabled peers reject different network IDs before application messages', async t => {
   const server = new PeerTransport({ identity: createNodeIdentity(), protocolGenesis: testGenesis('Zion A') });
   const address = await server.listen();

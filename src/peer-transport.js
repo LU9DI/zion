@@ -935,6 +935,21 @@ export class PeerTransport {
           session.boundNodeId = checked.nodeId;
           session.peerNodeId = checked.nodeId;
           session.authenticated = true;
+          // Zombie-session eviction: a peer that redials (mass reconnect
+          // after a relay/bootstrap restart) leaves its old half-open
+          // session occupying a slot until the idle timeout. Newest
+          // authenticated session wins per peer and direction, so
+          // reconnects cannot double-book maxConnections and lock out
+          // honest peers. Only the identity key holder can authenticate,
+          // so eviction can only ever drop the peer's own stale session;
+          // the opposite direction (mutual dial) is a distinct session
+          // and survives.
+          for (const other of [...this.connections]) {
+            if (other === socket || other.destroyed) continue;
+            const otherSession = other.__zionSession;
+            if (otherSession?.boundNodeId === checked.nodeId &&
+                otherSession.inbound === session.inbound) other.destroy();
+          }
           for (const wake of session.authWaiters.splice(0)) wake(true);
           if (session.pendingLeaseReceipt) {
             const lease = session.pendingLeaseReceipt;
