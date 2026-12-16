@@ -59,12 +59,12 @@ export class SocialSessionAuthority {
 
   constructor(options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
-        Reflect.ownKeys(options).some(k => !['identityDirectory', 'now', 'challengeTtlMs', 'sessionTtlMs', 'maxPendingChallenges', 'maxSessions', 'maxPendingChallengesPerIdentity', 'pruneIntervalMs'].includes(k))) {
+        Reflect.ownKeys(options).some(k => !['identityDirectory', 'now', 'challengeTtlMs', 'sessionTtlMs', 'maxPendingChallenges', 'maxSessions', 'maxPendingChallengesPerIdentity', 'pruneIntervalMs', 'revokedIdentityIds'].includes(k))) {
       throw new TypeError('Unknown social session authority option');
     }
     const { identityDirectory, now = () => Date.now(), challengeTtlMs = DEFAULT_CHALLENGE_TTL_MS,
       sessionTtlMs = DEFAULT_SESSION_TTL_MS, maxPendingChallenges = 10_000, maxSessions = 100_000,
-      maxPendingChallengesPerIdentity = 5, pruneIntervalMs = 1_000 } = options;
+      maxPendingChallengesPerIdentity = 5, pruneIntervalMs = 1_000, revokedIdentityIds = null } = options;
     if (!identityDirectory || typeof identityDirectory.getById !== 'function') throw new TypeError('identityDirectory.getById is required');
     if (typeof now !== 'function') throw new TypeError('now must be a function');
     if (!Number.isSafeInteger(challengeTtlMs) || challengeTtlMs < 5_000 || challengeTtlMs > 5 * 60_000) throw new RangeError('challengeTtlMs must be 5000..300000');
@@ -75,7 +75,21 @@ export class SocialSessionAuthority {
     this.identityDirectory = identityDirectory; this.now = now; this.challengeTtlMs = challengeTtlMs;
     this.sessionTtlMs = sessionTtlMs; this.maxPendingChallenges = maxPendingChallenges; this.maxSessions = maxSessions;
     this.maxPendingChallengesPerIdentity = maxPendingChallengesPerIdentity; this.pruneIntervalMs = pruneIntervalMs;
+    // Optional identity tombstone seed (array snapshot or live Set,
+    // docs/session-authority-tombstone-seed.md): a restarted authority
+    // need not replay revokeIdentity() per id before first use. Wins
+    // over directory admission at challenge/session/authenticate.
+    if (revokedIdentityIds !== null) {
+      const ids = revokedIdentityIds instanceof Set ? [...revokedIdentityIds] : revokedIdentityIds;
+      if (!Array.isArray(ids) || ids.length > 4096 ||
+          ids.some(id => typeof id !== 'string' || id.length < 1 || id.length > 128 || /[\r\n\0]/.test(id))) {
+        throw new TypeError('revokedIdentityIds must be an array/Set of at most 4096 bounded identity ids');
+      }
+    }
+    this.revokedIdentityIds = revokedIdentityIds instanceof Set ? revokedIdentityIds
+      : revokedIdentityIds === null ? null : new Set(revokedIdentityIds);
   }
+  #tombstoned(identityId) { return this.revokedIdentityIds?.has(identityId) === true; }
 
   #trackInFlight(identityId) {
     this.#inFlightByIdentity.set(identityId, (this.#inFlightByIdentity.get(identityId) ?? 0) + 1);
@@ -101,11 +115,12 @@ export class SocialSessionAuthority {
     if (typeof identityId !== 'string' || identityId.length < 1 || identityId.length > 128) {
       throw Object.assign(new Error('identity_not_found'), { code: 'IDENTITY_NOT_FOUND' });
     }
+    if (this.#tombstoned(identityId)) throw Object.assign(new Error('identity_not_found'), { code: 'IDENTITY_NOT_FOUND' });
     this.#maybePrune();
     const generation = this.#trackInFlight(identityId);
     try {
       const profile = await this.identityDirectory.getById(identityId);
-      if (!profile || this.#revokedSince(identityId, generation)) throw Object.assign(new Error('identity_not_found'), { code: 'IDENTITY_NOT_FOUND' });
+      if (!profile || this.#tombstoned(identityId) || this.#revokedSince(identityId, generation)) throw Object.assign(new Error('identity_not_found'), { code: 'IDENTITY_NOT_FOUND' });
       if (this.#challenges.size >= this.maxPendingChallenges) this.#prune();
       if (this.#challenges.size >= this.maxPendingChallenges) throw Object.assign(new Error('challenge_capacity_reached'), { code: 'CAPACITY' });
       // identityIds are public and this endpoint is unauthenticated, so the
@@ -153,7 +168,7 @@ export class SocialSessionAuthority {
     catch (error) { this.#untrackInFlight(challenge.identityId); throw error; }
     // Fence: a revokeIdentity() that ran during the directory lookup must
     // win over this in-flight login, even though it saw no session yet.
-    const revoked = this.#revokedSince(challenge.identityId, generation);
+    const revoked = this.#tombstoned(challenge.identityId) || this.#revokedSince(challenge.identityId, generation);
     this.#untrackInFlight(challenge.identityId);
     if (revoked) throw Object.assign(new Error('invalid_or_expired_challenge'), { code: 'INVALID_PROOF' });
     if (!profile) throw Object.assign(new Error('identity_not_found'), { code: 'IDENTITY_NOT_FOUND' });
@@ -179,7 +194,7 @@ export class SocialSessionAuthority {
     const key = digest(token);
     const session = this.#sessions.get(key);
     if (!session) return null;
-    if (session.expiresAt <= this.now()) { this.#sessions.delete(key); return null; }
+    if (session.expiresAt <= this.now() || this.#tombstoned(session.identityId)) { this.#sessions.delete(key); return null; }
     // Hash lookup avoids retaining the bearer token itself in memory.
     return Object.freeze({ identityId: session.identityId, expiresAt: session.expiresAt });
   }

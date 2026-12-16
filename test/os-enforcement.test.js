@@ -74,3 +74,62 @@ test('linux cgroup adapter refuses extra presented option fields', () => {
       /Unknown linux cgroup adapter option/);
   }
 });
+
+function fakeFsWithIo() {
+  const fs = fakeFs('cpu memory pids io');
+  const origMkdir = fs.mkdir.bind(fs);
+  fs.mkdir = async p => {
+    await origMkdir(p);
+    for (const [name, value] of [
+      ['io.max', ''], ['cpu.stat', 'usage_usec 123456\nuser_usec 100000\n'],
+      ['memory.current', '1048576'], ['memory.peak', '2097152'],
+      ['pids.current', '2'],
+      ['io.stat', '8:0 rbytes=4096 wbytes=8192 rios=1 wios=2\n8:16 rbytes=1024 wbytes=0\n'],
+    ]) fs.files.set(path.join(p, name), value);
+  };
+  return fs;
+}
+
+test('disk I/O quota requires explicit device and io controller, reads back, still not complete', async t => {
+  if (process.platform !== 'linux') return t.skip('Linux-specific adapter');
+  const noDevice = new LinuxCgroupV2Adapter({ root: '/virtual', name: 'w1', fs: fakeFsWithIo() });
+  await assert.rejects(noDevice.initialize({ maxDiskWriteMiBps: 4 }), /ioDevice/);
+  const noController = new LinuxCgroupV2Adapter({ root: '/virtual', name: 'w2', fs: fakeFs() });
+  await assert.rejects(
+    noController.initialize({ ioDevice: '8:0', maxDiskWriteMiBps: 4 }), /io controller/);
+  const fs = fakeFsWithIo();
+  const adapter = new LinuxCgroupV2Adapter({ root: '/virtual', name: 'w3', fs });
+  const status = await adapter.initialize(
+    { ioDevice: '8:0', maxDiskReadMiBps: 8, maxDiskWriteMiBps: 4 });
+  assert.equal(status.capabilities.diskIo, true);
+  assert.equal(status.complete, false, 'network/thermal/user-activity still unenforced');
+  assert.equal(fs.files.get('/virtual/w3/io.max'),
+    `8:0 rbps=${8 * 1024 * 1024} wbps=${4 * 1024 * 1024}`);
+});
+
+test('usage accounting parses kernel counters; drift detection catches tampered ceilings', async t => {
+  if (process.platform !== 'linux') return t.skip('Linux-specific adapter');
+  const fs = fakeFsWithIo();
+  const adapter = new LinuxCgroupV2Adapter({ root: '/virtual', name: 'w4', fs });
+  await assert.rejects(adapter.readUsage(), /verified/);
+  await adapter.initialize({ ioDevice: '8:0', maxDiskWriteMiBps: 4 });
+  assert.deepEqual(await adapter.readUsage(), {
+    cpuUsageUsec: 123456, memoryCurrentBytes: 1048576,
+    memoryPeakBytes: 2097152, pidsCurrent: 2,
+    diskReadBytes: 5120, diskWriteBytes: 8192,
+  });
+  assert.deepEqual(await adapter.verifyLimits(), { ok: true, drift: [] });
+  fs.files.set('/virtual/w4/memory.max', 'max'); // external tampering
+  fs.files.set('/virtual/w4/io.max', '8:0 wbps=max');
+  const drifted = await adapter.verifyLimits();
+  assert.equal(drifted.ok, false);
+  assert.deepEqual([...drifted.drift].sort(), ['io.max', 'memory.max']);
+});
+
+test('governor limits map only CPU/memory onto cgroup ceilings', () => {
+  const mapped = LinuxCgroupV2Adapter.fromGovernorLimits(
+    { maxCpuPercent: 1, maxMemoryMiB: 128, maxDiskMiB: 2048, maxUploadKiBps: 128 });
+  assert.deepEqual(mapped, { maxCpuPercent: 1, maxMemoryMiB: 128, maxPids: 8 });
+  assert.throws(() => LinuxCgroupV2Adapter.fromGovernorLimits(
+    { maxCpuPercent: 0, maxMemoryMiB: 128 }), /cannot map/);
+});

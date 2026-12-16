@@ -5,6 +5,8 @@ import { randomBytes } from 'node:crypto';
 import { signPeerFrame, verifyPeerMessage, ReplayGuard, PeerRateLimiter } from './peer-security.js';
 import { calculateNetworkId, validateGenesisDocument } from './protocol-genesis.js';
 import { validateProtocolOperation } from './protocol-operation-validator.js';
+import { assessTlsMaterial, normalizeTlsFingerprint, peerCertificateFingerprint, peerCertificateNodeId } from './tls-identity.js';
+import { createHandshakeRedemptionProof, createLeaseReceipt, validateLeaseReceipt } from './voucher-store-admission.js';
 
 const MAX_FRAME_BYTES = 256 * 1024;
 const isLoopbackAddress = host => {
@@ -22,6 +24,21 @@ const MAX_QUEUED_FRAME_BYTES_PER_SOCKET = 4; // multiplier of the configured max
 const MAX_THROTTLE_MS = 5_000;
 const MAX_THROTTLE_WAITS = 8;
 const DEFAULT_TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED']);
+// Opt-in wire types: have/want reveals the probed chunk hash to the peer,
+// and content revocations must only reach nodes whose operator opted in
+// to receiving them (trust is still decided locally, see content-safety).
+const HAVE_WANT_TYPES = ['HAVE_CHUNK', 'HAVE_CHUNK_RESULT'];
+const CONTENT_REVOCATION_TYPES = ['CONTENT_REVOCATION'];
+// Peer discovery reveals endpoints the node knows; opt-in both ends.
+const PEER_DISCOVERY_TYPES = ['PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE',
+  'RELAY_DISCOVERY_ANNOUNCE', 'RELAY_DISCOVERY_REQUEST', 'RELAY_DISCOVERY_RESPONSE',
+  'NAT_PROBE_REQUEST', 'NAT_PROBE_RESPONSE'];
+// Relay frames let outbound-only nodes reach each other via a reachable
+// relay; opt-in both ends, see peer-relay.js for the trust limits.
+const RELAY_TYPES = ['RELAY_REGISTER', 'RELAY_REGISTERED', 'RELAY_SEND', 'RELAY_DELIVER', 'RELAY_RESULT', 'RELAY_KEY_QUERY', 'RELAY_KEY'];
+// Origin-signed gossip hints (peer/chunk transitions); opt-in both ends,
+// see gossip-mesh.js. Reveals chunk/peer hashes to connected peers.
+const GOSSIP_TYPES = ['GOSSIP_EVENT'];
 
 /**
  * Minimal authenticated newline-framed TCP transport.
@@ -48,7 +65,7 @@ export class PeerTransport {
     socketRateLimiter = new PeerRateLimiter({ capacity: 256, refillPerSecond: 200 }),
     // Global pre-verification budget caps CPU across rapid reconnects that obtain fresh socket IDs.
     globalRateLimiter = new PeerRateLimiter({ capacity: 4096, refillPerSecond: 2000, maxPeers: 1 }), transferScheduler = null,
-    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now() } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now'], 'peer transport');
+    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, requireTlsIdentityBinding = false, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null, authorizePeer = null, revokedNodeIds = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'requireTlsIdentityBinding', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt', 'authorizePeer', 'revokedNodeIds'], 'peer transport');
     if (!identity?.privateKey || typeof identity.nodeId !== 'string') throw new TypeError('A node identity is required');
     if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid bind address');
     if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 256) throw new RangeError('Invalid transport limits');
@@ -56,6 +73,22 @@ export class PeerTransport {
     if (!Number.isSafeInteger(frameAssemblyTimeoutMs) || frameAssemblyTimeoutMs < 100 || frameAssemblyTimeoutMs > 60_000) throw new RangeError('Invalid frame assembly timeout');
     if (!Number.isSafeInteger(admissionRecheckIntervalMs) || admissionRecheckIntervalMs < 0 || admissionRecheckIntervalMs > 3_600_000) throw new RangeError('Invalid admission recheck interval');
     if (typeof onMessage !== 'function') throw new TypeError('onMessage must be a function');
+    // Opt-in peer authorizer + tombstones (default off; docs/peer-transport-authorizer.md):
+    // authorizePeer(nodeId) synchronous exact-true fail-closed; revokedNodeIds
+    // (array snapshot or live Set) wins over authorizer/allowlist/controller.
+    if (authorizePeer !== null && typeof authorizePeer !== 'function') throw new TypeError('authorizePeer must be a function or null');
+    if (revokedNodeIds !== null) {
+      const ids = revokedNodeIds instanceof Set ? [...revokedNodeIds] : revokedNodeIds;
+      if (!Array.isArray(ids) || ids.length > 4096 ||
+          ids.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id))) {
+        throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 SHA-256 node IDs');
+      }
+      if (ids.includes(identity.nodeId)) throw new Error('Own node identity is revoked');
+    }
+    this.authorizePeer = authorizePeer;
+    this.revokedNodeIds = revokedNodeIds instanceof Set ? revokedNodeIds
+      : revokedNodeIds === null ? new Set() : new Set(revokedNodeIds);
+    if (typeof allowHaveWant !== 'boolean' || typeof allowContentRevocation !== 'boolean' || typeof allowPeerDiscovery !== 'boolean' || typeof allowRelay !== 'boolean' || typeof allowGossip !== 'boolean' || typeof requireTlsIdentityBinding !== 'boolean') throw new TypeError('allowHaveWant/allowContentRevocation/allowPeerDiscovery/allowRelay/allowGossip/requireTlsIdentityBinding must be boolean');
     if (!['legacy', 'official'].includes(networkMode)) throw new TypeError('networkMode must be legacy or official');
     if (networkMode === 'official' && protocolGenesis === null) throw new Error('Official Zion network mode requires a reviewed protocol genesis');
     if (trustedPeerIds !== null && (!Array.isArray(trustedPeerIds) || trustedPeerIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)))) throw new TypeError('trustedPeerIds must be null or an array of SHA-256 node IDs');
@@ -68,6 +101,41 @@ export class PeerTransport {
     if (!isLoopbackHost(host) && !tlsReady) throw new Error('Non-loopback binding requires mutual TLS options (key, cert, ca); signed messages alone do not encrypt transport');
     if (tlsOptions !== null && !tlsReady) throw new TypeError('tlsOptions must provide key, cert, and CA material for mutual TLS');
     this.tlsOptions = tlsReady ? tlsOptions : null;
+    this.requireTlsIdentityBinding = requireTlsIdentityBinding;
+    if (requireTlsIdentityBinding) {
+      if (!this.tlsOptions) throw new Error('requireTlsIdentityBinding requires mutual TLS options');
+      // Fail at startup, not at first peer handshake: own certificate must
+      // be in its validity window, match its key, and be bound to this
+      // nodeId (URI SAN zion:node:<nodeId> or CN=nodeId; see tls-identity.js).
+      const assessed = assessTlsMaterial(this.tlsOptions,
+        { expectedNodeId: identity.nodeId, now: now() });
+      if (assessed.action === 'rotate-now') {
+        throw new Error(`TLS material unusable for identity binding: ${assessed.problems.join(', ')}`);
+      }
+      this.tlsLifecycle = assessed;
+    }
+    // Opt-in certificate revocation (default empty = previous behavior):
+    // operator-supplied SHA-256 fingerprints of CA-issued certs that must
+    // no longer speak, even though the CA chain still validates. This is
+    // a local denylist, not CRL/OCSP distribution.
+    if (!Array.isArray(tlsRevokedFingerprints) || tlsRevokedFingerprints.length > 1024) {
+      throw new TypeError('tlsRevokedFingerprints must be an array of at most 1024 fingerprints');
+    }
+    this.tlsRevokedFingerprints = new Set(tlsRevokedFingerprints.map(fp => {
+      const normalized = normalizeTlsFingerprint(fp);
+      if (!normalized) throw new TypeError('tlsRevokedFingerprints entries must be SHA-256 fingerprints');
+      return normalized;
+    }));
+    if (this.tlsRevokedFingerprints.size && !this.tlsOptions) {
+      throw new Error('tlsRevokedFingerprints requires mutual TLS options');
+    }
+    if (this.tlsRevokedFingerprints.size) {
+      const own = normalizeTlsFingerprint(
+        assessTlsMaterial(this.tlsOptions, { now: now() }).fingerprint256);
+      if (own && this.tlsRevokedFingerprints.has(own)) {
+        throw new Error('Own TLS certificate is revoked');
+      }
+    }
     this.tlsHandshakeTimeoutMs = tlsHandshakeTimeoutMs;
     this.frameAssemblyTimeoutMs = frameAssemblyTimeoutMs;
     this.admissionRecheckIntervalMs = admissionRecheckIntervalMs;
@@ -79,11 +147,49 @@ export class PeerTransport {
     if (admissionController !== null && (networkMode !== 'official' || !protocolGenesis || !trustedPeerIds || trustedPeerIds.length === 0 || typeof admissionController.admit !== 'function' || typeof admissionController.isAdmitted !== 'function')) throw new Error('Invite admission requires an official network, genesis, bootstrap allowlist, and compatible admission controller');
     if (!Array.isArray(admissionVouchers) || admissionVouchers.length > 16) throw new TypeError('admissionVouchers must be an array of at most 16 vouchers');
     if (admissionVouchers.length && (networkMode !== 'official' || !protocolGenesis)) throw new Error('Admission vouchers require an official network with a protocol genesis');
+    // Opt-in store-voucher wire binding (default off both ends): the ACK
+    // presenter proves voucher possession bound to this handshake; the
+    // verifier redeems it into a lease. Requires the genesis handshake;
+    // mTLS defaults are unchanged.
+    if (storeVoucherAdmission !== null &&
+        (typeof storeVoucherAdmission?.redeemFromHandshake !== 'function' ||
+         typeof storeVoucherAdmission?.isAdmitted !== 'function' ||
+         typeof storeVoucherAdmission?.leaseOf !== 'function' || !protocolGenesis)) {
+      throw new Error('Store voucher admission requires a genesis handshake and a compatible admission instance');
+    }
+    if (storeVoucherRedemption !== null &&
+        (!protocolGenesis || !storeVoucherRedemption?.voucher ||
+         storeVoucherRedemption.voucher.subjectNodeId !== identity.nodeId ||
+         Reflect.ownKeys(storeVoucherRedemption).some(k => !['voucher', 'requestedBytes', 'failureDomain', 'requestLeaseReceipt', 'renewLease'].includes(k)) ||
+         (storeVoucherRedemption.requestLeaseReceipt !== undefined &&
+          typeof storeVoucherRedemption.requestLeaseReceipt !== 'boolean') ||
+        (storeVoucherRedemption.renewLease !== undefined &&
+          typeof storeVoucherRedemption.renewLease !== 'boolean'))) {
+      throw new Error('Store voucher redemption requires a genesis handshake and a voucher for this node identity');
+    }
+    // Lease receipt is opt-in on both ends: the presenter requests it in
+    // the ACK and must supply the callback that receives it; a presenter
+    // that does not request one is sent none (previous wire behavior).
+    if ((onStoreLeaseReceipt !== null && typeof onStoreLeaseReceipt !== 'function') ||
+        (onStoreLeaseReceipt !== null && storeVoucherRedemption === null) ||
+        (storeVoucherRedemption?.requestLeaseReceipt && onStoreLeaseReceipt === null)) {
+      throw new Error('Store lease receipt requires store voucher redemption and an onStoreLeaseReceipt callback');
+    }
+    this.onStoreLeaseReceipt = onStoreLeaseReceipt;
+    this.storeVoucherAdmission = storeVoucherAdmission;
+    this.storeVoucherRedemption = storeVoucherRedemption === null ? null
+      : Object.freeze({ ...storeVoucherRedemption });
     this.integrityGuard = integrityGuard;
     this.admissionController = admissionController;
     this.admissionVouchers = Object.freeze([...admissionVouchers]);
     this.admittedPeerIds = new Set();
-    this.maxFrameBytes = maxFrameBytes; this.maxMessageBytes = this.genesis?.limits.maxMessageBytes ?? maxFrameBytes; this.allowedTypes = new Set(allowedTypes); this.trustedPeerIds = trustedPeerIds === null ? null : new Set(trustedPeerIds); this.onMessage = onMessage;
+    this.maxFrameBytes = maxFrameBytes; this.maxMessageBytes = this.genesis?.limits.maxMessageBytes ?? maxFrameBytes; this.allowedTypes = new Set(allowedTypes);
+    if (allowHaveWant) for (const type of HAVE_WANT_TYPES) this.allowedTypes.add(type);
+    if (allowContentRevocation) for (const type of CONTENT_REVOCATION_TYPES) this.allowedTypes.add(type);
+    if (allowPeerDiscovery) for (const type of PEER_DISCOVERY_TYPES) this.allowedTypes.add(type);
+    if (allowRelay) for (const type of RELAY_TYPES) this.allowedTypes.add(type);
+    if (allowGossip) for (const type of GOSSIP_TYPES) this.allowedTypes.add(type);
+    this.allowHaveWant = allowHaveWant; this.allowContentRevocation = allowContentRevocation; this.allowPeerDiscovery = allowPeerDiscovery; this.allowRelay = allowRelay; this.allowGossip = allowGossip; this.trustedPeerIds = trustedPeerIds === null ? null : new Set(trustedPeerIds); this.onMessage = onMessage;
     this.replayGuard = replayGuard; this.rateLimiter = rateLimiter; this.unauthenticatedRateLimiter = unauthenticatedRateLimiter; this.socketRateLimiter = socketRateLimiter; this.globalRateLimiter = globalRateLimiter; this.transferScheduler = transferScheduler; this.now = now;
     this.networkId = this.genesis ? calculateNetworkId(this.genesis) : null;
     this.connections = new Set(); this.inFlightMessages = new Set(); this.pendingConnections = 0; this.pendingOutboundSockets = new Set(); this.pendingOutboundSettlements = new Set(); this.serverSockets = new Set(); this.pendingInboundTlsSockets = new Set(); this.server = null; this.started = false; this.starting = false; this.closing = false; this.quarantined = false; this.closeOperations = 0; this.closeCompletion = null;
@@ -190,6 +296,27 @@ export class PeerTransport {
     }
   }
 
+  // Tombstone wins, then exact-true authorizer; neither configured = admitted.
+  #peerAdmitted(nodeId) {
+    if (this.revokedNodeIds.has(nodeId)) return false;
+    if (!this.authorizePeer) return true;
+    try { return this.authorizePeer(nodeId) === true; } catch { return false; }
+  }
+
+  /** Tombstone a peer now: live sessions destroyed, future frames/send refused. */
+  revokePeer(nodeId) {
+    if (!/^[a-f0-9]{64}$/.test(nodeId ?? '')) throw new TypeError('Invalid nodeId');
+    this.revokedNodeIds.add(nodeId);
+    this.admittedPeerIds.delete(nodeId);
+    let destroyed = 0;
+    for (const socket of [...this.connections]) {
+      const session = socket.__zionSession;
+      const peerNodeId = session?.boundNodeId ?? (this.genesis ? null : session?.peerNodeId);
+      if (peerNodeId === nodeId && !socket.destroyed) { socket.destroy(); destroyed++; }
+    }
+    return Object.freeze({ nodeId, destroyed });
+  }
+
   /**
    * Replace the bootstrap allowlist live, without reconfiguring or
    * restarting the transport. Removing an identity revokes it immediately:
@@ -248,6 +375,72 @@ export class PeerTransport {
     return Object.freeze([...this.trustedPeerIds]);
   }
 
+  // Fail closed only when the operator opted into a denylist: with a
+  // non-empty list an unidentifiable peer certificate is refused too.
+  #tlsPeerRevoked(socket) {
+    if (!this.tlsRevokedFingerprints.size) return false;
+    const fp = peerCertificateFingerprint(socket);
+    return !fp || this.tlsRevokedFingerprints.has(fp);
+  }
+
+  /**
+   * Revoke one peer certificate by SHA-256 fingerprint at runtime
+   * (opt-in lifecycle; docs/mtls-lifecycle.md). Live sessions presenting
+   * it are destroyed immediately; future inbound/outbound handshakes
+   * with it are refused. Other certificates for the same nodeId (e.g.
+   * after rotation) are unaffected. Idempotent.
+   */
+  revokeTlsCertificate(fingerprint) {
+    if (!this.tlsOptions) throw new Error('Certificate revocation requires mutual TLS options');
+    const normalized = normalizeTlsFingerprint(fingerprint);
+    if (!normalized) throw new TypeError('fingerprint must be a SHA-256 fingerprint');
+    this.tlsRevokedFingerprints.add(normalized);
+    let destroyed = 0;
+    for (const socket of [...this.connections]) {
+      const fp = socket.__zionSession?.tlsFingerprint
+        ?? peerCertificateFingerprint(socket);
+      if (fp === normalized) { socket.destroy(); destroyed++; }
+    }
+    return Object.freeze({ fingerprint: normalized, destroyed });
+  }
+
+  /**
+   * Rotate own mTLS material without restart (opt-in lifecycle).
+   * New material is assessed first (validity window, key match, and
+   * nodeId binding when required; revoked fingerprints refused); on
+   * any problem this throws and the previous material stays in use.
+   * Applies to new inbound handshakes (server secure context) and new
+   * outbound dials; established sessions are not torn down -- revoke
+   * the old fingerprint explicitly if it must stop speaking at once.
+   */
+  rotateTlsMaterial(tlsOptions) {
+    if (!this.tlsOptions) throw new Error('TLS rotation requires mutual TLS options');
+    const hasMaterial = value => Buffer.isBuffer(value) ? value.length > 0
+      : typeof value === 'string' ? value.trim().length > 0
+        : Array.isArray(value) ? value.length > 0 && value.every(item => hasMaterial(item)) : false;
+    if (!tlsOptions || !hasMaterial(tlsOptions.key) ||
+        !hasMaterial(tlsOptions.cert) || !hasMaterial(tlsOptions.ca)) {
+      throw new TypeError('tlsOptions must provide key, cert, and CA material for mutual TLS');
+    }
+    const assessed = assessTlsMaterial(tlsOptions, {
+      expectedNodeId: this.requireTlsIdentityBinding ? this.identity.nodeId : null,
+      now: this.now() });
+    if (assessed.action === 'rotate-now') {
+      throw new Error(`TLS material unusable for rotation: ${assessed.problems.join(', ')}`);
+    }
+    const fp = normalizeTlsFingerprint(assessed.fingerprint256);
+    if (fp && this.tlsRevokedFingerprints.has(fp)) {
+      throw new Error('TLS material unusable for rotation: own-certificate-revoked');
+    }
+    if (this.server && typeof this.server.setSecureContext === 'function') {
+      this.server.setSecureContext({ ...tlsOptions, requestCert: true,
+        rejectUnauthorized: true, minVersion: 'TLSv1.2' });
+    }
+    this.tlsOptions = tlsOptions;
+    this.tlsLifecycle = assessed;
+    return assessed;
+  }
+
   #accept(socket) {
     // A connection event can race with shutdown; never register a new inbound
     // socket once close() has begun, even if the server accepted it just before close.
@@ -256,12 +449,14 @@ export class PeerTransport {
     // accepts must honor those reservations too, or mixed inbound/outbound traffic
     // can temporarily exceed the configured total connection budget.
     if (this.connections.size + this.pendingConnections >= this.maxConnections) { socket.destroy(); return; }
+    if (this.#tlsPeerRevoked(socket)) { socket.destroy(); return; }
     this.#attach(socket);
   }
 
   #attach(socket) {
     this.connections.add(socket);
     const session = { id: randomBytes(16).toString('hex'), localNonce: randomBytes(32).toString('hex'), remoteNonce: null, authenticated: !this.genesis };
+    if (this.tlsOptions) session.tlsFingerprint = peerCertificateFingerprint(socket);
     socket.__zionSession = session;
     socket.setTimeout(15_000, () => socket.destroy());
     socket.setNoDelay(true);
@@ -404,6 +599,7 @@ export class PeerTransport {
       if (this.quarantined) throw new Error('Transport quarantined before peer connection completed');
       if (this.closing || socket.destroyed) throw new Error('Transport closed before peer connection completed');
       if (this.connections.size + this.pendingInboundTlsSockets.size >= this.maxConnections) { socket.destroy(); throw new Error('Connection capacity reached'); }
+      if (this.#tlsPeerRevoked(socket)) { socket.destroy(); throw new Error('Peer TLS certificate revoked'); }
       this.#attach(socket);
       return socket;
     } catch (error) {
@@ -430,8 +626,25 @@ export class PeerTransport {
   #sendHandshake(socket, payload) {
     const boundPayload = payload?.type === 'ZION_HANDSHAKE' || payload?.type === 'ZION_HANDSHAKE_ACK'
       ? { ...payload, channelBinding: this.#channelBinding(socket) } : payload;
-    const handshakePayload = boundPayload?.type === 'ZION_HANDSHAKE' && this.admissionVouchers.length
+    let handshakePayload = boundPayload?.type === 'ZION_HANDSHAKE' && this.admissionVouchers.length
       ? { ...boundPayload, vouchers: this.admissionVouchers } : boundPayload;
+    if (boundPayload?.type === 'ZION_HANDSHAKE_ACK' && this.storeVoucherRedemption) {
+      // Proof bound to this session: both nonces + TLS channel binding.
+      // A captured ACK/proof cannot redeem on another connection.
+      const { voucher, requestedBytes, failureDomain, requestLeaseReceipt, renewLease } = this.storeVoucherRedemption;
+      handshakePayload = { ...boundPayload, storeVoucherRedemption: {
+        voucher,
+        ...(requestLeaseReceipt ? { requestLeaseReceipt: true } : {}),
+        ...(renewLease ? { renewLease: true } : {}),
+        ...(requestedBytes !== undefined ? { requestedBytes } : {}),
+        ...(failureDomain !== undefined ? { failureDomain } : {}),
+        proof: createHandshakeRedemptionProof(this.identity, {
+          networkId: this.networkId, proverNonce: boundPayload.nonce,
+          verifierNonce: boundPayload.echo,
+          channelBinding: boundPayload.channelBinding ?? null,
+          subjectNodeId: this.identity.nodeId, voucherId: voucher.id }),
+      } };
+    }
     const { frame } = signPeerFrame(this.identity, handshakePayload, { now: this.now() });
     if (frame.length > this.maxFrameBytes) { socket.destroy(); return; }
     socket.write(frame);
@@ -458,6 +671,18 @@ export class PeerTransport {
     const session = socket.__zionSession;
     const trustedByAllowlist = !this.trustedPeerIds || this.trustedPeerIds.has(checked.nodeId);
     if (!trustedByAllowlist && !this.admissionController) { socket.destroy(); return; }
+    if (!this.#peerAdmitted(checked.nodeId)) { socket.destroy(); return; }
+    // Identity binding: the TLS principal must be bound to the same nodeId
+    // that signed this frame. Without it any CA-issued certificate could
+    // carry frames for any nodeId, so certificate revocation/rotation
+    // would not fence the identity. Checked per frame (legacy mode has no
+    // handshake binding); the peer-certificate lookup is cached per socket.
+    if (this.requireTlsIdentityBinding) {
+      if (session && session.tlsNodeId === undefined) {
+        session.tlsNodeId = peerCertificateNodeId(socket);
+      }
+      if (!session || session.tlsNodeId !== checked.nodeId) { socket.destroy(); return; }
+    }
     // A genesis session is bound to the single identity that completed (or is
     // completing) its handshake. Without this binding, one admitted peer could
     // send application frames signed by fresh, never-admitted Sybil identities
@@ -491,6 +716,8 @@ export class PeerTransport {
         tierLimiter.refund?.(checked.nodeId);
         return;
       }
+      // Withdrawal/tombstone during awaited rate work fences every branch below.
+      if (!this.#peerAdmitted(checked.nodeId)) { socket.destroy(); return; }
       // Size comes from the canonical text verifyPeerMessage already built; no second serialisation.
       const payloadBytes = checked.payloadBytes;
       if (!Number.isSafeInteger(payloadBytes) || payloadBytes > this.maxMessageBytes || !checked.payload || typeof checked.payload !== 'object' || Array.isArray(checked.payload)) { socket.destroy(); return; }
@@ -537,6 +764,7 @@ export class PeerTransport {
             if (!admission?.ok && !admittedAfterAttempt) { socket.destroy(); return; }
             this.admittedPeerIds.add(checked.nodeId);
           }
+          if (!this.#peerAdmitted(checked.nodeId)) { socket.destroy(); return; }
           if (!acceptReplay()) { socket.destroy(); return; }
           session.boundNodeId = checked.nodeId;
           session.peerNodeId = checked.nodeId;
@@ -557,10 +785,66 @@ export class PeerTransport {
           // the update sweep already moved the bound session under
           // admission re-checks instead.
           if (this.trustedPeerIds && !this.trustedPeerIds.has(checked.nodeId) && !this.admissionController) { socket.destroy(); return; }
+          if (payload.storeVoucherRedemption !== undefined && this.storeVoucherAdmission) {
+            // Opt-in wire redemption: challenge derived from THIS session
+            // (prover nonce = ACK nonce, verifier nonce = our local nonce),
+            // subject must be the handshake peer. Invalid proof fails
+            // closed; an already-active lease (reconnect) is idempotent.
+            const presented = payload.storeVoucherRedemption;
+            if ((presented?.requestLeaseReceipt !== undefined &&
+                typeof presented.requestLeaseReceipt !== 'boolean') ||
+                (presented?.renewLease !== undefined &&
+                typeof presented.renewLease !== 'boolean')) {
+              socket.destroy(); return;
+            }
+            let outcome;
+            try {
+              outcome = this.storeVoucherAdmission.redeemFromHandshake({
+                voucher: presented?.voucher, proof: presented?.proof,
+                subjectPublicKeyPem: message.publicKeyPem,
+                requestedBytes: presented?.requestedBytes,
+                failureDomain: presented?.failureDomain,
+                renewLease: presented?.renewLease,
+                handshake: { networkId: this.networkId, proverNonce: payload.nonce,
+                  verifierNonce: session.localNonce,
+                  channelBinding: payload.channelBinding ?? null,
+                  peerNodeId: checked.nodeId } });
+            } catch { outcome = { ok: false }; }
+            const alreadyAdmitted = !outcome?.ok &&
+              outcome?.reason === 'already-admitted' &&
+              this.storeVoucherAdmission.isAdmitted(checked.nodeId);
+            if (!outcome?.ok && !alreadyAdmitted) {
+              socket.destroy(); return;
+            }
+            if (presented.requestLeaseReceipt === true) {
+              // Receipt for the minted (or already-held) lease, bound to
+              // this session; sent after authentication below. A lease
+              // that vanished meanwhile fails closed: the subject can
+              // reconnect and re-request idempotently.
+              session.pendingLeaseReceipt = outcome?.ok
+                ? outcome.lease : this.storeVoucherAdmission.leaseOf(checked.nodeId);
+              if (!session.pendingLeaseReceipt) { socket.destroy(); return; }
+            }
+          }
+          if (!this.#peerAdmitted(checked.nodeId)) { socket.destroy(); return; }
           if (!acceptReplay()) { socket.destroy(); return; }
           session.boundNodeId = checked.nodeId;
           session.peerNodeId = checked.nodeId;
           session.authenticated = true;
+          if (session.pendingLeaseReceipt) {
+            const lease = session.pendingLeaseReceipt;
+            session.pendingLeaseReceipt = null;
+            try {
+              const receipt = createLeaseReceipt({ lease,
+                verifierNodeId: this.identity.nodeId, networkId: this.networkId,
+                subjectNonce: payload.nonce, verifierNonce: session.localNonce,
+                channelBinding: payload.channelBinding ?? null });
+              const { frame } = signPeerFrame(this.identity,
+                { type: 'ZION_STORE_LEASE_RECEIPT', receipt }, { now: this.now() });
+              if (frame.length > this.maxFrameBytes) { socket.destroy(); return; }
+              socket.write(frame);
+            } catch { socket.destroy(); return; }
+          }
           return;
         }
         socket.destroy(); return;
@@ -577,6 +861,36 @@ export class PeerTransport {
       // are governed by the re-check just performed instead.
       if (this.trustedPeerIds && !this.trustedPeerIds.has(checked.nodeId) &&
           !session?.admittedViaController && !this.admissionController) { socket.destroy(); return; }
+      if (checked.payload?.type === 'ZION_STORE_LEASE_RECEIPT') {
+        // Internal opt-in type (like the handshake): accepted only on an
+        // authenticated genesis session where this node requested a
+        // receipt, once per session, bound to this session's nonces,
+        // network and channel, for this node, from the bound peer, and
+        // never above the presented voucher's quota ceiling.
+        let channelBinding;
+        try { channelBinding = this.#channelBinding(socket); }
+        catch { socket.destroy(); return; }
+        const receipt = checked.payload.receipt;
+        if (!this.genesis || !this.onStoreLeaseReceipt ||
+            !this.storeVoucherRedemption?.requestLeaseReceipt ||
+            session.storeLeaseReceiptReceived ||
+            Reflect.ownKeys(checked.payload).length !== 2 ||
+            checked.nodeId !== session.boundNodeId ||
+            !validateLeaseReceipt(receipt, {
+              networkId: this.networkId, subjectNonce: session.localNonce,
+              verifierNonce: session.remoteNonce, channelBinding,
+              subjectNodeId: this.identity.nodeId,
+              verifierNodeId: checked.nodeId,
+              maxQuotaBytes: this.storeVoucherRedemption.voucher.quotaBytes,
+              now: this.now() })) {
+          socket.destroy(); return;
+        }
+        if (!acceptReplay()) { socket.destroy(); return; }
+        session.storeLeaseReceiptReceived = true;
+        try { this.onStoreLeaseReceipt(Object.freeze({ ...receipt })); }
+        catch { socket.destroy(); }
+        return;
+      }
       if (!this.allowedTypes.has(checked.payload?.type)) { socket.destroy(); return; }
       if (this.networkMode === 'official') {
         const operation = validateProtocolOperation(checked.payload, { genesis: this.genesis, now: this.now() });
@@ -712,6 +1026,10 @@ export class PeerTransport {
     // session whose peer was removed from the live bootstrap allowlist
     // and is not governed by controller admission re-checks.
     const sessionPeerNodeId = socket.__zionSession?.boundNodeId ?? (this.genesis ? null : socket.__zionSession?.peerNodeId);
+    if (sessionPeerNodeId && !this.#peerAdmitted(sessionPeerNodeId)) {
+      socket.destroy();
+      throw new Error('Peer not admitted or revoked; send refused');
+    }
     if (sessionPeerNodeId && this.trustedPeerIds && !this.trustedPeerIds.has(sessionPeerNodeId) &&
         !socket.__zionSession?.admittedViaController && !this.admissionController) {
       socket.destroy();

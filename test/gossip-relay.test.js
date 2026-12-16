@@ -74,3 +74,64 @@ test('gossip refuses extra presented option fields', () => {
     assert.throws(() => relay.create(args), /Unknown gossip create option/);
   }
 });
+
+test('gossip transitions: delayed older event cannot resurrect expired peer/chunk', () => {
+  const identity = createNodeIdentity();
+  const peer = 'c'.repeat(64);
+  const mk = (now, type, extra = {}) =>
+    new GossipRelay({ now: () => now }).create({ identity, type, ttlMs: 60_000, ...extra });
+  let now = 10_000;
+  const relay = new GossipRelay({ now: () => now });
+  const expired = mk(9_000, 'peer-expired', { peerId: peer });
+  const seenOlder = mk(8_000, 'peer-seen', { peerId: peer });
+  assert.equal(relay.accept(expired).accepted, true);
+  const stale = relay.accept(seenOlder);
+  assert.equal(stale.accepted, false);
+  assert.equal(stale.reason, 'stale-transition');
+  assert.equal(stale.currentType, 'peer-expired');
+  // Newer transition wins and reports previous state.
+  const seenNewer = mk(9_500, 'peer-seen', { peerId: peer });
+  const accepted = relay.accept(seenNewer);
+  assert.equal(accepted.accepted, true);
+  assert.equal(accepted.transition.previousType, 'peer-expired');
+  assert.equal(accepted.transition.type, 'peer-seen');
+  // Same-timestamp conflict from same origin fails closed (first wins).
+  const conflict = mk(9_500, 'peer-expired', { peerId: peer });
+  assert.equal(relay.accept(conflict).reason, 'stale-transition');
+  // Chunk subject behaves the same; another origin may still disagree.
+  const gone = mk(9_600, 'chunk-unavailable', { chunkId: chunk });
+  const availOlder = mk(9_550, 'chunk-available', { chunkId: chunk });
+  assert.equal(relay.accept(gone).accepted, true);
+  assert.equal(relay.accept(availOlder).reason, 'stale-transition');
+  const other = createNodeIdentity();
+  const disagree = new GossipRelay({ now: () => 9_550 })
+    .create({ identity: other, type: 'chunk-available', chunkId: chunk, ttlMs: 60_000 });
+  assert.equal(relay.accept(disagree).accepted, true);
+  const snap = relay.transitionSnapshot();
+  assert.equal(snap.length, 3);
+  assert.ok(snap.every(t => t.expiresAt > now));
+});
+
+test('gossip tombstone outlives newer event expiry; subject capacity bounded', () => {
+  const identity = createNodeIdentity();
+  const peer = 'd'.repeat(64);
+  const mk = (now, type, ttlMs) => new GossipRelay({ now: () => now })
+    .create({ identity, type, peerId: peer, ttlMs });
+  let now = 100_000;
+  const relay = new GossipRelay({ now: () => now, maxTtlMs: 60_000 });
+  assert.equal(relay.accept(mk(99_000, 'peer-expired', 1_000)).accepted, true);
+  now = 101_000; // newer event expired, tombstone retained
+  assert.equal(relay.transitionSnapshot().length, 0);
+  // Older event with long TTL is still unexpired but must not resurrect.
+  assert.equal(relay.accept(mk(98_000, 'peer-seen', 60_000)).reason, 'stale-transition');
+  now = 99_000 + 60_001; // tombstone pruned; fresh newer event accepted
+  assert.equal(relay.accept(mk(now, 'peer-seen', 1_000)).accepted, true);
+  // Distinct subjects are bounded by maxEvents without evicting tombstones.
+  const small = new GossipRelay({ now: () => 1000, maxEvents: 1 });
+  const a = new GossipRelay({ now: () => 1000 })
+    .create({ identity, type: 'peer-seen', peerId: 'a'.repeat(64) });
+  const b = new GossipRelay({ now: () => 1001 })
+    .create({ identity, type: 'peer-seen', peerId: 'b'.repeat(64) });
+  assert.equal(small.accept(a).accepted, true);
+  assert.equal(small.accept(b).reason, 'capacity');
+});

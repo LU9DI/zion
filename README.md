@@ -1,6 +1,8 @@
 # Zion v0.33.32 — Production-oriented decentralized storage platform
 
-**Mission: build Zion as a production-grade decentralized storage and peer-to-peer cloud platform.** Production is the target for the architecture and engineering roadmap; production use must be gated by verified deployment, operational controls, and release-specific validation—not by the project label or passing unit tests alone.
+**Mission: build Zion as a production-grade decentralized storage and peer-to-peer cloud platform** — the complete, fair decentralized cloud (verified contributed space earns quota; nodes hold encrypted chunks without keys). That full objective stands; nothing below lowers it.
+
+**Current stage: alpha / research preview.** Alpha is a stage on the way to the objective above, not the ceiling: what is verified today is marked as such, and the remaining gates are listed honestly. Production is the target for the architecture and engineering roadmap; production use must be gated by verified deployment, operational controls, and release-specific validation—not by the project label or passing unit tests alone.
 
 Zion includes local storage and cryptographic primitives, resource-policy logic, signed Witness recovery, a bounded TCP peer transport with mutual-TLS admission requirements, and a cloud UI preview. The project is being engineered toward production operation. Capabilities described as experimental, adapter-based, local-only, or incomplete below must not be treated as fully deployed product features.
 
@@ -36,7 +38,7 @@ cargo test --locked
 
 Run these commands on a clean checkout and retain the CI results for the exact commit being evaluated. The repository commits `package-lock.json` and `Cargo.lock`; the Rust sidecar is tested locally and through CI, but application-level quota accounting is not the same as an OS-enforced quota. Unix directory sync and bounded reads improve local crash behavior; they do not certify cross-platform power-loss durability or resistance to coordinated distributed attacks.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [pesquisa/auditorias/AUDIT_CURRENT_ZION.md](pesquisa/auditorias/AUDIT_CURRENT_ZION.md) for architecture, contribution rules, security assumptions, known gaps, and release gates.
+Install/use steps and the pre-launch checklist: [docs/LAUNCH_CHECKLIST.md](docs/LAUNCH_CHECKLIST.md). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [pesquisa/auditorias/AUDIT_CURRENT_ZION.md](pesquisa/auditorias/AUDIT_CURRENT_ZION.md) for architecture, contribution rules, security assumptions, known gaps, and release gates.
 
 Consumer apps can call `ZionClient.upload()` and `ZionClient.download()` instead of orchestrating encryption and chunking directly. The client screens input locally, encrypts chunks with AES-256-GCM before passing them to a pluggable storage adapter, and keeps the file key outside the manifest. Do not use the in-memory adapter for real data. Production use requires a configured, integrated, and independently verified storage path and key-management flow.
 

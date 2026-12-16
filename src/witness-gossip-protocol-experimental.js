@@ -15,8 +15,9 @@
 // guard in witness-gossip-quorum-experimental.js, and finite contacts
 // never "qualify", so a run refuses unless the caller passes
 // acknowledgeExperimental:true.
-import { createHash, createPublicKey, sign, verify } from 'node:crypto';
-import { checkpointBytes } from './witness-cosigning.js';
+import { createHash, createPublicKey } from 'node:crypto';
+import { cachedEd25519Sign, cachedEd25519Verify, checkpointBytes }
+  from './witness-cosigning.js';
 import { createForkAnnouncement, evaluateWitnessGossipConfig,
   isValidForkAnnouncement, validateWitnessGossipParameters,
   verifyEquivocationEvidence }
@@ -148,7 +149,7 @@ export class ExperimentalWitnessNode {
     if (!this.available) return { decision: 'unavailable' };
     if (this.malicious) // adversary: cosigns every fork, ignores gossip/state
       return { decision: 'cosigned',
-        signature: sign(null, checkpointBytes(checkpoint), this.cosigner.privateKey) };
+        signature: cachedEd25519Sign(this.cosigner.privateKey, checkpointBytes(checkpoint)) };
     if (this.knowsConflict(checkpoint)) return { decision: 'abstained-split' };
     try { return { decision: 'cosigned', signature: this.cosigner.cosign(checkpoint, proof) }; }
     catch { return { decision: 'refused' }; } // fork/rollback vs persisted state
@@ -200,7 +201,7 @@ export function verifyQuorumCertificate(cert, witnessPublicKeys, k) {
       const sig = Buffer.from(e.signature, 'base64');
       if (sig.length === 64 && memoizedVerify(
         `cert:${e.witness}:${cp.size}:${cp.root.toString('base64')}:${e.signature}`,
-        () => verify(null, bytes, key, sig))) { seen.add(e.witness); count++; }
+        () => cachedEd25519Verify(key, bytes, sig))) { seen.add(e.witness); count++; }
     }
   } catch { return { count: 0, quorum: false }; }
   return { count, quorum: count >= k };
@@ -307,7 +308,7 @@ export function verifyReleaseAuditHeadQuorum(head, signatures,
       const key = roster.get(e?.witness);
       if (!key || seen.has(e.witness)) continue; // one witness, one vote
       const sig = Buffer.from(e.signature, 'base64');
-      if (sig.length === 64 && verify(null, bytes, key, sig)) {
+      if (sig.length === 64 && cachedEd25519Verify(key, bytes, sig)) {
         seen.add(e.witness); count++;
       }
     }
@@ -341,8 +342,8 @@ export function attestReleaseAuditHead({ records, head, context = null,
           c.size === r.checkpoint.size && c.root === r.checkpoint.root))
         return null;
     }
-    return { witness: id, signature: sign(null,
-      releaseAuditHeadBytes(head), cosigner.privateKey).toString('base64') };
+    return { witness: id, signature: cachedEd25519Sign(cosigner.privateKey,
+      releaseAuditHeadBytes(head)).toString('base64') };
   } catch { return null; }
 }
 
@@ -366,8 +367,8 @@ export function createReleaseAuditEpochAnchorCheckpoint(
     throw new Error('invalid release audit epoch anchor checkpoint');
   const anchor = keyId(signer.publicKey);
   return { v: 1, kind: ANCHOR_KIND, anchor, subject, epoch, count,
-    signature: sign(null, anchorBytes(anchor, subject, epoch, count),
-      signer.privateKey).toString('base64') };
+    signature: cachedEd25519Sign(signer.privateKey,
+      anchorBytes(anchor, subject, epoch, count)).toString('base64') };
 }
 // Anchor keys: singular (original) or a list during key rotation --
 // a checkpoint must verify under a listed key whose id matches its
@@ -396,8 +397,9 @@ function parseAnchorCheckpoint(checkpoint, anchorKeys) {
         checkpoint.count) ||
       typeof checkpoint.signature !== 'string') bad();
   try {
-    if (!verify(null, anchorBytes(checkpoint.anchor, checkpoint.subject,
-        checkpoint.epoch, checkpoint.count), anchorPublicKey,
+    if (!cachedEd25519Verify(anchorPublicKey,
+        anchorBytes(checkpoint.anchor, checkpoint.subject,
+        checkpoint.epoch, checkpoint.count),
         Buffer.from(checkpoint.signature, 'base64'))) bad();
   } catch (e) {
     if (e.message ===
@@ -467,8 +469,9 @@ function parseAttesterState(state, cosigner, maxHeadsPerEpoch) {
   }
   const canonical = [...heads.entries()].sort(([a], [b]) => (a < b ? -1 : 1));
   try {
-    if (!verify(null, attesterStateBytes(witness, state.epoch, canonical),
-        cosigner.publicKey, Buffer.from(state.signature, 'base64'))) bad();
+    if (!cachedEd25519Verify(cosigner.publicKey,
+        attesterStateBytes(witness, state.epoch, canonical),
+        Buffer.from(state.signature, 'base64'))) bad();
   } catch (e) {
     if (e.message === 'invalid release audit attester state') throw e;
     bad();
@@ -569,9 +572,8 @@ export function createReleaseAuditAttester(cosigner,
         .sort(([a], [b]) => (a < b ? -1 : 1));
       return { v: 1, kind: ATTESTER_STATE_KIND, witness,
         epoch: lastEpoch, heads: sorted,
-        signature: sign(null,
-          attesterStateBytes(witness, lastEpoch, sorted),
-          cosigner.privateKey).toString('base64') };
+        signature: cachedEd25519Sign(cosigner.privateKey,
+          attesterStateBytes(witness, lastEpoch, sorted)).toString('base64') };
     },
   });
 }
@@ -649,7 +651,7 @@ function parseGuardState(state, { maxNoncesPerEpoch, maxOperators,
     try {
       if (state.signer !== keyId(stateSigner.publicKey) ||
           typeof state.signature !== 'string' ||
-          !verify(null, guardStateBytes(canonical), stateSigner.publicKey,
+          !cachedEd25519Verify(stateSigner.publicKey, guardStateBytes(canonical),
             Buffer.from(state.signature, 'base64'))) bad();
     } catch (e) {
       if (e.message === 'invalid freshness guard state') throw e;
@@ -756,8 +758,8 @@ export function createReleaseAuditFreshnessGuard(
       const out = { v: 1, kind: GUARD_STATE_KIND, operators };
       if (stateSigner) {
         out.signer = keyId(stateSigner.publicKey);
-        out.signature = sign(null, guardStateBytes(operators),
-          stateSigner.privateKey).toString('base64');
+        out.signature = cachedEd25519Sign(stateSigner.privateKey,
+          guardStateBytes(operators)).toString('base64');
       }
       return out;
     },
@@ -1262,8 +1264,8 @@ export function runExperimentalWitnessGossip({ nodes, views, checkpoints, operat
           if (att) releaseAuditHeadSignatures.push(att);
           else releaseAuditAttestRefusals++;
         } else releaseAuditHeadSignatures.push({ witness: node.id,
-          signature: sign(null, releaseAuditHeadBytes(releaseAuditHead),
-            node.cosigner.privateKey).toString('base64') });
+          signature: cachedEd25519Sign(node.cosigner.privateKey,
+            releaseAuditHeadBytes(releaseAuditHead)).toString('base64') });
       }
     }
   }

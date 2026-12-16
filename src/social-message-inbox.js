@@ -114,10 +114,10 @@ export class SocialMessageInbox {
   #envelopeKeys = new Set();
 
   constructor(options = {}) {
-    const known = ['filePath', 'now', 'ttlMs', 'maxMessages', 'maxPerRecipient', 'maxBytes', 'dualEnvelopePolicy'];
+    const known = ['filePath', 'now', 'ttlMs', 'maxMessages', 'maxPerRecipient', 'maxBytes', 'dualEnvelopePolicy', 'revokedIdentityIds'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
         Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown social message inbox option');
-    const { filePath, now = () => Date.now(), ttlMs = DEFAULT_TTL_MS, maxMessages = 10_000, maxPerRecipient = 500, maxBytes = 64 * 1024 * 1024, dualEnvelopePolicy = 'any' } = options;
+    const { filePath, now = () => Date.now(), ttlMs = DEFAULT_TTL_MS, maxMessages = 10_000, maxPerRecipient = 500, maxBytes = 64 * 1024 * 1024, dualEnvelopePolicy = 'any', revokedIdentityIds = null } = options;
     if (!['any', 'require', 'forbid'].includes(dualEnvelopePolicy)) throw new TypeError("dualEnvelopePolicy must be 'any', 'require' or 'forbid'");
     this.dualEnvelopePolicy = dualEnvelopePolicy;
     if (typeof filePath !== 'string' || filePath.length === 0) throw new TypeError('filePath is required');
@@ -128,6 +128,25 @@ export class SocialMessageInbox {
     this.maxMessages = maxMessages;
     this.maxPerRecipient = maxPerRecipient;
     this.maxBytes = maxBytes;
+    // Optional identity tombstone seed (array snapshot or live Set,
+    // docs/inbox-tombstone-seed.md): persisted envelopes from/to a
+    // revoked identity must not survive restart or be re-queued when
+    // the inbox is used without the node's guard. Opt-in/default-off.
+    if (revokedIdentityIds !== null) {
+      const ids = revokedIdentityIds instanceof Set ? [...revokedIdentityIds] : revokedIdentityIds;
+      if (!Array.isArray(ids) || ids.length > 4096 ||
+          ids.some(id => typeof id !== 'string' || id.length < 1 || id.length > 128 || /[\r\n\0]/.test(id))) {
+        throw new TypeError('revokedIdentityIds must be an array/Set of at most 4096 bounded identity ids');
+      }
+    }
+    this.revokedIdentityIds = revokedIdentityIds instanceof Set ? revokedIdentityIds
+      : revokedIdentityIds === null ? null : new Set(revokedIdentityIds);
+  }
+  #tombstoned(id) { return this.revokedIdentityIds?.has(id) === true; }
+  #assertNotTombstoned(envelope) {
+    for (const [id, error] of [[envelope.senderId, 'sender_forbidden'], [envelope.recipientId, 'recipient_forbidden']]) {
+      if (this.#tombstoned(id)) { const e = new Error(error); e.statusCode = 403; throw e; }
+    }
   }
 
   async init() {
@@ -150,6 +169,7 @@ export class SocialMessageInbox {
       this.#records = parsed.records.filter(record => record.queuedAt >= now - this.ttlMs && Number.isSafeInteger(record.envelope?.createdAt) && record.envelope.createdAt >= now - this.ttlMs);
       for (const record of this.#records) {
         validateEnvelope(record.envelope, now, this.ttlMs, this.dualEnvelopePolicy);
+        if (this.#tombstoned(record.envelope.senderId) || this.#tombstoned(record.envelope.recipientId)) continue;
         if (this.#recordBytes.has(record.queueId) || this.#envelopeKeys.has(`${record.envelope.senderId}\0${record.envelope.id}`)) {
           throw new Error('duplicate inbox record');
         }
@@ -158,6 +178,7 @@ export class SocialMessageInbox {
     } catch (error) {
       if (error.code !== 'ENOENT') throw new Error(`Unable to load social inbox: ${error.message}`);
     }
+    this.#records = this.#records.filter(r => this.#recordBytes.has(r.queueId));
     await this.#pruneAndPersist();
     this.#loaded = true;
     return this;
@@ -169,7 +190,9 @@ export class SocialMessageInbox {
     // persisted record always mirrors the load schema (safe integer >= 0).
     const queuedAt = this.#nowMs();
     validateEnvelope(envelope, queuedAt, this.ttlMs, this.dualEnvelopePolicy);
+    this.#assertNotTombstoned(envelope);
     return this.#mutate(() => {
+      this.#assertNotTombstoned(envelope);
       if (this.#envelopeKeys.has(`${envelope.senderId}\0${envelope.id}`)) {
         const duplicate = this.#records.find(r => r.envelope.senderId === envelope.senderId && r.envelope.id === envelope.id);
         return { accepted: true, duplicate: true, queuedAt: duplicate.queuedAt };
@@ -196,7 +219,7 @@ export class SocialMessageInbox {
     // and let the next real mutation persist the pruned state.
     const task = this.#writeChain.then(async () => {
       await this.#prune();
-      return this.#records.filter(r => r.envelope.recipientId === recipientId && r.queuedAt > after)
+      return this.#records.filter(r => r.envelope.recipientId === recipientId && !this.#tombstoned(recipientId) && !this.#tombstoned(r.envelope.senderId) && r.queuedAt > after)
         .sort((a, b) => a.queuedAt - b.queuedAt || a.queueId.localeCompare(b.queueId))
         .slice(0, limit).map(r => Object.freeze({ queueId: r.queueId, queuedAt: r.queuedAt, envelope: structuredClone(r.envelope) }));
     });
@@ -247,7 +270,7 @@ export class SocialMessageInbox {
     // every queued message instead of failing closed.
     const cutoff = this.#nowMs() - this.ttlMs;
     this.#records = this.#records.filter(r => {
-      const keep = r.queuedAt >= cutoff && r.envelope.createdAt >= cutoff;
+      const keep = r.queuedAt >= cutoff && r.envelope.createdAt >= cutoff && !this.#tombstoned(r.envelope.senderId) && !this.#tombstoned(r.envelope.recipientId);
       if (!keep) this.#unindexRecord(r);
       return keep;
     });

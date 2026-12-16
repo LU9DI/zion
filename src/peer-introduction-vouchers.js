@@ -61,16 +61,25 @@ export function createPeerIntroductionVoucher({ issuerIdentity, subjectNodeId, i
   return Object.freeze({ ...value, signature: sign(null, Buffer.from(canonical(value)), issuerIdentity.privateKey).toString('base64') });
 }
 /** Require independently pre-trusted introducers; duplicate vouchers from one issuer count only once. */
-export function verifyPeerIntroductionVouchers({ subjectNodeId, vouchers, trustedIssuerNodeIds, threshold = 2, now = Date.now(), maxVouchers = 64 } = {}) {
+export function verifyPeerIntroductionVouchers({ subjectNodeId, vouchers, trustedIssuerNodeIds, threshold = 2, now = Date.now(), maxVouchers = 64, revokedNodeIds = null } = {}) {
+  // Optional tombstone seed (array snapshot or live Set, <=4096,
+  // docs/introduction-voucher-tombstone-seed.md): revoked subject or
+  // issuer wins over trustedIssuerNodeIds. Absent = previous behavior;
+  // a malformed seed fails closed as invalid-input, never ignored.
+  const revokedIds = revokedNodeIds instanceof Set ? [...revokedNodeIds] : revokedNodeIds;
   if (!ID.test(subjectNodeId ?? '') || !Array.isArray(vouchers) || !Array.isArray(trustedIssuerNodeIds) ||
       trustedIssuerNodeIds.length > 4096 ||
+      (revokedNodeIds !== null && (!Array.isArray(revokedIds) || revokedIds.length > 4096 ||
+        revokedIds.some(id => !ID.test(id ?? '')))) ||
       !Number.isSafeInteger(maxVouchers) || maxVouchers < 1 || maxVouchers > 1024 ||
       !Number.isSafeInteger(threshold) || threshold < 1 || threshold > 16 || vouchers.length > maxVouchers ||
       !Number.isSafeInteger(now) || now < 0) return { ok:false, reason:'invalid-input', trustedIntroductions:0 };
+  const revoked = new Set(revokedIds ?? []);
+  if (revoked.has(subjectNodeId)) return Object.freeze({ ok:false, reason:'subject-revoked', trustedIntroductions:0 });
   const trusted = new Set(trustedIssuerNodeIds.filter(id => ID.test(id)));
   const accepted = new Set();
   for (const v of vouchers) {
-    if (!validateFields(v, now) || v.subjectNodeId !== subjectNodeId || !trusted.has(v.issuerNodeId) || accepted.has(v.issuerNodeId)) continue;
+    if (!validateFields(v, now) || v.subjectNodeId !== subjectNodeId || revoked.has(v.issuerNodeId) || !trusted.has(v.issuerNodeId) || accepted.has(v.issuerNodeId)) continue;
     try {
       if (verify(null, Buffer.from(canonical(v)), createPublicKey(v.issuerPublicKeyPem), decodeCanonicalSignature(v.signature))) accepted.add(v.issuerNodeId);
     } catch {}

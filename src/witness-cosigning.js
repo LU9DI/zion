@@ -118,6 +118,52 @@ export const checkpointBytes = (cp) => {
   return Buffer.from(`zion-checkpoint-v1\n${snap.size}\n${snap.root.toString('base64')}\n`);
 };
 
+// Bounded memoization of pure Ed25519 operations. Ed25519 signing is
+// deterministic (RFC 8032): same key object + same bytes always yield
+// the identical signature, and verify is a pure function of (key,
+// bytes, signature). KeyObjects are immutable, so caching by object
+// identity cannot change any result; it only avoids re-paying the
+// curve math when the same keys sign/verify the same checkpoints
+// repeatedly (the seeded witness experiments do this thousands of
+// times). Non-Ed25519 keys (e.g. ML-DSA, whose signing is randomized)
+// and non-KeyObject inputs bypass the cache entirely, preserving
+// their exact behavior including thrown errors. Maps are bounded and
+// cleared wholesale at the cap; cached signatures are copied out so
+// caller mutation cannot poison later hits.
+const signCache = new WeakMap(); // privateKey -> Map<sha256(bytes), Buffer>
+const verifyCache = new WeakMap(); // publicKey -> Map<sha256(bytes\0sig), bool>
+const CACHE_CAP = 2048;
+const cacheFor = (cache, key) => {
+  let m = cache.get(key);
+  if (!m) { m = new Map(); cache.set(key, m); }
+  if (m.size >= CACHE_CAP) m.clear();
+  return m;
+};
+export function cachedEd25519Sign(privateKey, bytes) {
+  if (!(privateKey instanceof KeyObject) ||
+      privateKey.asymmetricKeyType !== 'ed25519' ||
+      !(bytes instanceof Uint8Array))
+    return sign(null, bytes, privateKey);
+  const m = cacheFor(signCache, privateKey);
+  const id = H(bytes).toString('hex');
+  let sig = m.get(id);
+  if (!sig) { sig = sign(null, bytes, privateKey); m.set(id, sig); }
+  return Buffer.from(sig);
+}
+export function cachedEd25519Verify(publicKey, bytes, signature) {
+  if (!(publicKey instanceof KeyObject) ||
+      !(bytes instanceof Uint8Array) || !(signature instanceof Uint8Array))
+    return verify(null, bytes, publicKey, signature);
+  const m = cacheFor(verifyCache, publicKey);
+  const id = createHash('sha256').update(bytes).update('\0')
+    .update(signature).digest('hex');
+  let ok = m.get(id);
+  if (ok === undefined) {
+    ok = verify(null, bytes, publicKey, signature); m.set(id, ok);
+  }
+  return ok;
+}
+
 // Dual cosigning (opt-in, docs/DUAL_SAFETY_WITNESS_CYCLES.md cycle 3):
 // both signatures cover domain-separated bytes binding protocol, both
 // key ids, size and root; a v1 checkpoint signature cannot replay as
@@ -145,7 +191,7 @@ export class WitnessCosigner {
     // prove the pair matches at construction, fail closed otherwise.
     try {
       const probe = Buffer.from('zion-witness-keypair-check');
-      if (!verify(null, probe, publicKey, sign(null, probe, privateKey)))
+      if (!cachedEd25519Verify(publicKey, probe, cachedEd25519Sign(privateKey, probe)))
         throw new Error('mismatch');
     } catch { throw new Error('witness keypair mismatch'); }
     this.privateKey = privateKey;
@@ -189,7 +235,7 @@ export class WitnessCosigner {
     const cp = this.#checkConsistent(rawCp, proof);
     // Sign before advancing state: a signing failure (bad key) must
     // not leave `last` pointing at a checkpoint never cosigned.
-    const signature = sign(null, checkpointBytes(cp), this.privateKey);
+    const signature = cachedEd25519Sign(this.privateKey, checkpointBytes(cp));
     this.last = { size: cp.size, root: Buffer.from(cp.root) }; // cp already snapshot
     return signature;
   }
@@ -198,7 +244,7 @@ export class WitnessCosigner {
     requireMlDsaSupport();
     const cp = this.#checkConsistent(rawCp, proof);
     const bytes = dualCheckpointBytes(cp, spkiId(this.publicKey), this.mlDsaKeyId);
-    const ed25519Signature = sign(null, bytes, this.privateKey);
+    const ed25519Signature = cachedEd25519Sign(this.privateKey, bytes);
     const mlDsaSignature = sign(null, bytes, this.mlDsaPrivateKey);
     this.last = { size: cp.size, root: Buffer.from(cp.root) };
     return Object.freeze({ version: 2, mlDsaKeyId: this.mlDsaKeyId,
@@ -206,7 +252,29 @@ export class WitnessCosigner {
   }
 }
 
-export function countCosigningQuorum(rawCp, rawCosignatures, rawPublicKeys) {
+// KeyObject identity -> SPKI hex, computed via the prototype export
+// (own-property export spoofing stays defeated; KeyObjects immutable).
+const spkiIdCache = new WeakMap();
+// Optional witness tombstone seed (opt-in/default-off,
+// docs/witness-cosigning-tombstone-seed.md): revokedWitnessKeyIds are
+// sha256(SPKI DER) hex (the dual key-id form); a seeded witness never
+// counts toward quorum even if its key is still pinned. Array snapshot
+// or live Set read per call, <=4096; malformed seed fails closed.
+function revokedWitnessSeed(options) {
+  if (options === undefined) return new Set();
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => k !== 'revokedWitnessKeyIds'))
+    throw new Error('invalid quorum inputs');
+  const seed = options.revokedWitnessKeyIds ?? null;
+  if (seed === null) return new Set();
+  const ids = seed instanceof Set ? [...seed] : seed;
+  if (!Array.isArray(ids) || ids.length > 4096 ||
+      ids.some(id => !/^[a-f0-9]{64}$/.test(id ?? '')))
+    throw new Error('invalid quorum inputs');
+  return new Set(ids);
+}
+export function countCosigningQuorum(rawCp, rawCosignatures, rawPublicKeys, options) {
+  const revoked = revokedWitnessSeed(options);
   const cp = checkCheckpoint(rawCp);
   // Snapshot array elements once: getters swapping a signature/key
   // mid-count must not change what was validated/counted.
@@ -232,6 +300,7 @@ export function countCosigningQuorum(rawCp, rawCosignatures, rawPublicKeys) {
     throw new Error('invalid quorum inputs');
   // Distinct keys only: one witness must not fill the quorum alone.
   const seen = new Set();
+  const bytes = checkpointBytes(cp);
   let ok = 0;
   // The verifier's key set may be larger than the envelope: a
   // deployment rotating witnesses holds old+new keys while an
@@ -245,18 +314,24 @@ export function countCosigningQuorum(rawCp, rawCosignatures, rawPublicKeys) {
       // the prototype export: an own-property export() returning
       // fresh bytes per call let one witness fill the quorum alone.
       if (!(key instanceof KeyObject)) continue;
-      let id;
-      try {
-        id = Object.getPrototypeOf(key).export.call(
-          key, { type: 'spki', format: 'der' }).toString('hex');
-      } catch { continue; }
+      let id = spkiIdCache.get(key);
+      if (id === undefined) {
+        try {
+          id = Object.getPrototypeOf(key).export.call(
+            key, { type: 'spki', format: 'der' }).toString('hex');
+        } catch { continue; }
+        spkiIdCache.set(key, id);
+      }
       if (seen.has(id)) continue;
+      if (revoked.size && revoked.has(
+        createHash('sha256').update(Buffer.from(id, 'hex')).digest('hex')))
+        continue;
       // A public key of the wrong type makes verify() throw; that
       // is a non-counting pair, not a crash on attacker input.
       // Mark the key seen only once it counts: an invalid first
       // entry for a key must not shadow a valid later cosignature.
       try {
-        if (verify(null, checkpointBytes(cp), key, sig)) {
+        if (cachedEd25519Verify(key, bytes, sig)) {
           seen.add(id);
           ok++;
           break;
@@ -267,7 +342,7 @@ export function countCosigningQuorum(rawCp, rawCosignatures, rawPublicKeys) {
   return ok;
 }
 
-export function verifyCosigningQuorum(cp, cosignatures, rawPublicKeys, k) {
+export function verifyCosigningQuorum(cp, cosignatures, rawPublicKeys, k, options) {
   // Bound k/array before snapshotting: mapping first would run every
   // element getter of a huge attacker array before refusing it.
   if (!Number.isSafeInteger(k) || k < 1 || k > 64 ||
@@ -277,12 +352,13 @@ export function verifyCosigningQuorum(cp, cosignatures, rawPublicKeys, k) {
   if (!Number.isSafeInteger(k) || k < 1 ||
       !Array.isArray(publicKeys) || k > publicKeys.length)
     throw new Error('invalid quorum inputs');
-  return countCosigningQuorum(cp, cosignatures, publicKeys) >= k;
+  return countCosigningQuorum(cp, cosignatures, publicKeys, options) >= k;
 }
 
 // Dual quorum: a witness counts only when BOTH signatures verify
 // against its pinned Ed25519+ML-DSA pair; distinct by Ed25519 SPKI.
-export function countDualCosigningQuorum(rawCp, rawCosignatures, rawWitnesses) {
+export function countDualCosigningQuorum(rawCp, rawCosignatures, rawWitnesses, options) {
+  const revoked = revokedWitnessSeed(options);
   const cp = checkCheckpoint(rawCp);
   if ((Array.isArray(rawCosignatures) && rawCosignatures.length > 64) ||
       (Array.isArray(rawWitnesses) && rawWitnesses.length > 64)) {
@@ -311,6 +387,7 @@ export function countDualCosigningQuorum(rawCp, rawCosignatures, rawWitnesses) {
     } catch { throw new Error('invalid quorum inputs'); }
   }
   const seen = new Set();
+  const bytes = checkpointBytes(cp);
   let ok = 0;
   for (const cosig of cosignatures) {
     // Exact shape, bounded snapshot of both halves; anything else
@@ -327,10 +404,12 @@ export function countDualCosigningQuorum(rawCp, rawCosignatures, rawWitnesses) {
     const edSig = Buffer.from(cosig.ed25519Signature);
     const mlSig = Buffer.from(cosig.mlDsaSignature);
     for (const witness of pinned) {
-      if (seen.has(witness.edId) || cosig.mlDsaKeyId !== witness.mlDsaKeyId) continue;
+      if (seen.has(witness.edId) || revoked.has(witness.edId) ||
+          revoked.has(witness.mlDsaKeyId) ||
+          cosig.mlDsaKeyId !== witness.mlDsaKeyId) continue;
       const bytes = dualCheckpointBytes(cp, witness.edId, witness.mlDsaKeyId);
       try {
-        if (verify(null, bytes, witness.publicKey, edSig) &&
+        if (cachedEd25519Verify(witness.publicKey, bytes, edSig) &&
             verify(null, bytes, witness.mlDsaPublicKey, mlSig)) {
           seen.add(witness.edId);
           ok++;
@@ -341,7 +420,7 @@ export function countDualCosigningQuorum(rawCp, rawCosignatures, rawWitnesses) {
   }
   return ok;
 }
-export function verifyDualCosigningQuorum(cp, cosignatures, witnesses, k) {
+export function verifyDualCosigningQuorum(cp, cosignatures, witnesses, k, options) {
   if (!Number.isSafeInteger(k) || k < 1 || k > 64 ||
       (Array.isArray(witnesses) && witnesses.length > 64)) {
     throw new Error('invalid quorum inputs');
@@ -349,7 +428,7 @@ export function verifyDualCosigningQuorum(cp, cosignatures, witnesses, k) {
   if (!Array.isArray(witnesses) || k > witnesses.length) {
     throw new Error('invalid quorum inputs');
   }
-  return countDualCosigningQuorum(cp, cosignatures, witnesses) >= k;
+  return countDualCosigningQuorum(cp, cosignatures, witnesses, options) >= k;
 }
 
 // Durable last-checkpoint persistence (opt-in). The witness anti-rollback

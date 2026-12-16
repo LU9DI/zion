@@ -16,8 +16,8 @@ const STATES = new Set(['IDLE', 'QUARANTINED', 'STAGED', 'APPROVED', 'INSTALLING
 export class IntegrityRecoveryController {
   constructor(options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
-      Reflect.ownKeys(options).some(k => !['integrityGuard', 'releaseProvider', 'releaseVerifier', 'releaseInstaller', 'operatorAuthorizer', 'nodeController', 'audit'].includes(k))) throw new TypeError('Unknown integrity recovery controller option');
-    const { integrityGuard, releaseProvider, releaseVerifier, releaseInstaller, operatorAuthorizer, nodeController, audit = () => {} } = options;
+      Reflect.ownKeys(options).some(k => !['integrityGuard', 'releaseProvider', 'releaseVerifier', 'releaseInstaller', 'operatorAuthorizer', 'nodeController', 'audit', 'revokedOperatorIds'].includes(k))) throw new TypeError('Unknown integrity recovery controller option');
+    const { integrityGuard, releaseProvider, releaseVerifier, releaseInstaller, operatorAuthorizer, nodeController, audit = () => {}, revokedOperatorIds = null } = options;
     if (!integrityGuard || typeof integrityGuard.status !== 'object' || typeof integrityGuard.assertHealthy !== 'function') throw new TypeError('A valid integrity guard is required');
     if (!releaseProvider || typeof releaseProvider.fetchApprovedRelease !== 'function') throw new TypeError('A trusted release provider is required');
     if (!releaseVerifier || typeof releaseVerifier.verifyStagedRelease !== 'function') throw new TypeError('A release verifier is required');
@@ -25,6 +25,20 @@ export class IntegrityRecoveryController {
     if (!operatorAuthorizer || typeof operatorAuthorizer.authorizeRecovery !== 'function') throw new TypeError('An operator authorization adapter is required');
     if (!nodeController || typeof nodeController.stopNetworkOperations !== 'function' || typeof nodeController.requireRestart !== 'function') throw new TypeError('A node controller is required');
     if (typeof audit !== 'function') throw new TypeError('Audit sink must be a function');
+    // Optional operator tombstone seed (array snapshot or live Set,
+    // docs/integrity-recovery-tombstone-seed.md): a revoked operator
+    // must never approve/install recovery even if the authorizer
+    // adapter still returns exact true. Absent = previous behavior.
+    if (revokedOperatorIds !== null) {
+      const ids = revokedOperatorIds instanceof Set ? [...revokedOperatorIds] : revokedOperatorIds;
+      if (!Array.isArray(ids) || ids.length > 4096 ||
+          ids.some(id => typeof id !== 'string' || id.length < 1 || id.length > 128 || /[\r\n\0]/.test(id))) {
+        throw new TypeError('revokedOperatorIds must be an array/Set of at most 4096 bounded operator ids');
+      }
+    }
+    this.revokedOperatorIds = revokedOperatorIds instanceof Set ? revokedOperatorIds
+      : revokedOperatorIds === null ? null : new Set(revokedOperatorIds);
+    this.approvedOperatorId = null;
     this.integrityGuard = integrityGuard;
     this.releaseProvider = releaseProvider;
     this.releaseVerifier = releaseVerifier;
@@ -78,9 +92,13 @@ export class IntegrityRecoveryController {
     const { operatorId, authorization } = options;
     this.#requireState('STAGED');
     if (typeof operatorId !== 'string' || !operatorId.trim() || typeof authorization !== 'string' || !authorization.trim()) throw new TypeError('Explicit operator identity and authorization are required');
+    // Tombstone wins pre-authorizer (same refusal, no oracle) and on
+    // post-await re-check (live add during authorization wins).
+    if (this.#tombstoned(operatorId)) throw new Error('Recovery was not authorized by an operator');
     const approved = await this.operatorAuthorizer.authorizeRecovery({ operatorId, authorization, incidentId: this.incidentId,
       releaseVersion: this.stagedRelease.releaseVersion, digest: this.stagedRelease.digest });
-    if (approved !== true) throw new Error('Recovery was not authorized by an operator');
+    if (approved !== true || this.#tombstoned(operatorId)) throw new Error('Recovery was not authorized by an operator');
+    this.approvedOperatorId = operatorId;
     this.state = 'APPROVED';
     await this.#record('recovery-explicitly-approved', { operatorId, releaseVersion: this.stagedRelease.releaseVersion, digest: this.stagedRelease.digest });
     return Object.freeze({ state: this.state, releaseVersion: this.stagedRelease.releaseVersion, digest: this.stagedRelease.digest });
@@ -88,6 +106,12 @@ export class IntegrityRecoveryController {
 
   async install() {
     this.#requireState('APPROVED');
+    // Live revocation between approval and install wins over APPROVED.
+    if (this.approvedOperatorId !== null && this.#tombstoned(this.approvedOperatorId)) {
+      const error = new Error('Recovery was not authorized by an operator');
+      await this.#fail(error, 'recovery-install-failed');
+      throw error;
+    }
     this.state = 'INSTALLING';
     try {
       // Re-verify immediately before installation to reduce staging-to-install race risk.
@@ -95,6 +119,7 @@ export class IntegrityRecoveryController {
         releaseVersion: this.stagedRelease.releaseVersion, expectedDigest: this.stagedRelease.digest });
       if (check?.ok !== true || check.signatureVerified !== true || check.trustRootIndependent !== true ||
         check.releaseVersion !== this.stagedRelease.releaseVersion || check.digest !== this.stagedRelease.digest) throw new Error('Staged release changed or lost trust before installation');
+      if (this.approvedOperatorId !== null && this.#tombstoned(this.approvedOperatorId)) throw new Error('Recovery was not authorized by an operator');
       const installed = await this.releaseInstaller.installVerifiedRelease({ candidate: this.stagedRelease, incidentId: this.incidentId });
       if (installed?.ok !== true || installed.releaseVersion !== this.stagedRelease.releaseVersion || installed.digest !== this.stagedRelease.digest) throw new Error('Installer did not confirm the exact verified release');
       await this.nodeController.requireRestart({ incidentId: this.incidentId, releaseVersion: installed.releaseVersion });
@@ -107,6 +132,10 @@ export class IntegrityRecoveryController {
     }
   }
 
+  #tombstoned(operatorId) {
+    return this.revokedOperatorIds?.has(operatorId) === true ||
+      this.revokedOperatorIds?.has(operatorId.trim()) === true;
+  }
   #requireState(expected) {
     if (!STATES.has(this.state) || this.state !== expected) throw new Error(`Invalid recovery state: expected ${expected}, got ${this.state}`);
   }

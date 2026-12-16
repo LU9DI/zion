@@ -22,16 +22,19 @@ const emptyState = () => ({ version: 1, consumed: [], admissions: [] });
  * Invite-only admission policy. Supply a durable stateStore with synchronous load() and
  * synchronous or asynchronous save() methods, plus a live capacityProvider. This is a single-process coordinator, not a DHT consensus
  * mechanism; multi-process deployments need a transactional shared store with uniqueness constraints.
+ * Optional revokedNodeIds (array snapshot or live Set, <=4096) +
+ * revokePeer tombstones (docs/peer-admission-tombstones.md) win over
+ * trusted issuers and existing admissions; default off.
  */
 export class PeerAdmissionController {
   constructor(options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
-      Reflect.ownKeys(options).some(k => !['trustedIssuerNodeIds', 'threshold', 'maxActivePeers', 'maxAdmissionsPerIssuer', 'minStorageHeadroomRatio', 'maxVouchers', 'now', 'capacityProvider', 'stateStore', 'maxRecords', 'rolloutPolicy'].includes(k))) throw new TypeError('Unknown peer admission option');
+      Reflect.ownKeys(options).some(k => !['trustedIssuerNodeIds', 'threshold', 'maxActivePeers', 'maxAdmissionsPerIssuer', 'minStorageHeadroomRatio', 'maxVouchers', 'now', 'capacityProvider', 'stateStore', 'maxRecords', 'rolloutPolicy', 'revokedNodeIds'].includes(k))) throw new TypeError('Unknown peer admission option');
     const {
       trustedIssuerNodeIds, threshold = 2, maxActivePeers = 100,
       maxAdmissionsPerIssuer = 5, minStorageHeadroomRatio = 0.1,
       maxVouchers = 16, now = () => Date.now(), capacityProvider,
-      stateStore, maxRecords = MAX_RECORDS, rolloutPolicy = null,
+      stateStore, maxRecords = MAX_RECORDS, rolloutPolicy = null, revokedNodeIds = null,
     } = options;
     if (stateStore && stateStore.load?.constructor?.name === 'AsyncFunction') {
       throw Object.assign(new TypeError('Peer admission stateStore.load() must be synchronous'), { code: 'ZION_ADMISSION_ASYNC_STORE_UNSUPPORTED' });
@@ -48,6 +51,14 @@ export class PeerAdmissionController {
       !Number.isSafeInteger(maxRecords) || maxRecords < 1 || maxRecords > MAX_RECORDS) {
       throw new TypeError('Invalid peer admission configuration');
     }
+    if (revokedNodeIds !== null) {
+      const ids = revokedNodeIds instanceof Set ? [...revokedNodeIds] : revokedNodeIds;
+      if (!Array.isArray(ids) || ids.length > 4096 || ids.some(id => !ID.test(id ?? ''))) {
+        throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 SHA-256 node IDs');
+      }
+    }
+    this.revokedNodeIds = revokedNodeIds instanceof Set ? revokedNodeIds
+      : revokedNodeIds === null ? new Set() : new Set(revokedNodeIds);
     this.trusted = [...new Set(trustedIssuerNodeIds)];
     this.threshold = threshold;
     this.maxActivePeers = maxActivePeers;
@@ -73,6 +84,13 @@ export class PeerAdmissionController {
     this.persistenceFailed = false;
   }
 
+  /** Tombstone a peer now: isAdmitted drops, future admission refused. */
+  revokePeer(nodeId) {
+    if (!ID.test(nodeId ?? '')) throw new TypeError('Invalid nodeId');
+    this.revokedNodeIds.add(nodeId);
+    return this.state.admissions.some(x => x.subjectNodeId === nodeId);
+  }
+
   admit(args = {}) {
     if (!args || typeof args !== 'object' || Array.isArray(args) ||
       Reflect.ownKeys(args).some(k => !['subjectNodeId', 'vouchers'].includes(k))) throw new TypeError('Unknown peer admission argument');
@@ -91,6 +109,7 @@ export class PeerAdmissionController {
       vouchers.length < this.threshold || vouchers.length > this.maxVouchers) {
       return { ok: false, reason: 'invalid-input' };
     }
+    if (this.revokedNodeIds.has(subjectNodeId)) return { ok: false, reason: 'subject-revoked' };
     if (this.state.admissions.some(x => x.subjectNodeId === subjectNodeId)) {
       return { ok: false, reason: 'subject-already-admitted' };
     }
@@ -99,6 +118,7 @@ export class PeerAdmissionController {
       !Number.isSafeInteger(capacity.maxPeers) || capacity.maxPeers < 1 ||
       !Number.isFinite(capacity.storageHeadroomRatio) || capacity.storageHeadroomRatio < 0 ||
       capacity.storageHeadroomRatio > 1) return { ok: false, reason: 'capacity-unavailable' };
+    if (this.revokedNodeIds.has(subjectNodeId)) return { ok: false, reason: 'subject-revoked' };
     const rollout = this.rolloutPolicy?.evaluate({ activePeers: capacity.activePeers });
     if (rollout && !rollout.allowed) return { ok: false, reason: rollout.reason };
     const rolloutCap = rollout?.stageCap ?? Number.MAX_SAFE_INTEGER;
@@ -111,6 +131,7 @@ export class PeerAdmissionController {
 
     const accepted = new Map();
     for (const voucher of vouchers) {
+      if (this.revokedNodeIds.has(voucher?.issuerNodeId)) continue; // tombstone wins over trusted
       const check = verifyPeerIntroductionVouchers({
         subjectNodeId, vouchers: [voucher], trustedIssuerNodeIds: this.trusted,
         threshold: 1, now: this.now(), maxVouchers: 1,
@@ -147,12 +168,17 @@ export class PeerAdmissionController {
       throw error;
     }
     this.state = next;
+    if (this.revokedNodeIds.has(subjectNodeId)) return { ok: false, reason: 'subject-revoked' };
+    if ([...accepted.keys()].some(id => this.revokedNodeIds.has(id))) {
+      return { ok: false, reason: 'issuer-revoked' };
+    }
     return { ok: true, subjectNodeId, trustedIntroductions: accepted.size,
       issuerNodeIds: [...accepted.keys()] };
   }
 
   isAdmitted(subjectNodeId) {
-    return ID.test(subjectNodeId ?? '') && this.state.admissions.some(record => record.subjectNodeId === subjectNodeId);
+    return ID.test(subjectNodeId ?? '') && !this.revokedNodeIds.has(subjectNodeId) &&
+      this.state.admissions.some(record => record.subjectNodeId === subjectNodeId);
   }
 
   snapshot() {

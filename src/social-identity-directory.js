@@ -1,6 +1,7 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { readBoundedFile } from './bounded-file-read.js';
+import { verifySocialIdentityRegistrationCompactDual } from './social-identity-compact-dual.js';
 import { dirname, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
@@ -16,6 +17,11 @@ const MAX_KEY_PEM_CHARS = 512;
 const MAX_PROOF_CHARS = 128;
 const REGISTRATION_FIELDS = ['version', 'username', 'signingPublicKeyPem',
   'encryptionPublicKeyPem', 'createdAt', 'identityId', 'proof'];
+// Stored compact-dual v3 (optimization cycle 4): the binary frame plus the
+// pinned ML-DSA key it references; reload re-verifies both signatures.
+const COMPACT_REGISTRATION_FIELDS = ['version', 'username', 'signingPublicKeyPem',
+  'encryptionPublicKeyPem', 'createdAt', 'identityId', 'mlDsaPublicKeyPem',
+  'mlDsaKeyId', 'compactFrame'];
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
   Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
@@ -215,17 +221,38 @@ export class SocialIdentityDirectory {
   #writeChain = Promise.resolve();
 
   constructor(options = {}) {
-    const known = ['filePath', 'now', 'maxProfiles', 'maxFileBytes', 'allowDualSignature', 'requireDualSignature'];
+    const known = ['filePath', 'now', 'maxProfiles', 'maxFileBytes', 'allowDualSignature', 'requireDualSignature', 'allowCompactDual', 'dualVerifier', 'revokedProfilePolicy'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
         Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown social identity directory option');
     const { filePath, now = () => Date.now(), maxProfiles = 100_000, maxFileBytes = 64 * 1024 * 1024,
-      allowDualSignature = false, requireDualSignature = false } = options;
+      allowDualSignature = false, requireDualSignature = false, allowCompactDual = false,
+      dualVerifier = null, revokedProfilePolicy = 'keep' } = options;
     if (typeof allowDualSignature !== 'boolean' || typeof requireDualSignature !== 'boolean' ||
+        typeof allowCompactDual !== 'boolean' ||
         (requireDualSignature && options.allowDualSignature === false)) {
       throw new TypeError('invalid dual-signature directory configuration');
     }
     this.allowDualSignature = allowDualSignature || requireDualSignature;
     this.requireDualSignature = requireDualSignature;
+    this.allowCompactDual = allowCompactDual;
+    // Opt-in (optimization cycle 12): 'keep' (default) serves stored
+    // profiles whose ML-DSA key was later revoked; 'delete' purges
+    // them from memory and disk on revoke and on init when the
+    // verifier already carries restored revocations.
+    if (!['keep', 'delete'].includes(revokedProfilePolicy)) {
+      throw new TypeError('invalid revokedProfilePolicy');
+    }
+    this.revokedProfilePolicy = revokedProfilePolicy;
+    // Opt-in verify cache/rate/revocation (optimization cycle 6). The
+    // verifier owns its clock; share `now` with the directory when
+    // constructing it so freshness checks agree.
+    if (dualVerifier !== null &&
+        (typeof dualVerifier.verify !== 'function' ||
+         typeof dualVerifier.revokeMlDsaKeyId !== 'function' ||
+         typeof dualVerifier.isRevoked !== 'function')) {
+      throw new TypeError('dualVerifier must be a DualRegistrationVerifier');
+    }
+    this.dualVerifier = dualVerifier;
     if (typeof filePath !== 'string' || !filePath) throw new TypeError('filePath is required');
     if (typeof now !== 'function' || !Number.isSafeInteger(maxProfiles) || maxProfiles < 1 || maxProfiles > 1_000_000 || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1024 || maxFileBytes > 1024 * 1024 * 1024) throw new TypeError('invalid directory configuration');
     this.filePath = resolve(filePath);
@@ -247,9 +274,11 @@ export class SocialIdentityDirectory {
       for (const profile of parsed.profiles) {
         // Version-pinned stored verification; dual policy fail-closed:
         // default directory refuses stored v2, require-dual refuses v1.
-        const storedOk = profile?.version === 2
-          ? this.allowDualSignature && verifyDualRegistration(profile, {})
-          : profile?.version === 1 && !this.requireDualSignature && verifyStoredProof(profile);
+        const storedOk = profile?.version === 3
+          ? this.allowCompactDual && verifyStoredCompact(profile)
+          : profile?.version === 2
+            ? this.allowDualSignature && verifyDualRegistration(profile, {})
+            : profile?.version === 1 && !this.requireDualSignature && verifyStoredProof(profile);
         if (!profile || profile.identityId !== identityId(profile.signingPublicKeyPem) || !storedOk) throw new Error('invalid stored identity profile');
         if (this.#records.has(profile.identityId) || this.#usernames.has(profile.username)) throw new Error('duplicate stored identity profile');
         this.#records.set(profile.identityId, Object.freeze(structuredClone(profile)));
@@ -260,49 +289,151 @@ export class SocialIdentityDirectory {
       if (error.code !== 'ENOENT') throw new Error(`Unable to load identity directory: ${error.message}`);
     }
     this.#sortedIds.sort();
+    if (this.revokedProfilePolicy === 'delete' && this.dualVerifier) {
+      const records = new Map(this.#records);
+      const usernames = new Map(this.#usernames);
+      const sortedIds = [...this.#sortedIds];
+      if (this.#purgeRevoked(null) > 0) {
+        try { await this.#persist(); }
+        catch (error) {
+          this.#records = records; this.#usernames = usernames;
+          this.#sortedIds = sortedIds;
+          throw new Error(`Unable to purge revoked profiles: ${error.message}`);
+        }
+      }
+    }
     this.#loaded = true;
     return this;
   }
 
-  async register(registration) {
+  async register(registration, { peerId } = {}) {
     await this.init();
     if (registration?.version === 2) {
       if (!this.allowDualSignature) throw new TypeError('dual-signature registration not enabled');
-      if (!verifySocialIdentityRegistrationDual(registration, { now: this.now() })) throw new TypeError('invalid or expired identity proof');
+      const ok = this.dualVerifier
+        ? this.dualVerifier.verify(registration, { peerId })
+        : verifySocialIdentityRegistrationDual(registration, { now: this.now() });
+      if (!ok) throw new TypeError('invalid or expired identity proof');
     } else {
       if (this.requireDualSignature) throw new TypeError('dual-signature registration required');
       if (!verifySocialIdentityRegistration(registration, { now: this.now() })) throw new TypeError('invalid or expired identity proof');
     }
-    return this.#mutate(() => {
-      const existing = this.#records.get(registration.identityId);
-      if (existing) {
-        if (existing.username !== registration.username || existing.encryptionPublicKeyPem !== registration.encryptionPublicKeyPem || existing.signingPublicKeyPem !== registration.signingPublicKeyPem) throw new Error('identity already registered with different profile data');
-        if (existing.version === 2 && registration.version !== 2) {
-          throw Object.assign(new Error('dual-signature downgrade rejected'),
-            { code: 'DUAL_SIGNATURE_DOWNGRADE' });
-        }
-        if (existing.version !== 2 && registration.version === 2) {
-          const record = Object.freeze(structuredClone(registration));
-          this.#records.set(record.identityId, record);
-          return { created: false, upgraded: true, profile: publicProfile(record) };
-        }
-        if (existing.version === 2 &&
-            (existing.mlDsaPublicKeyPem !== registration.mlDsaPublicKeyPem ||
-             existing.mlDsaKeyId !== registration.mlDsaKeyId)) {
-          throw new Error('identity already registered with different profile data');
-        }
-        return { created: false, profile: publicProfile(existing) };
+    return this.#mutate(() => this.#insert(registration));
+  }
+
+  #insert(registration) {
+    const existing = this.#records.get(registration.identityId);
+    if (existing) {
+      if (existing.username !== registration.username || existing.encryptionPublicKeyPem !== registration.encryptionPublicKeyPem || existing.signingPublicKeyPem !== registration.signingPublicKeyPem) throw new Error('identity already registered with different profile data');
+      if (existing.version >= 2 && registration.version < 2) {
+        throw Object.assign(new Error('dual-signature downgrade rejected'),
+          { code: 'DUAL_SIGNATURE_DOWNGRADE' });
       }
-      if (this.#usernames.has(registration.username)) throw Object.assign(new Error('username already taken'), { code: 'USERNAME_TAKEN' });
-      if (this.#records.size >= this.maxProfiles) throw new Error('identity directory capacity reached');
-      const record = Object.freeze(structuredClone(registration));
-      this.#records.set(record.identityId, record);
-      this.#usernames.set(record.username, record.identityId);
-      let lo = 0; let hi = this.#sortedIds.length;
-      while (lo < hi) { const mid = (lo + hi) >> 1; if (this.#sortedIds[mid] < record.identityId) lo = mid + 1; else hi = mid; }
-      this.#sortedIds.splice(lo, 0, record.identityId);
-      return { created: true, profile: publicProfile(record) };
-    });
+      if (existing.version < 2 && registration.version >= 2) {
+        const record = Object.freeze(structuredClone(registration));
+        this.#records.set(record.identityId, record);
+        return { created: false, upgraded: true, profile: publicProfile(record) };
+      }
+      if (existing.version >= 2 && registration.version >= 2 &&
+          (existing.mlDsaPublicKeyPem !== registration.mlDsaPublicKeyPem ||
+           existing.mlDsaKeyId !== registration.mlDsaKeyId)) {
+        throw new Error('identity already registered with different profile data');
+      }
+      return { created: false, profile: publicProfile(existing), unchanged: true };
+    }
+    if (this.#usernames.has(registration.username)) throw Object.assign(new Error('username already taken'), { code: 'USERNAME_TAKEN' });
+    if (this.#records.size >= this.maxProfiles) throw new Error('identity directory capacity reached');
+    const record = Object.freeze(structuredClone(registration));
+    this.#records.set(record.identityId, record);
+    this.#usernames.set(record.username, record.identityId);
+    let lo = 0; let hi = this.#sortedIds.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (this.#sortedIds[mid] < record.identityId) lo = mid + 1; else hi = mid; }
+    this.#sortedIds.splice(lo, 0, record.identityId);
+    return { created: true, profile: publicProfile(record) };
+  
+  }
+
+  /**
+   * Compact dual v3 registration (optimization cycle 4, opt-in via
+   * allowCompactDual). The frame references the ML-DSA key by
+   * fingerprint; the caller pins the key PEM once here and the
+   * directory persists frame+key, re-verifies both signatures on
+   * reload, and can re-export the exact frame for transport/gossip.
+   */
+  async registerCompactDual(frame, { mlDsaPublicKeyPem } = {}) {
+    await this.init();
+    if (!this.allowCompactDual) throw new TypeError('compact dual registration not enabled');
+    const profile = verifySocialIdentityRegistrationCompactDual(frame,
+      { resolveMlDsaPublicKeyPem: () => mlDsaPublicKeyPem, now: this.now() });
+    if (!profile) throw new TypeError('invalid or expired identity proof');
+    if (this.dualVerifier?.isRevoked(profile.mlDsaKeyId)) {
+      throw new TypeError('invalid or expired identity proof');
+    }
+    const registration = { ...profile, mlDsaPublicKeyPem,
+      compactFrame: Buffer.from(frame).toString('base64') };
+    return this.#mutate(() => this.#insert(registration));
+  }
+
+  /**
+   * Revoke an ML-DSA keyId through the opt-in verifier: subsequent v2
+   * and v3 registrations with that key are rejected and cached
+   * verifications purged. Validation and revocation are synchronous
+   * (fail-closed immediately, as before); the returned Promise
+   * resolves the stored-profile policy: 'keep' (default) leaves
+   * already-stored profiles served, 'delete' purges every stored
+   * v2/v3 profile with that key, frees its username and persists
+   * atomically (memory rolls back if the write fails; the revocation
+   * itself stands). Await it before reusing a freed username.
+   */
+  revokeMlDsaKeyId(mlDsaKeyId) {
+    if (!this.dualVerifier) throw new TypeError('dualVerifier not enabled');
+    this.dualVerifier.revokeMlDsaKeyId(mlDsaKeyId);
+    const policy = this.revokedProfilePolicy;
+    if (policy === 'keep') {
+      return Promise.resolve(Object.freeze(
+        { mlDsaKeyId, deletedProfiles: 0, policy }));
+    }
+    return (async () => {
+      await this.init(); // init purge may already have removed them
+      const { deletedProfiles } = await this.#mutate(() => {
+        const deleted = this.#purgeRevoked(mlDsaKeyId);
+        return deleted === 0
+          ? { unchanged: true, deletedProfiles: 0 }
+          : { deletedProfiles: deleted };
+      });
+      return Object.freeze({ mlDsaKeyId, deletedProfiles, policy });
+    })();
+  }
+
+  /** Remove stored profiles with a revoked ML-DSA key (one keyId, or
+   * every revoked key when null). v1 profiles have no ML-DSA key and
+   * are never touched. Returns how many profiles were removed. */
+  #purgeRevoked(mlDsaKeyId) {
+    let deleted = 0;
+    for (const [id, record] of this.#records) {
+      if (!record.mlDsaKeyId) continue;
+      const match = mlDsaKeyId !== null
+        ? record.mlDsaKeyId === mlDsaKeyId
+        : this.dualVerifier.isRevoked(record.mlDsaKeyId);
+      if (!match) continue;
+      this.#records.delete(id);
+      if (this.#usernames.get(record.username) === id) {
+        this.#usernames.delete(record.username);
+      }
+      deleted++;
+    }
+    if (deleted > 0) {
+      this.#sortedIds = this.#sortedIds.filter(id => this.#records.has(id));
+    }
+    return deleted;
+  }
+
+  /** Exact stored v3 frame for re-export, or null (v1/v2/unknown). */
+  async getCompactDualFrame(id) {
+    if (typeof id !== 'string' || id.length < 1 || id.length > 128) return null;
+    await this.init();
+    const record = this.#records.get(id);
+    return record?.version === 3 ? Buffer.from(record.compactFrame, 'base64') : null;
   }
 
   async getById(id) { if (typeof id !== 'string' || id.length < 1 || id.length > 128) return null; await this.init(); const record = this.#records.get(id); return record ? publicProfile(record) : null; }
@@ -334,6 +465,9 @@ export class SocialIdentityDirectory {
       const sortedIds = [...this.#sortedIds];
       try {
         const result = operation();
+        // Idempotent re-registration changed nothing: skip the file
+        // rewrite (durability is unaffected, state is identical).
+        if (result?.unchanged) { const { unchanged, ...rest } = result; return rest; }
         await this.#persist();
         return result;
       } catch (error) {
@@ -382,7 +516,28 @@ function verifyStoredProof(profile) {
 }
 function publicProfile(record) {
   const base = { identityId: record.identityId, username: record.username, signingPublicKeyPem: record.signingPublicKeyPem, encryptionPublicKeyPem: record.encryptionPublicKeyPem, createdAt: record.createdAt };
-  return Object.freeze(record.version === 2
-    ? { ...base, version: 2, mlDsaPublicKeyPem: record.mlDsaPublicKeyPem, mlDsaKeyId: record.mlDsaKeyId }
+  return Object.freeze(record.version >= 2
+    ? { ...base, version: record.version, mlDsaPublicKeyPem: record.mlDsaPublicKeyPem, mlDsaKeyId: record.mlDsaKeyId }
     : base);
+}
+
+function verifyStoredCompact(profile) {
+  try {
+    if (!exactFields(profile, COMPACT_REGISTRATION_FIELDS) || profile.version !== 3) return false;
+    if (typeof profile.compactFrame !== 'string' || profile.compactFrame.length > 8192) return false;
+    const frame = Buffer.from(profile.compactFrame, 'base64');
+    if (frame.toString('base64') !== profile.compactFrame) return false;
+    // Freshness is a registration-time check; stored verification pins
+    // `now` to the frame's own createdAt and re-checks both signatures
+    // plus every stored field against the verified frame profile.
+    const verified = verifySocialIdentityRegistrationCompactDual(frame,
+      { resolveMlDsaPublicKeyPem: () => profile.mlDsaPublicKeyPem,
+        now: profile.createdAt, maxAgeMs: 0 });
+    return !!verified && verified.username === profile.username &&
+      verified.identityId === profile.identityId &&
+      verified.createdAt === profile.createdAt &&
+      verified.signingPublicKeyPem === profile.signingPublicKeyPem &&
+      verified.encryptionPublicKeyPem === profile.encryptionPublicKeyPem &&
+      verified.mlDsaKeyId === profile.mlDsaKeyId;
+  } catch { return false; }
 }

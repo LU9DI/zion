@@ -10,6 +10,27 @@ import { gunzipSync, inflateRawSync } from 'node:zlib';
 
 const sha256 = data => createHash('sha256').update(data).digest('hex');
 const SHA256_RE = /^[a-f0-9]{64}$/;
+
+// Memo keyed by Buffer identity, guarded by a byte snapshot: a hit is
+// served only when the buffer still equals the snapshot byte for byte
+// (native memcmp, far cheaper than re-hashing megabytes), so in-place
+// mutation can never receive a stale hash/decision -- it falls back
+// to the full content-hash path. WeakMap: entries die with the
+// buffer. Snapshot size is capped so a huge buffer is not duplicated.
+const IDENTITY_MEMO_MAX_BYTES = 8 * 1024 * 1024;
+export class BufferIdentityMemo {
+  #entries = new WeakMap();
+  get(buf) {
+    if (!Buffer.isBuffer(buf) || buf.length > IDENTITY_MEMO_MAX_BYTES)
+      return undefined;
+    const entry = this.#entries.get(buf);
+    return entry && entry.snapshot.equals(buf) ? entry.value : undefined;
+  }
+  set(buf, value) {
+    if (Buffer.isBuffer(buf) && buf.length <= IDENTITY_MEMO_MAX_BYTES)
+      this.#entries.set(buf, { snapshot: Buffer.from(buf), value });
+  }
+}
 function exactSubset(value, known, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
       Reflect.ownKeys(value).some(k => !known.includes(k))) {
@@ -677,6 +698,9 @@ export function evaluateSafetyPolicy(inspection, options = {}) {
 // ---------- local hash blocklist (injectable, never transmitted) ----------
 export class LocalHashBlocklist {
   #hashes = new Set();
+  #hashMemo = new BufferIdentityMemo();
+  #listeners = new Set();
+  #listenerErrors = 0;
   constructor(hashes = []) {
     if (!Array.isArray(hashes) || hashes.length > 1_000_000) {
       throw new TypeError('blocklist must be an array of at most 1000000 SHA-256 digests');
@@ -687,14 +711,42 @@ export class LocalHashBlocklist {
     if (typeof hash !== 'string' || !SHA256_RE.test(hash)) {
       throw new TypeError('blocklist entry must be a lowercase SHA-256 hex digest');
     }
+    const fresh = !this.#hashes.has(hash);
     this.#hashes.add(hash);
+    if (fresh) this.#notify(hash);
+  }
+  /**
+   * Opt-in change listener (optimization cycle 17): notified with
+   * the hash only when a NEW entry is added (duplicate add and
+   * remove never notify). A throwing listener blocks neither the
+   * add nor other listeners; failures counted in listenerErrors.
+   * No listeners (default) = previous behavior exactly.
+   */
+  addChangeListener(listener) {
+    if (typeof listener !== 'function') {
+      throw new TypeError('blocklist listener must be a function');
+    }
+    this.#listeners.add(listener);
+    return () => { this.#listeners.delete(listener); };
+  }
+  get listenerErrors() { return this.#listenerErrors; }
+  #notify(hash) {
+    for (const listener of [...this.#listeners]) {
+      try { listener(hash); }
+      catch { this.#listenerErrors++; }
+    }
   }
   remove(hash) { return this.#hashes.delete(hash); }
   hasHash(hash) { return this.#hashes.has(hash); }
   /** Computes the digest locally; content and hash never leave this process. */
   has(content) {
     const buf = Buffer.isBuffer(content) ? content : Buffer.from(content ?? []);
-    return this.#hashes.has(sha256(buf));
+    // Identity memo only skips re-hashing byte-identical content;
+    // the live set is still consulted on every call, so add/remove
+    // take effect immediately.
+    let hash = this.#hashMemo.get(buf);
+    if (hash === undefined) { hash = sha256(buf); this.#hashMemo.set(buf, hash); }
+    return this.#hashes.has(hash);
   }
   get size() { return this.#hashes.size; }
 }
@@ -1017,6 +1069,8 @@ export class ContentRevocationRegistry {
   #byHash = new Map();
   #seenNonces = new Set();
   #reports = 0;
+  #listeners = new Set();
+  #listenerErrors = 0;
   constructor(options = {}) {
     exactSubset(options, ['trustedRevokerPublicKeyPems', 'now'], 'revocation registry');
     const { trustedRevokerPublicKeyPems = [], now = () => Date.now() } = options;
@@ -1065,11 +1119,37 @@ export class ContentRevocationRegistry {
     if (this.#seenNonces.has(nonceKey)) return fail('replayed-nonce');
     this.#seenNonces.add(nonceKey);
     const entry = { reasonCode: revocation.reasonCode, expiresAt: revocation.expiresAt };
+    const freshTarget =
+      (revocation.cid !== null && !this.#live(this.#byCid, revocation.cid)) ||
+      (revocation.contentSha256 !== null &&
+        !this.#live(this.#byHash, revocation.contentSha256));
     if (revocation.cid) this.#byCid.set(revocation.cid, entry);
     if (revocation.contentSha256) this.#byHash.set(revocation.contentSha256, entry);
+    if (freshTarget) {
+      for (const listener of [...this.#listeners]) {
+        try {
+          listener(Object.freeze({ cid: revocation.cid,
+            contentSha256: revocation.contentSha256 }));
+        } catch { this.#listenerErrors++; }
+      }
+    }
     return Object.freeze({ valid: true, applied: true, scope: 'local-node',
       cid: revocation.cid, contentSha256: revocation.contentSha256 });
   }
+  /**
+   * Opt-in revocation listener (optimization cycle 17): notified
+   * once per applied revocation with a NEW live target; replayed,
+   * forged, expired or duplicate-target revocations never notify.
+   * Throwing listeners are counted, never block the apply.
+   */
+  addRevocationListener(listener) {
+    if (typeof listener !== 'function') {
+      throw new TypeError('revocation listener must be a function');
+    }
+    this.#listeners.add(listener);
+    return () => { this.#listeners.delete(listener); };
+  }
+  get listenerErrors() { return this.#listenerErrors; }
   /** Unverified report (denúncia): counted, never blocks or deletes. */
   reportContent(_report = {}) {
     this.#reports++;
@@ -1083,17 +1163,53 @@ export class ContentRevocationRegistry {
     return true;
   }
   isRevokedCid(cid) { return typeof cid === 'string' && this.#live(this.#byCid, cid); }
+  /** Hash-keyed lookup for already-registered content sweeps. */
+  isRevokedHash(hash) {
+    return typeof hash === 'string' && SHA256_RE.test(hash) &&
+      this.#live(this.#byHash, hash);
+  }
   isRevokedContent(content) {
     const buf = Buffer.isBuffer(content) ? content : Buffer.from(content ?? []);
     return this.#live(this.#byHash, sha256(buf));
   }
 }
 
+
+/**
+ * Revocation propagation (opt-in both sides): a signed revocation may be
+ * forwarded peer-to-peer unchanged -- the signature travels with it, so
+ * relaying needs no trust in the relay. Each receiving node applies it
+ * ONLY if the revoker key is in its own operator-configured trusted set
+ * (scope stays 'local-node': propagation shares evidence, it does not
+ * create a central/global authority). Requires PeerTransport
+ * allowContentRevocation on both ends. Invalid/forged/untrusted frames
+ * are dropped with a result, never thrown, so one bad frame cannot kill
+ * an otherwise healthy peer connection.
+ */
+export function sendContentRevocation(transport, socket, revocation) {
+  if (!transport || typeof transport.send !== 'function') {
+    throw new TypeError('transport must expose send(socket, payload)');
+  }
+  transport.send(socket, { type: 'CONTENT_REVOCATION', revocation });
+}
+export function handleContentRevocationFrame(registry, payload) {
+  if (!registry || typeof registry.apply !== 'function') {
+    throw new TypeError('registry must be a ContentRevocationRegistry');
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+      Reflect.ownKeys(payload).length !== 2 ||
+      payload.type !== 'CONTENT_REVOCATION' ||
+      !Object.hasOwn(payload, 'revocation')) {
+    return Object.freeze({ valid: false, applied: false, reason: 'invalid-frame' });
+  }
+  return registry.apply(payload.revocation);
+}
+
 // ---------- facade ----------
 export class ContentSafetyLayer {
   constructor(options = {}) {
     exactSubset(options, ['blocklist', 'quarantine', 'audit', 'revocations', 'maxBytes',
-      'allowedTypes', 'deniedTypes', 'containerInteriorScan'], 'content safety layer');
+      'allowedTypes', 'deniedTypes', 'containerInteriorScan', 'decisionCache'], 'content safety layer');
     if (options.containerInteriorScan !== undefined &&
         typeof options.containerInteriorScan !== 'boolean') {
       throw new TypeError('containerInteriorScan must be a boolean');
@@ -1106,6 +1222,15 @@ export class ContentSafetyLayer {
     const typePolicy = validateTypePolicy(options.allowedTypes, options.deniedTypes);
     this.allowedTypes = typePolicy.allowedTypes;
     this.deniedTypes = typePolicy.deniedTypes;
+    // Opt-in inspection cache (optimization cycle 8): only the pure
+    // inspectContent result is cached; blocklist/revocation/policy/
+    // quarantine/audit below run fresh on every call, so a hash added
+    // to the blocklist after caching still rejects immediately.
+    const decisionCache = options.decisionCache ?? null;
+    if (decisionCache !== null && typeof decisionCache.inspect !== 'function') {
+      throw new TypeError('decisionCache must expose inspect(content, options)');
+    }
+    this.decisionCache = decisionCache;
     this.blocklist = blocklist;
     this.quarantine = quarantine;
     this.audit = audit;
@@ -1117,7 +1242,10 @@ export class ContentSafetyLayer {
     let inspection = null;
     let policy;
     try {
-      inspection = inspectContent(buf, { fileName, declaredMimeType, maxBytes: this.maxBytes, containerInteriorScan: this.containerInteriorScan });
+      const inspectOptions = { fileName, declaredMimeType, maxBytes: this.maxBytes, containerInteriorScan: this.containerInteriorScan };
+      inspection = this.decisionCache
+        ? this.decisionCache.inspect(buf, inspectOptions)
+        : inspectContent(buf, inspectOptions);
       policy = evaluateSafetyPolicy(inspection, {
         blocklistHit: this.blocklist.has(buf),
         revokedHit: this.revocations?.isRevokedContent(buf) ?? false,
@@ -1149,4 +1277,20 @@ export class ContentSafetyLayer {
     return Object.freeze({ ...result, release: result.decision === 'admit' });
   }
   isRevokedCid(cid) { return this.revocations?.isRevokedCid(cid) ?? false; }
+  /**
+   * Fresh hash verdict for content registered before a blocklist /
+   * revocation entry existed (optimization cycle 15). Never cached:
+   * reads the live blocklist and revocation registry, so an entry
+   * added a moment ago is seen immediately. Invalid hash => both
+   * false, no throw.
+   */
+  hashVerdict(hash) {
+    const valid = typeof hash === 'string' && SHA256_RE.test(hash);
+    return Object.freeze({
+      blocked: valid && typeof this.blocklist.hasHash === 'function'
+        ? this.blocklist.hasHash(hash) : false,
+      revoked: valid && typeof this.revocations?.isRevokedHash === 'function'
+        ? this.revocations.isRevokedHash(hash) : false,
+    });
+  }
 }

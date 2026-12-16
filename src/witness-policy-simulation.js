@@ -166,6 +166,19 @@ export function witnessSweep({ consistency = false } = {}) {
 // (malicious, honestA, honestB) counts; conditional on counts, undetected
 // cosigners on each side are independent binomials.
 const tailCache = new Map();
+// Exact evaluations are pure in their numeric parameters and the
+// gossip guard re-evaluates the same config on every seeded trial;
+// memoize the (flat, numeric) result and hand out a copy so caller
+// mutation cannot poison later hits. Bounded, cleared wholesale.
+const exactCache = new Map();
+function exactMemo(key, compute) {
+  let r = exactCache.get(key);
+  if (!r) {
+    if (exactCache.size >= 4096) exactCache.clear();
+    r = compute(); exactCache.set(key, r);
+  }
+  return { ...r };
+}
 function binomTail(n, p, t) {
   if (t <= 0) return 1;
   if (t > n) return 0;
@@ -183,6 +196,7 @@ export function exactWitnessGossip({ n = 16, k = 2, optIn = 0.5, malicious = 0.2
       !(contacts === Infinity || (Number.isSafeInteger(contacts) && contacts >= 0 && contacts <= 64)))
     throw new Error('invalid simulation inputs');
   checkRegime(optIn, malicious);
+  return exactMemo(`gossip|${n}|${k}|${optIn}|${malicious}|${contacts}`, () => {
   const pm = optIn * malicious, ph = optIn * (1 - malicious);
   const pQuorum = binomTail(n, ph, k);
   let pConflict = 0;
@@ -206,6 +220,7 @@ export function exactWitnessGossip({ n = 16, k = 2, optIn = 0.5, malicious = 0.2
   return { n, k, optIn, malicious, contacts, meanOptedIn: n * optIn,
            pHonestQuorum: pQuorum, pConflictingQuorums: pConflict,
            recommendable: pConflict < 0.01 && pQuorum > 0.90 };
+  });
 }
 // Sweep malicious x optIn x n<=16 x k on a fixed grid (optIn 0.10..1
 // step 0.05, malicious 0..0.50 step 0.025, n 3..16). At fixed
@@ -283,11 +298,13 @@ export function exactWitnessAbstention({ n = 13, k = 8, optIn = 1, malicious = 0
       !(abstain >= 0 && abstain <= 1))
     throw new Error('invalid simulation inputs');
   checkRegime(optIn, malicious);
+  return exactMemo(`abstain|${n}|${k}|${optIn}|${malicious}|${abstain}`, () => {
   const pQuorum = binomTail(n, optIn * (1 - malicious) * (1 - abstain), k);
   const pConflict = binomTail(n, optIn * malicious, k);
   return { n, k, optIn, malicious, abstain, pHonestQuorum: pQuorum,
            pConflictingQuorums: pConflict,
            recommendable: pConflict < 0.01 && pQuorum > 0.90 };
+  });
 }
 
 // Operator-signed gossip (thresholds fixed BEFORE running, same as above:
