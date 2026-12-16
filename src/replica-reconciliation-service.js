@@ -2,21 +2,25 @@ import { createHash } from 'node:crypto';
 
 const SHA256 = /^[a-f0-9]{64}$/;
 
-/** Checks known replicas without treating an old signed receipt as proof of present availability. */
+/** Checks known replicas without treating an old signed receipt as proof of present availability.
+ * Optional authorizePeer(nodeId): synchronous voucher-admission gate (exact true, fail-closed;
+ * docs/replica-reconciliation-authorizer.md). Not-admitted peers are never asked (no tracked-
+ * chunkId leak), consume no check slots, get no observation, and revocation is re-checked at
+ * dispatch and on receipt. */
 export class ReplicaReconciliationService {
   constructor(options = {}) {
-    const known = ['catalog', 'transport', 'storageService', 'maxEntries', 'maxPeersPerChunk', 'requestTimeoutMs', 'now'];
+    const known = ['catalog', 'transport', 'storageService', 'maxEntries', 'maxPeersPerChunk', 'requestTimeoutMs', 'now', 'authorizePeer'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown replica reconciliation option');
-    const { catalog, transport, storageService, maxEntries = 1000, maxPeersPerChunk = 32, requestTimeoutMs = 10_000, now = () => Date.now() } = options;
+    const { catalog, transport, storageService, maxEntries = 1000, maxPeersPerChunk = 32, requestTimeoutMs = 10_000, now = () => Date.now(), authorizePeer = null } = options;
     if (!catalog || typeof catalog.list !== 'function' || typeof catalog.recordAvailability !== 'function' || !transport || !storageService ||
       !Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 10_000 ||
       !Number.isSafeInteger(maxPeersPerChunk) || maxPeersPerChunk < 1 || maxPeersPerChunk > 256 ||
-      !Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 100 || requestTimeoutMs > 120_000 || typeof now !== 'function') {
+      !Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 100 || requestTimeoutMs > 120_000 || typeof now !== 'function' || (authorizePeer !== null && typeof authorizePeer !== 'function')) {
       throw new TypeError('Invalid replica reconciliation configuration');
     }
     this.catalog = catalog; this.transport = transport; this.storageService = storageService;
-    this.maxEntries = maxEntries; this.maxPeersPerChunk = maxPeersPerChunk; this.requestTimeoutMs = requestTimeoutMs; this.now = now;
+    this.maxEntries = maxEntries; this.maxPeersPerChunk = maxPeersPerChunk; this.requestTimeoutMs = requestTimeoutMs; this.now = now; this.authorizePeer = authorizePeer;
   }
 
   async reconcile(args = {}) {
@@ -30,16 +34,23 @@ export class ReplicaReconciliationService {
         !peer.socket || peer.socket.destroyed || !peer.socket.writable || peerById.has(peer.nodeId)) continue;
       peerById.set(peer.nodeId, peer);
     }
+    const admitted = nodeId => {
+      if (!this.authorizePeer) return true;
+      try { return this.authorizePeer(nodeId) === true; } catch { return false; }
+    };
     const entries = await this.catalog.list({ limit });
     const results = [];
     for (const entry of entries) {
-      const candidates = entry.receipts.map(receipt => peerById.get(receipt.nodeId)).filter(Boolean).slice(0, this.maxPeersPerChunk);
+      const candidates = entry.receipts.map(receipt => peerById.get(receipt.nodeId)).filter(peer => peer && admitted(peer.nodeId)).slice(0, this.maxPeersPerChunk);
       const observations = [];
       for (const peer of candidates) {
+        // Revoked since candidates were built: never asked, no observation.
+        if (!admitted(peer.nodeId)) continue;
         let available = false; let reason = 'unavailable-or-invalid';
         try {
           const envelope = await this.storageService.fetchChunk(this.transport, peer.socket, peer.nodeId, entry.chunkId, { timeoutMs: this.requestTimeoutMs });
-          if (Buffer.isBuffer(envelope) && envelope.length === entry.bytes && createHash('sha256').update(envelope).digest('hex') === entry.chunkId) {
+          // Revoked mid-fetch: never recorded as verified evidence.
+          if (admitted(peer.nodeId) && Buffer.isBuffer(envelope) && envelope.length === entry.bytes && createHash('sha256').update(envelope).digest('hex') === entry.chunkId) {
             available = true; reason = 'verified';
           }
         } catch (error) { reason = error?.message === 'Chunk fetch timed out' ? 'timeout' : 'unavailable-or-invalid'; }

@@ -22,22 +22,33 @@ const digest = data => createHash('sha256').update(data).digest('hex');
  * A stored catalog record is a claim, not proof of continued availability;
  * repair discovers loss by fetching and digest-checking every catalog shard.
  * Callers pass ciphertext envelopes, never plaintext (any k shards decode).
+ * Optional authorizePeer(nodeId): synchronous voucher-admission gate (exact
+ * true, fail-closed; docs/erasure-placement-authorizer.md). Not-admitted
+ * peers consume no failure-domain slot and are never stored to or fetched
+ * from; revocation is re-checked at store dispatch and on shard receipt,
+ * and a revoked holder's shard counts missing so repair replaces it.
  */
 export class ErasurePlacementService {
   constructor(options = {}) {
-    const known = ['catalog', 'storeShard', 'fetchShard', 'now'];
+    const known = ['catalog', 'storeShard', 'fetchShard', 'now', 'authorizePeer'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown erasure placement option');
-    const { catalog, storeShard, fetchShard, now = () => Date.now() } = options;
+    const { catalog, storeShard, fetchShard, now = () => Date.now(), authorizePeer = null } = options;
     if (!catalog || typeof catalog.recordErasureSet !== 'function' || typeof catalog.getErasureSet !== 'function' ||
-      typeof storeShard !== 'function' || typeof fetchShard !== 'function' || typeof now !== 'function') {
+      typeof storeShard !== 'function' || typeof fetchShard !== 'function' || typeof now !== 'function' ||
+      (authorizePeer !== null && typeof authorizePeer !== 'function')) {
       throw new TypeError('Invalid erasure placement configuration');
     }
-    this.catalog = catalog; this.storeShard = storeShard; this.fetchShard = fetchShard; this.now = now;
+    this.catalog = catalog; this.storeShard = storeShard; this.fetchShard = fetchShard; this.now = now; this.authorizePeer = authorizePeer;
     // place/repair for one chunk serialize (see docs/erasure-mutation-serialization.md):
     // concurrent repairs would double-store missing shards and the last
     // catalog write could regress a fuller set. recover() stays unserialized.
     this.mutations = new KeyedMutationQueue(8);
+  }
+
+  #admitted(nodeId) {
+    if (!this.authorizePeer) return true;
+    try { return this.authorizePeer(nodeId) === true; } catch { return false; }
   }
 
   /** Encode an envelope and place all n shards in distinct failure domains. */
@@ -192,9 +203,13 @@ export class ErasurePlacementService {
         const slot = next++;
         const record = set.shards[slot];
         let data = null;
-        try { data = await this.fetchShard(record.nodeId, { chunkId: set.chunkId, index: record.index, digest: record.digest, blobId: record.blobId }); }
-        catch { data = null; }
-        if (Buffer.isBuffer(data) && data.length === set.shardBytes && digest(data) === record.digest) {
+        // Not-admitted/revoked holder: never asked, shard counts missing.
+        if (this.#admitted(record.nodeId)) {
+          try { data = await this.fetchShard(record.nodeId, { chunkId: set.chunkId, index: record.index, digest: record.digest, blobId: record.blobId }); }
+          catch { data = null; }
+        }
+        // Revoked mid-fetch: never counted as a live survivor.
+        if (this.#admitted(record.nodeId) && Buffer.isBuffer(data) && data.length === set.shardBytes && digest(data) === record.digest) {
           results[slot] = { record, shard: { index: record.index, data, digest: record.digest } };
         }
       }
@@ -214,7 +229,7 @@ export class ErasurePlacementService {
   #plan({ chunkId, peers, count, shardBytes, excludedNodeIds }) {
     const byId = new Map();
     for (const peer of peers) {
-      if (!peer || !SHA256.test(peer.nodeId ?? '') || byId.has(peer.nodeId)) continue;
+      if (!peer || !SHA256.test(peer.nodeId ?? '') || byId.has(peer.nodeId) || !this.#admitted(peer.nodeId)) continue;
       byId.set(peer.nodeId, peer);
     }
     const nodes = [...byId.values()]
@@ -240,6 +255,11 @@ export class ErasurePlacementService {
       for (const shard of pending) {
         if (next >= placements.length) { retry.push(shard); continue; }
         const { nodeId, failureDomain } = placements[next++];
+        // Revoked since planning: never sent a shard, retry admitted.
+        if (!this.#admitted(nodeId)) {
+          failures.push({ index: shard.index, nodeId, reason: 'not-admitted' });
+          retry.push(shard); continue;
+        }
         try {
           const stored = await this.storeShard({ nodeId, failureDomain, chunkId, index: shard.index, data: shard.data, digest: shard.digest });
           records.push({ index: shard.index, nodeId, failureDomain, digest: shard.digest,

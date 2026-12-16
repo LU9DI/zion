@@ -8,6 +8,7 @@ import { readBoundedFile, readLockOwnerFile } from './bounded-file-read.js';
 import { parseShardBlobHeader } from './erasure-wire.js';
 
 const SHA256 = /^[a-f0-9]{64}$/;
+const MAX_REVOKED_PEERS = 10_000;
 const TRANSFER_ID = /^[a-f0-9]{32}$/;
 const ENVELOPE_MAGIC = Buffer.from('REAC1');
 const DEFAULT_MAX_CHUNK_BYTES = 4 * 1024 * 1024;
@@ -403,7 +404,7 @@ export class OpaqueReplicaStore {
 export class PeerStorageService {
   constructor(options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
-        Reflect.ownKeys(options).some(k => !['identity', 'store', 'maxChunkBytes', 'partBytes', 'maxTransfers', 'maxBufferedBytes', 'transferTtlMs', 'abuseGuard', 'integrityGuard', 'now', 'maxTransfersPerPeer', 'maxBufferedBytesPerPeer', 'maxConcurrentGets', 'maxConcurrentGetsPerPeer', 'maxPendingGets', 'maxPendingGetsPerPeer', 'getByteBudgetPerPeerPerMinute', 'allowHaveWant', 'haveWantProbeByteBudgetPerPeerPerMinute', 'revocationRegistry'].includes(k))) {
+        Reflect.ownKeys(options).some(k => !['identity', 'store', 'maxChunkBytes', 'partBytes', 'maxTransfers', 'maxBufferedBytes', 'transferTtlMs', 'abuseGuard', 'integrityGuard', 'now', 'maxTransfersPerPeer', 'maxBufferedBytesPerPeer', 'maxConcurrentGets', 'maxConcurrentGetsPerPeer', 'maxPendingGets', 'maxPendingGetsPerPeer', 'getByteBudgetPerPeerPerMinute', 'allowHaveWant', 'haveWantProbeByteBudgetPerPeerPerMinute', 'revocationRegistry', 'authorizePeer'].includes(k))) {
       throw new TypeError('Unknown peer storage service option');
     }
     let { identity, store, maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES, partBytes = DEFAULT_PART_BYTES,
@@ -421,7 +422,7 @@ export class PeerStorageService {
     // Have/want probe budget (optimization cycle 7): hasVerified reads+hashes
     // the whole chunk, so probes are charged by chunk bytes per peer per
     // minute (same default as GET). 0 disables (cycle-5 behaviour).
-    haveWantProbeByteBudgetPerPeerPerMinute = 128 * 1024 * 1024, revocationRegistry = null } = options;
+    haveWantProbeByteBudgetPerPeerPerMinute = 128 * 1024 * 1024, revocationRegistry = null, authorizePeer = null } = options;
     if (!identity?.privateKey || !store || !Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 33 ||
       !Number.isSafeInteger(partBytes) || partBytes < 1024 || partBytes > 128 * 1024 ||
       !Number.isSafeInteger(maxTransfers) || maxTransfers < 1 || !Number.isSafeInteger(maxBufferedBytes) || maxBufferedBytes < maxChunkBytes ||
@@ -443,6 +444,8 @@ export class PeerStorageService {
     if (abuseGuard !== null && typeof abuseGuard.reserve !== 'function') throw new TypeError('Invalid peer abuse guard');
     if (integrityGuard !== null && typeof integrityGuard.assertHealthy !== 'function') throw new TypeError('Invalid integrity guard');
     if (revocationRegistry !== null && typeof revocationRegistry.isRevokedCid !== 'function') throw new TypeError('Invalid revocation registry');
+    if (authorizePeer !== null && typeof authorizePeer !== 'function') throw new TypeError('Invalid peer authorizer');
+    this.authorizePeer = authorizePeer; this.revokedPeers = new Set();
     this.revocationRegistry = revocationRegistry;
     this.maxTransfers = maxTransfers; this.maxBufferedBytes = maxBufferedBytes; this.transferTtlMs = transferTtlMs; this.abuseGuard = abuseGuard; this.integrityGuard = integrityGuard; this.now = now;
     this.maxTransfersPerPeer = maxTransfersPerPeer; this.maxBufferedBytesPerPeer = maxBufferedBytesPerPeer;
@@ -471,7 +474,48 @@ export class PeerStorageService {
       (this.revocationRegistry.isRevokedCid(id) === true ||
        this.revocationRegistry.isRevokedHash?.(id) === true));
   }
+  // Optional authorizePeer(nodeId): synchronous voucher-admission gate
+  // (exact true, default off) for inbound STORE/GET/HAVE frames and
+  // outbound fetch/store/probe; a revokePeer tombstone wins over the
+  // authorizer, purges in-flight transfers and rejects pending
+  // gets/probes. See docs/peer-storage-authorizer.md.
+  #admitted(nodeId) {
+    if (this.revokedPeers.has(nodeId)) return false;
+    if (!this.authorizePeer) return true;
+    try { return this.authorizePeer(nodeId) === true; } catch { return false; }
+  }
+  #assertAdmitted(nodeId) {
+    if (!this.#admitted(nodeId)) {
+      throw Object.assign(new Error('Peer is not admitted'), { code: 'ZION_STORAGE_NOT_ADMITTED' });
+    }
+  }
+  /** Tombstone a peer: frames dropped, transfers purged, pending rejected. */
+  revokePeer(nodeId) {
+    if (typeof nodeId !== 'string' || nodeId.length < 1 || nodeId.length > 256 || /[\r\n\0]/.test(nodeId)) {
+      throw new TypeError('nodeId must be a peer id');
+    }
+    if (!this.revokedPeers.has(nodeId) && this.revokedPeers.size >= MAX_REVOKED_PEERS) {
+      throw new RangeError('Revoked-peer tombstone capacity reached');
+    }
+    this.revokedPeers.add(nodeId);
+    for (const [key, transfer] of this.transfers) {
+      if (transfer.nodeId !== nodeId) continue;
+      for (const part of transfer.parts ?? []) if (Buffer.isBuffer(part)) part.fill(0);
+      this.transfers.delete(key); this.bufferedBytes -= transfer.totalBytes;
+    }
+    const error = Object.assign(new Error('Peer is not admitted'), { code: 'ZION_STORAGE_NOT_ADMITTED' });
+    for (const pending of [this.pendingGets, this.pendingProbes]) {
+      for (const [key, entry] of pending) {
+        if (!key.startsWith(`${nodeId}:`)) continue;
+        pending.delete(key); clearTimeout(entry.timeout); entry.reject(error);
+      }
+    }
+  }
   async handle({ nodeId, payload }, socket, transport) {
+    // Not-admitted/tombstoned peers are dropped silently before any
+    // slot, budget, or store work -- no error oracle.
+    if (['STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT'].includes(payload?.type) &&
+        !this.#admitted(nodeId)) return;
     await this.#assertIntegrity();
     this.#prune();
     if (payload.type === 'STORE_CHUNK') return this.#acceptPart(nodeId, payload, socket, transport, false);
@@ -570,6 +614,7 @@ export class PeerStorageService {
     // cannot verify answers false rather than asserting possession.
     const present = typeof this.store.hasVerified === 'function'
       ? await this.store.hasVerified(payload.chunkId) === true : false;
+    if (!this.#admitted(nodeId)) return; // revoked/flipped mid-probe: no answer
     transport.send(socket, { type: 'HAVE_CHUNK_RESULT',
       requestId: payload.requestId, chunkId: payload.chunkId, present });
   }
@@ -623,6 +668,7 @@ export class PeerStorageService {
       } else if (bytes.length < charged) {
         this.#refundGetBudget(nodeId, charged - bytes.length); charged = bytes.length;
       }
+      this.#assertAdmitted(nodeId); // revoked/flipped during read: send nothing
       const transferId = randomBytes(16).toString('hex');
       const partCount = Math.ceil(bytes.length / this.partBytes);
       sending = true;
@@ -702,6 +748,7 @@ export class PeerStorageService {
       transport.send(socket, { type: 'STORE_REJECTED', requestId: transfer.request?.requestId, chunkId: transfer.chunkId, code: 'CONTENT_REVOKED', availableBytes: 0 });
       return;
     }
+    if (!this.#admitted(nodeId)) return; // revoked/flipped mid-transfer: no store, no receipt
     const admission = await this.abuseGuard?.reserve(nodeId, complete.length);
     if (admission && !admission.ok) {
       transport.send(socket, { type: 'STORE_REJECTED', requestId: transfer.request?.requestId, chunkId: transfer.chunkId, code: 'FAIR_USE_LIMIT', availableBytes: 0 });
@@ -746,6 +793,7 @@ export class PeerStorageService {
       throw error;
     }
     await this.#assertIntegrity();
+    if (!this.#admitted(nodeId)) return; // committed but never receipted to a revoked peer
     transport.send(socket, receipt.payload);
   }
   /** Refresh contribution credit from a fresh local integrity audit, never from peer claims. */
@@ -833,6 +881,7 @@ export class PeerStorageService {
       !Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 120_000 ||
       (signal !== undefined && (!signal || typeof signal.aborted !== 'boolean' ||
         typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function'))) throw new TypeError('Invalid chunk fetch request');
+    this.#assertAdmitted(peerNodeId);
     // Cancellation must remain prompt even if the integrity guard is slow or unavailable.
     if (signal?.aborted) throw Object.assign(new Error('Chunk fetch aborted'), { name: 'AbortError' });
     if (!signal) {
@@ -859,6 +908,10 @@ export class PeerStorageService {
     const requestId = randomBytes(16).toString('hex');
     const key = `${peerNodeId}:${requestId}`;
     return new Promise((outerResolve, outerReject) => {
+      // Revoked/flipped during the integrity await: never register or send.
+      if (!this.#admitted(peerNodeId)) {
+        outerReject(Object.assign(new Error('Peer is not admitted'), { code: 'ZION_STORAGE_NOT_ADMITTED' })); return;
+      }
       // Bound outstanding client-side requests (B4) at registration time, so
       // concurrent callers cannot race past the check during integrity awaits.
       let peerPending = 0;
@@ -917,7 +970,9 @@ export class PeerStorageService {
 
   /** Send one encrypted envelope as bounded signed protocol messages. */
   async sendStoreChunk(transport, socket, envelope, targetNodeId, requestFactory) {
+    this.#assertAdmitted(targetNodeId);
     await this.#assertIntegrity();
+    this.#assertAdmitted(targetNodeId);
     if (!Buffer.isBuffer(envelope) || envelope.length < 33 || envelope.length > this.maxChunkBytes) throw new RangeError('Invalid encrypted chunk size');
     const chunkId = createHash('sha256').update(envelope).digest('hex');
     const request = requestFactory({ chunkId, bytes: envelope.length, targetNodeId });
@@ -941,6 +996,7 @@ export class PeerStorageService {
    */
   async sendStoreChunkIfWanted(transport, socket, envelope, targetNodeId, requestFactory, { peerHas } = {}) {
     if (typeof peerHas !== 'function') throw new TypeError('peerHas have/want probe is required');
+    this.#assertAdmitted(targetNodeId); // before the probe reveals the chunkId
     await this.#assertIntegrity();
     if (!Buffer.isBuffer(envelope) || envelope.length < 33 || envelope.length > this.maxChunkBytes) throw new RangeError('Invalid encrypted chunk size');
     const chunkId = createHash('sha256').update(envelope).digest('hex');
@@ -971,10 +1027,14 @@ export class PeerStorageService {
         !socket || typeof socket.once !== 'function' || typeof socket.off !== 'function') {
       throw new TypeError('Invalid have/want probe request');
     }
+    this.#assertAdmitted(peerNodeId);
     if (socket.destroyed || !socket.writable) throw new Error('Peer socket is not writable');
     const requestId = randomBytes(16).toString('hex');
     const key = `${peerNodeId}:${requestId}`;
     return new Promise((outerResolve, outerReject) => {
+      if (!this.#admitted(peerNodeId)) {
+        outerReject(Object.assign(new Error('Peer is not admitted'), { code: 'ZION_STORAGE_NOT_ADMITTED' })); return;
+      }
       let peerPending = 0;
       for (const pendingKey of this.pendingProbes.keys()) {
         if (pendingKey.startsWith(`${peerNodeId}:`)) peerPending++;

@@ -1,7 +1,7 @@
 const HASH = /^[a-f0-9]{64}$/;
 const KNOWN = ['bytesPerSecond', 'burstBytes', 'perOriginBytesPerSecond',
   'perSenderBytesPerSecond', 'perPeerBytesPerSecond', 'maxQueuedJobs',
-  'maxQueuedPerOrigin', 'maxQueueMs', 'now'];
+  'maxQueuedPerOrigin', 'maxQueueMs', 'now', 'authorizePeer'];
 const MAX_TRACKED_KEYS = 4096;
 
 /**
@@ -51,6 +51,13 @@ export class GossipForwardScheduler {
     if (options.now !== undefined && typeof options.now !== 'function') {
       throw new TypeError('now must be a function');
     }
+    if (options.authorizePeer !== undefined &&
+        options.authorizePeer !== null &&
+        typeof options.authorizePeer !== 'function') {
+      throw new TypeError('authorizePeer must be a function');
+    }
+    this.authorizePeer = options.authorizePeer ?? null;
+    this.revokedPeers = new Set();
     this.now = options.now ?? (() => Date.now());
     // Burst scales with each bucket's rate share of the global burst.
     const burstFor = r => this.bytesPerSecond === 0 ? 0
@@ -62,7 +69,8 @@ export class GossipForwardScheduler {
     this.peerBurst = burstFor(this.perPeerRate);
     this.queue = []; // {event, originId, senderId, destinations:Set, bytes, deadline}
     this.stats = { sentCopies: 0, sentBytes: 0, queuedJobs: 0,
-      droppedQueueFull: 0, droppedExpired: 0, droppedNoPeer: 0 };
+      droppedQueueFull: 0, droppedExpired: 0, droppedNoPeer: 0,
+      droppedNotAdmitted: 0 };
   }
 
   #bucket(ratePerSecond, burst) {
@@ -86,6 +94,38 @@ export class GossipForwardScheduler {
     bucket.updatedAt = now;
   }
 
+  // Admission verdict (docs/gossip-forward-scheduler-authorizer.md):
+  // synchronous exact-true, fail-closed; a revokePeer tombstone wins.
+  #admitted(nodeId) {
+    if (this.revokedPeers.has(nodeId)) return false;
+    if (!this.authorizePeer) return true;
+    try { return this.authorizePeer(nodeId) === true; } catch { return false; }
+  }
+
+  /** Tombstone a peer: later jobs from/to it refused, queued copies
+   * purged immediately. Bounded like every other tracked key space. */
+  revokePeer(nodeId) {
+    if (typeof nodeId !== 'string' || !HASH.test(nodeId)) {
+      throw new TypeError('nodeId must be a node id');
+    }
+    if (!this.revokedPeers.has(nodeId) &&
+        this.revokedPeers.size >= MAX_TRACKED_KEYS) {
+      throw new RangeError('Revoked-peer tombstone capacity reached');
+    }
+    this.revokedPeers.add(nodeId);
+    for (const job of [...this.queue]) {
+      if (job.originId === nodeId || job.senderId === nodeId) {
+        this.stats.droppedNotAdmitted += job.destinations.size;
+        this.queue.splice(this.queue.indexOf(job), 1);
+      } else if (job.destinations.delete(nodeId)) {
+        this.stats.droppedNotAdmitted++;
+        if (job.destinations.size === 0) {
+          this.queue.splice(this.queue.indexOf(job), 1);
+        }
+      }
+    }
+  }
+
   /**
    * Queue one forward job and drain immediately. `deliver(nodeId, event)`
    * must return true only if the copy was handed to the transport.
@@ -97,6 +137,20 @@ export class GossipForwardScheduler {
         !Array.isArray(destinations) || typeof deliver !== 'function') {
       throw new TypeError('Invalid forward job');
     }
+    const sender = HASH.test(senderId ?? '') ? senderId : '__unknown__';
+    if (!this.#admitted(event.originId) ||
+        (sender !== '__unknown__' && !this.#admitted(sender))) {
+      this.stats.droppedNotAdmitted += new Set(destinations).size;
+      return 0;
+    }
+    const admittedDestinations = [...new Set(destinations)]
+      .filter(nodeId => this.#admitted(nodeId));
+    if (admittedDestinations.length === 0) {
+      this.stats.droppedNotAdmitted += new Set(destinations).size;
+      return 0;
+    }
+    this.stats.droppedNotAdmitted +=
+      new Set(destinations).size - admittedDestinations.length;
     const now = this.now();
     const queuedForOrigin = this.queue
       .reduce((n, j) => n + (j.originId === event.originId ? 1 : 0), 0);
@@ -108,8 +162,8 @@ export class GossipForwardScheduler {
     const eventExpiry = Number.isFinite(event.createdAt + event.ttlMs)
       ? event.createdAt + event.ttlMs : now + this.maxQueueMs;
     this.queue.push({ event, originId: event.originId,
-      senderId: HASH.test(senderId ?? '') ? senderId : '__unknown__',
-      destinations: new Set(destinations), bytes, deliver,
+      senderId: sender,
+      destinations: new Set(admittedDestinations), bytes, deliver,
       deadline: Math.min(eventExpiry, now + this.maxQueueMs) });
     this.stats.queuedJobs++;
     return this.drain();
@@ -126,12 +180,23 @@ export class GossipForwardScheduler {
         this.queue.splice(this.queue.indexOf(job), 1);
         continue;
       }
+      if (!this.#admitted(job.originId) ||
+          (job.senderId !== '__unknown__' && !this.#admitted(job.senderId))) {
+        this.stats.droppedNotAdmitted += job.destinations.size;
+        this.queue.splice(this.queue.indexOf(job), 1);
+        continue;
+      }
       const origin = this.#keyed(this.origins, job.originId,
         this.perOriginRate, this.originBurst);
       const sender = this.#keyed(this.senders, job.senderId,
         this.perSenderRate, this.senderBurst);
       this.#refill(origin, now); this.#refill(sender, now);
       for (const nodeId of [...job.destinations]) {
+        if (!this.#admitted(nodeId)) {
+          job.destinations.delete(nodeId);
+          this.stats.droppedNotAdmitted++;
+          continue;
+        }
         const peer = this.#keyed(this.peers, nodeId,
           this.perPeerRate, this.peerBurst);
         this.#refill(peer, now);

@@ -2,6 +2,7 @@ import { createHash, createPublicKey, sign, verify } from 'node:crypto';
 import { createStorageChallenge, verifyStorageChallengeResponse } from './storage-challenge.js';
 
 const ID = /^[a-f0-9]{64}$/;
+const MAX_REVOKED_PEERS = 10_000;
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 function nodeIdFromPublicKey(pem) {
   const key = createPublicKey(pem);
@@ -86,23 +87,29 @@ export function signStorageAuditResponse({ response, peerIdentity } = {}) {
  * Stateful auditor: limits outstanding work, expires sessions, authenticates responses,
  * validates Merkle samples, and consumes each challenge exactly once. State is in-memory;
  * production deployments must persist/coordinate consumed IDs across restarts or replicas.
+ * Optional authorizePeer(nodeId): synchronous voucher-admission gate (exact true,
+ * default off) checked before a session slot is consumed and re-checked at verify
+ * time before any signature/Merkle work; a revokePeer tombstone wins over the
+ * authorizer, purges that peer's pending sessions, and is persisted as a purge
+ * when a stateStore is configured. See docs/storage-audit-authorizer.md.
  */
 export class StorageAuditSessions {
   constructor(options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
-        Reflect.ownKeys(options).some(k => !['auditorIdentity', 'now', 'ttlMs', 'maxPending', 'isTrustedPeer', 'stateStore'].includes(k))) {
+        Reflect.ownKeys(options).some(k => !['auditorIdentity', 'now', 'ttlMs', 'maxPending', 'isTrustedPeer', 'stateStore', 'authorizePeer'].includes(k))) {
       throw new TypeError('Unknown storage audit sessions option');
     }
     const { auditorIdentity, now = () => Date.now(), ttlMs = 60_000, maxPending = 10_000,
-      isTrustedPeer = () => true, stateStore = null } = options;
+      isTrustedPeer = () => true, stateStore = null, authorizePeer = null } = options;
     if (!auditorIdentity?.privateKey || !validId(auditorIdentity.nodeId) ||
         nodeIdFromPublicKey(auditorIdentity.publicKeyPem) !== auditorIdentity.nodeId ||
         typeof now !== 'function' || !Number.isSafeInteger(ttlMs) || ttlMs < 1000 || ttlMs > 24*60*60_000 ||
         !Number.isSafeInteger(maxPending) || maxPending < 1 || maxPending > 1_000_000 ||
-        typeof isTrustedPeer !== 'function' || (stateStore !== null && (typeof stateStore.load !== 'function' || typeof stateStore.save !== 'function'))) throw new TypeError('Invalid storage audit session configuration');
+        typeof isTrustedPeer !== 'function' || (authorizePeer !== null && typeof authorizePeer !== 'function') || (stateStore !== null && (typeof stateStore.load !== 'function' || typeof stateStore.save !== 'function'))) throw new TypeError('Invalid storage audit session configuration');
     this.auditorIdentity = auditorIdentity;
     this.now = now; this.ttlMs = ttlMs; this.maxPending = maxPending; this.isTrustedPeer = isTrustedPeer;
     this.pending = new Map(); this.consumed = new Map(); this.stateStore = stateStore;
+    this.authorizePeer = authorizePeer; this.revokedPeers = new Set();
     if (stateStore) {
       const state = stateStore.load();
       if (!state || !Array.isArray(state.pending) || !Array.isArray(state.consumed) ||
@@ -123,6 +130,26 @@ export class StorageAuditSessions {
       }
     }
   }
+  #admitted(nodeId) {
+    if (this.revokedPeers.has(nodeId)) return false;
+    if (!this.authorizePeer) return true;
+    try { return this.authorizePeer(nodeId) === true; } catch { return false; }
+  }
+  /** Tombstone a peer: no new sessions, pending sessions purged, proofs refused. */
+  revokePeer(nodeId) {
+    if (typeof nodeId !== 'string' || nodeId.length < 1 || nodeId.length > 256 || /[\r\n\0]/.test(nodeId)) {
+      throw new TypeError('nodeId must be a peer id');
+    }
+    if (!this.revokedPeers.has(nodeId) && this.revokedPeers.size >= MAX_REVOKED_PEERS) {
+      throw new RangeError('Revoked-peer tombstone capacity reached');
+    }
+    this.revokedPeers.add(nodeId);
+    const nextPending = new Map([...this.pending].filter(([, item]) => item.peerNodeId !== nodeId));
+    if (nextPending.size !== this.pending.size) {
+      this.#saveState(nextPending, this.consumed);
+      this.pending = nextPending;
+    }
+  }
   #saveState(pending = this.pending, consumed = this.consumed) {
     if (!this.stateStore) return;
     this.stateStore.save({
@@ -136,6 +163,9 @@ export class StorageAuditSessions {
   }
   issue({ commitment, peerNodeId, sampleCount = 3 } = {}) {
     if (!validId(peerNodeId)) throw new TypeError('Invalid target peer ID');
+    if (!this.#admitted(peerNodeId)) {
+      throw Object.assign(new Error('Peer is not admitted'), { code:'ZION_AUDIT_NOT_ADMITTED' });
+    }
     const now = this.now(); this.#prune(now);
     if (this.pending.size >= this.maxPending) throw Object.assign(new Error('Too many pending storage audits'), { code:'ZION_AUDIT_CAPACITY' });
     const challenge = createStorageChallenge({ commitment, sampleCount });
@@ -156,6 +186,7 @@ export class StorageAuditSessions {
     }
     const session = this.pending.get(id);
     if (session.expiresAt <= now) { this.pending.delete(id); return { ok:false, reason:'expired-challenge' }; }
+    if (!this.#admitted(session.peerNodeId)) return { ok:false, reason:'peer-not-admitted' };
     if (!exactFields(signedResponse, ['version','peerNodeId','response','peerPublicKeyPem','signature']) ||
         signedResponse.version !== 1 || signedResponse.peerNodeId !== session.peerNodeId ||
         typeof signedResponse.peerPublicKeyPem !== 'string' || signedResponse.peerPublicKeyPem.length > 512 ||

@@ -6,8 +6,11 @@ const MAX_DOMAIN_CHARS = 256;
 /** Deterministic advisory placement planner. It never claims a replica exists. */
 export function planReplicas(options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options) ||
-    Reflect.ownKeys(options).some(k => !['chunkId', 'nodes', 'replicaCount', 'excludedNodeIds'].includes(k))) throw new TypeError('Unknown replica plan option');
-  const { chunkId, nodes, replicaCount = 3, excludedNodeIds = [] } = options;
+    Reflect.ownKeys(options).some(k => !['chunkId', 'nodes', 'replicaCount', 'excludedNodeIds', 'authorizePeer', 'revokedNodeIds'].includes(k))) throw new TypeError('Unknown replica plan option');
+  const { chunkId, nodes, replicaCount = 3, excludedNodeIds = [], authorizePeer = null, revokedNodeIds = [] } = options;
+  if (authorizePeer !== null && typeof authorizePeer !== 'function') {
+    throw new TypeError('authorizePeer must be a function');
+  }
   if (typeof chunkId !== 'string' || !/^[a-f0-9]{64}$/.test(chunkId)) throw new TypeError('chunkId must be a SHA-256 hex digest');
   if (!Number.isSafeInteger(replicaCount) || replicaCount < 1 || replicaCount > MAX_REPLICA_COUNT) {
     throw new RangeError(`replicaCount must be between 1 and ${MAX_REPLICA_COUNT}`);
@@ -19,10 +22,24 @@ export function planReplicas(options = {}) {
       excludedNodeIds.some(id => typeof id !== 'string' || id.length > MAX_ID_CHARS)) {
     throw new TypeError(`excludedNodeIds must be an array of at most ${MAX_NODES} bounded strings`);
   }
+  if (!Array.isArray(revokedNodeIds) || revokedNodeIds.length > MAX_NODES ||
+    Reflect.ownKeys(revokedNodeIds).some(k => k !== 'length' && !/^\d+$/.test(String(k))) ||
+      revokedNodeIds.some(id => typeof id !== 'string' || id.length > MAX_ID_CHARS)) {
+    throw new TypeError(`revokedNodeIds must be an array of at most ${MAX_NODES} bounded strings`);
+  }
   const excluded = new Set(excludedNodeIds);
+  const revoked = new Set(revokedNodeIds);
+  // Admission verdict (docs/replica-scheduler-authorizer.md):
+  // synchronous exact-true, fail-closed; a revoked tombstone wins.
+  const admitted = nodeId => {
+    if (revoked.has(nodeId)) return false;
+    if (!authorizePeer) return true;
+    try { return authorizePeer(nodeId) === true; } catch { return false; }
+  };
   const seenIds = new Set();
   const candidates = nodes.filter(n => {
     if (!n || typeof n.id !== 'string' || n.id.length < 1 || n.id.length > MAX_ID_CHARS || excluded.has(n.id) ||
+      !admitted(n.id) ||
       n.online !== true || n.acceptingStorage !== true || n.quarantined === true ||
       !(n.integrityStatus === undefined || n.integrityStatus === 'verified') ||
       !(n.availableBytes > 0) || n.resourceBudget?.enabled !== true || !Number.isFinite(n.availableBytes)) return false;

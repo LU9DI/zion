@@ -47,7 +47,50 @@ exchange answer, announce, NAT-probe or application delivery, with
 the tombstone also winning outbound over a per-call authorizer
 (`docs/peer-inbound-authorizer.md`), and the opt-in gossip mesh
 gates attach, inbound sender/origin and every delivery the same way
-(`docs/gossip-mesh-authorizer.md`); `RelayBook` mirrors it
+(`docs/gossip-mesh-authorizer.md`), and the opt-in parallel chunk
+fetcher never asks a not-admitted/revoked peer -- no wanted-chunkId
+leak, no worker-slot consumption, revocation stops new dispatch
+(`docs/parallel-fetch-authorizer.md`), and the opt-in gossip
+event store refuses not-admitted/revoked origins (and peer-*
+subjects) pre-slot, with `revokeOrigin` purging recorded hints
+(`docs/gossip-relay-authorizer.md`), and opt-in DHT provider
+discovery drops not-admitted/revoked providers pre-slot (no
+multiaddr scan, mid-scan revocation honored)
+(`docs/dht-provider-authorizer.md`), and replication (hence
+replica maintenance and the erasure wire) never sends the envelope
+to a not-admitted/revoked peer -- no replica-slot consumption,
+send-time re-check, receipt after mid-send revocation discarded
+(`docs/replication-authorizer.md`), and replica recovery never
+asks a not-admitted/revoked peer -- no candidate-slot consumption,
+dispatch-time re-check, envelope from a peer revoked mid-fetch
+discarded unpersisted (`docs/replica-recovery-authorizer.md`), and
+replica reconciliation never asks a not-admitted/revoked peer -- no
+check-slot consumption, no fabricated observation, mid-fetch
+revocation never recorded verified
+(`docs/replica-reconciliation-authorizer.md`), and erasure
+placement/repair never stores a shard on or fetches one from a
+not-admitted/revoked peer -- no failure-domain slot consumption,
+store-dispatch re-check, revoked holder counted missing and
+replaced (`docs/erasure-placement-authorizer.md`), and replica
+maintenance never uses a not-admitted/revoked peer as source or
+destination -- no candidate-slot consumption, revoked holder stops
+counting toward the target, receipt after mid-replicate revocation
+not merged (`docs/replica-maintenance-authorizer.md`), and storage
+audit sessions never issue to a not-admitted/revoked peer -- no
+pending-slot consumption, verify-time re-check before signature/
+Merkle work, revoke purges pending sessions persisted
+(`docs/storage-audit-authorizer.md`), and the peer storage service
+drops not-admitted/revoked STORE/GET/HAVE frames silently -- no
+transfer slot, budget, or store read -- refuses outbound
+fetch/store/probe pre-frame, and revoke purges in-flight transfers
+and rejects pending gets/probes (`docs/peer-storage-authorizer.md`),
+and the gossip forward scheduler drops not-admitted/revoked
+origin/sender jobs pre-queue and never delivers a queued copy to a
+revoked destination (`docs/gossip-forward-scheduler-authorizer.md`),
+and the replica placement planner never ranks a not-admitted/revoked
+node into a placement or failure-domain slot
+(`docs/replica-scheduler-authorizer.md`);
+`RelayBook` mirrors it
 via `authorizeRelay`/`revokeRelay`
 (`docs/relay-discovery-authorizer.md`), and selection/failover/
 registration re-check it before dialing

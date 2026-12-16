@@ -5,7 +5,7 @@ const DEFAULT_MAX_EVENTS = 10_000;
 const DEFAULT_MAX_TTL_MS = 10 * 60_000;
 const ALLOWED_TYPES = new Set(['peer-seen', 'peer-expired', 'chunk-available', 'chunk-unavailable']);
 const EVENT_FIELDS = new Set(['originId', 'type', 'createdAt', 'ttlMs', 'chunkId', 'peerId']);
-const KNOWN_OPTIONS = ['maxEvents', 'maxTtlMs', 'now'];
+const KNOWN_OPTIONS = ['maxEvents', 'maxTtlMs', 'now', 'authorizeOrigin'];
 const KNOWN_CREATE = ['identity', 'type', 'chunkId', 'peerId', 'ttlMs', 'hopsRemaining'];
 function exactSubset(value, known, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
@@ -111,15 +111,44 @@ function transitionSubject(event) {
 export class GossipRelay {
   constructor(options = {}) {
     exactSubset(options, KNOWN_OPTIONS, 'gossip relay');
-    const { maxEvents = DEFAULT_MAX_EVENTS, maxTtlMs = DEFAULT_MAX_TTL_MS, now = () => Date.now() } = options;
+    const { maxEvents = DEFAULT_MAX_EVENTS, maxTtlMs = DEFAULT_MAX_TTL_MS, now = () => Date.now(),
+      authorizeOrigin = null } = options;
     if (!Number.isSafeInteger(maxEvents) || maxEvents < 1 || maxEvents > 1_000_000) throw new RangeError('Invalid maxEvents');
     if (!Number.isSafeInteger(maxTtlMs) || maxTtlMs < 1 || maxTtlMs > DEFAULT_MAX_TTL_MS) throw new RangeError('Invalid maxTtlMs');
     if (typeof now !== 'function') throw new TypeError('now must be a function');
+    if (authorizeOrigin !== null && typeof authorizeOrigin !== 'function') {
+      throw new TypeError('authorizeOrigin must be a function');
+    }
+    this.authorizeOrigin = authorizeOrigin;
+    this.revokedOrigins = new Set();
     this.maxEvents = maxEvents;
     this.maxTtlMs = maxTtlMs;
     this.now = now;
     this.seen = new Map();
     this.transitions = new Map(); // origin:kind:id -> latest transition
+  }
+
+  // Admission verdict (docs/gossip-relay-authorizer.md): synchronous
+  // exact-true, fail-closed; a revokeOrigin tombstone wins over it.
+  #admitted(originId) {
+    if (this.revokedOrigins.has(originId)) return false;
+    if (!this.authorizeOrigin) return true;
+    try { return this.authorizeOrigin(originId) === true; } catch { return false; }
+  }
+
+  /** Tombstone an origin: later events refused, recorded transitions
+   * purged immediately. Bounded by maxEvents like every other map. */
+  revokeOrigin(originId) {
+    if (typeof originId !== 'string' || !HASH.test(originId)) {
+      throw new TypeError('originId must be a node id');
+    }
+    if (!this.revokedOrigins.has(originId) && this.revokedOrigins.size >= this.maxEvents) {
+      throw new RangeError('Revoked-origin tombstone capacity reached');
+    }
+    this.revokedOrigins.add(originId);
+    for (const [key, t] of this.transitions) {
+      if (t.originId === originId) this.transitions.delete(key);
+    }
   }
 
   create(args = {}) {
@@ -157,6 +186,16 @@ export class GossipRelay {
     // without PEM parsing or Ed25519 verification and mutates nothing.
     if (!structuralEvent(event) || event.ttlMs > this.maxTtlMs) return { accepted: false, reason: 'invalid-event' };
     if (event.createdAt > now + 30_000 || now - event.createdAt > event.ttlMs) return { accepted: false, reason: 'expired-event' };
+    // Admission before duplicate/stale/capacity/signature: deciding on
+    // the claimed originId can only refuse, never accept or poison --
+    // a spoofed admitted id still needs its signature below, and a
+    // refused event marks nothing seen and consumes no slot. A peer-*
+    // subject is gated too, so hints cannot resurrect a revoked peer.
+    const subjectPeer = event.type.startsWith('peer-') ? (event.peerId ?? event.originId) : null;
+    if (!this.#admitted(event.originId) ||
+        (subjectPeer !== null && subjectPeer !== event.originId && !this.#admitted(subjectPeer))) {
+      return { accepted: false, reason: 'not-admitted' };
+    }
     if (this.seen.has(event.eventId)) return { accepted: false, reason: 'duplicate' };
     const subject = transitionSubject(event);
     const key = subject ? `${event.originId}:${subject.kind}:${subject.id}` : null;
@@ -195,7 +234,7 @@ export class GossipRelay {
     const now = this.now();
     this.#prune(now);
     return Object.freeze([...this.transitions.values()]
-      .filter(t => t.expiresAt > now)
+      .filter(t => t.expiresAt > now && this.#admitted(t.originId))
       .sort((a, b) => `${a.originId}:${a.subjectKind}:${a.subjectId}`
         .localeCompare(`${b.originId}:${b.subjectKind}:${b.subjectId}`)));
   }

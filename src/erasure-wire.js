@@ -73,20 +73,21 @@ const revoked = (registry, chunkId) => !!registry &&
 export class ErasureWireService {
   constructor(options = {}) {
     const known = ['coordinator', 'storageService', 'transport', 'catalog', 'peersById',
-      'revocationRegistry', 'personalStoredBytes', 'fetchTimeoutMs', 'now'];
+      'revocationRegistry', 'personalStoredBytes', 'fetchTimeoutMs', 'now', 'authorizePeer'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
         Reflect.ownKeys(options).some(key => !known.includes(key))) {
       throw new TypeError('Unknown erasure wire option');
     }
     const { coordinator, storageService, transport, catalog, peersById,
       revocationRegistry = null, personalStoredBytes = 0, fetchTimeoutMs = 10_000,
-      now = () => Date.now() } = options;
+      now = () => Date.now(), authorizePeer = null } = options;
     if (!coordinator || typeof coordinator.replicate !== 'function' ||
         !storageService || typeof storageService.fetchChunk !== 'function' ||
         !transport || !catalog ||
         !(peersById instanceof Map || typeof peersById === 'function') ||
         !(typeof personalStoredBytes === 'number' || typeof personalStoredBytes === 'function') ||
-        !Number.isSafeInteger(fetchTimeoutMs) || fetchTimeoutMs < 100 || fetchTimeoutMs > 120_000) {
+        !Number.isSafeInteger(fetchTimeoutMs) || fetchTimeoutMs < 100 || fetchTimeoutMs > 120_000 ||
+        (authorizePeer !== null && typeof authorizePeer !== 'function')) {
       throw new TypeError('Invalid erasure wire configuration');
     }
     this.coordinator = coordinator; this.storageService = storageService;
@@ -98,7 +99,7 @@ export class ErasureWireService {
     // Serialize place/repair per chunk around the seeded k/n params below:
     // a queued placement mutation must not outlive its params seed.
     this.mutations = new KeyedMutationQueue(8);
-    this.placement = new ErasurePlacementService({ catalog, now,
+    this.placement = new ErasurePlacementService({ catalog, now, authorizePeer,
       storeShard: shard => this.#storeShard(shard),
       fetchShard: (nodeId, ref) => this.#fetchShard(nodeId, ref) });
   }

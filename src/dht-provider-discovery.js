@@ -80,17 +80,44 @@ export class Libp2pContentRoutingAdapter {
  */
 export class DhtProviderDiscovery {
   constructor(options = {}) {
-    const { routing, hasChunk, maxProviders = DEFAULT_MAX_PROVIDERS, timeoutMs = DEFAULT_TIMEOUT_MS } = exactOptions(options, ['routing', 'hasChunk', 'maxProviders', 'timeoutMs'], 'DHT discovery');
+    const { routing, hasChunk, maxProviders = DEFAULT_MAX_PROVIDERS, timeoutMs = DEFAULT_TIMEOUT_MS,
+      authorizeProvider = null } = exactOptions(options, ['routing', 'hasChunk', 'maxProviders', 'timeoutMs', 'authorizeProvider'], 'DHT discovery');
     if (!routing || typeof routing.provideChunk !== 'function' || typeof routing.findChunkProviders !== 'function') {
       throw new TypeError('routing must implement provideChunk() and findChunkProviders()');
     }
     if (typeof hasChunk !== 'function') throw new TypeError('hasChunk must be a function');
+    if (authorizeProvider !== null && typeof authorizeProvider !== 'function') {
+      throw new TypeError('authorizeProvider must be a function');
+    }
     if (!Number.isSafeInteger(maxProviders) || maxProviders < 1 || maxProviders > 256 ||
       !Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 60_000) throw new RangeError('Invalid DHT discovery limits');
     this.routing = routing;
     this.hasChunk = hasChunk;
     this.maxProviders = maxProviders;
     this.timeoutMs = timeoutMs;
+    this.authorizeProvider = authorizeProvider;
+    this.revokedProviders = new Set();
+  }
+
+  // Admission verdict (docs/dht-provider-authorizer.md): synchronous
+  // exact-true, fail-closed; a revokeProvider tombstone wins over it.
+  #admitted(peerId) {
+    if (this.revokedProviders.has(peerId)) return false;
+    if (!this.authorizeProvider) return true;
+    try { return this.authorizeProvider(peerId) === true; } catch { return false; }
+  }
+
+  /** Tombstone a provider: dropped from later lookups and from any
+   * scan still in flight. Bounded like the scan budget. */
+  revokeProvider(peerId) {
+    if (typeof peerId !== 'string' || peerId.length < 1 || peerId.length > 256 || /[\r\n\0]/.test(peerId)) {
+      throw new TypeError('peerId must be a provider id');
+    }
+    if (!this.revokedProviders.has(peerId) &&
+        this.revokedProviders.size >= this.maxProviders * SCAN_PER_PROVIDER) {
+      throw new RangeError('Revoked-provider tombstone capacity reached');
+    }
+    this.revokedProviders.add(peerId);
   }
 
   async announce(chunkId) {
@@ -120,6 +147,11 @@ export class DhtProviderDiscovery {
           let peerId;
           try { peerId = provider?.id?.toString?.() ?? provider?.peerId; } catch { continue; }
           if (typeof peerId !== 'string' || peerId.length < 1 || peerId.length > 256 || /[\r\n\0]/.test(peerId)) continue;
+          // Admission before slot accounting and multiaddr scanning:
+          // a not-admitted provider consumes no maxProviders slot and
+          // its addresses are never read. It still counted as scanned
+          // above, so the work budget is unchanged.
+          if (!this.#admitted(peerId)) continue;
           if (!found.has(peerId)) {
             const multiaddrs = [];
             if (Array.isArray(provider.multiaddrs)) {
@@ -141,7 +173,9 @@ export class DhtProviderDiscovery {
           try { await iterator.return?.(); } catch { /* cleanup is best-effort */ }
         }
       }
-      return Object.freeze([...found.values()]);
+      // Re-check at return: a revocation (or verdict flip) landing
+      // mid-scan excludes already-collected providers too.
+      return Object.freeze([...found.values()].filter(p => this.#admitted(p.peerId)));
     }, this.timeoutMs, 'DHT provider discovery timed out', () => { Promise.resolve(iterator?.return?.()).catch(() => {}); });
   }
 

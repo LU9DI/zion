@@ -2,17 +2,22 @@ import { createHash } from 'node:crypto';
 
 const SHA256 = /^[a-f0-9]{64}$/;
 const MAX_REPAIR_PEERS = 256;
+const MAX_REVOKED_PEERS = 10_000;
 
 /**
  * Connects the durable catalog, verified recovery, and replication coordinator.
  * Catalog receipts remain historical claims unless an operator/monitor marks a node unavailable.
+ * Optional authorizePeer(nodeId): synchronous voucher-admission gate (exact true,
+ * fail-closed; docs/replica-maintenance-authorizer.md). Not-admitted peers consume
+ * no candidate slot, are never sources/destinations, and their historical receipts
+ * do not count toward the target; a revokePeer tombstone wins over the authorizer.
  */
 export class ReplicaMaintenanceService {
   constructor(options = {}) {
-    const known = ['catalog', 'recoveryService', 'coordinator', 'sourceStore', 'maxPeers', 'networkMode', 'integrityGuard'];
+    const known = ['catalog', 'recoveryService', 'coordinator', 'sourceStore', 'maxPeers', 'networkMode', 'integrityGuard', 'authorizePeer'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown replica maintenance option');
-    const { catalog, recoveryService, coordinator, sourceStore = null, maxPeers = 64, networkMode = 'legacy', integrityGuard = null } = options;
+    const { catalog, recoveryService, coordinator, sourceStore = null, maxPeers = 64, networkMode = 'legacy', integrityGuard = null, authorizePeer = null } = options;
     if (!catalog || !recoveryService || !coordinator || !Number.isSafeInteger(maxPeers) || maxPeers < 1 || maxPeers > MAX_REPAIR_PEERS ||
       !['legacy', 'official'].includes(networkMode) ||
       (integrityGuard !== null && typeof integrityGuard.checkHealthy !== 'function' && typeof integrityGuard.assertHealthy !== 'function')) {
@@ -30,6 +35,25 @@ export class ReplicaMaintenanceService {
     this.maxPeers = maxPeers;
     this.networkMode = networkMode;
     this.integrityGuard = integrityGuard;
+    if (authorizePeer !== null && typeof authorizePeer !== 'function') throw new TypeError('authorizePeer must be a function');
+    this.authorizePeer = authorizePeer; this.revokedPeers = new Set();
+  }
+
+  #admitted(nodeId) {
+    if (this.revokedPeers.has(nodeId)) return false;
+    if (!this.authorizePeer) return true;
+    try { return this.authorizePeer(nodeId) === true; } catch { return false; }
+  }
+
+  /** Tombstone a peer: never a source/destination, its receipt stops counting. */
+  revokePeer(nodeId) {
+    if (typeof nodeId !== 'string' || nodeId.length < 1 || nodeId.length > 256 || /[\r\n\0]/.test(nodeId)) {
+      throw new TypeError('nodeId must be a peer id');
+    }
+    if (!this.revokedPeers.has(nodeId) && this.revokedPeers.size >= MAX_REVOKED_PEERS) {
+      throw new RangeError('Revoked-peer tombstone capacity reached');
+    }
+    this.revokedPeers.add(nodeId);
   }
 
   /**
@@ -57,14 +81,15 @@ export class ReplicaMaintenanceService {
     if (!entry) return Object.freeze({ ok: false, chunkId, reason: 'chunk-not-in-catalog' });
 
     const existing = new Map(entry.receipts.map(receipt => [receipt.nodeId, { ...receipt, chunkId, storedBytes: entry.bytes }]));
-    const missing = Math.max(0, entry.desiredReplicas - existing.size);
+    const admittedExisting = new Map([...existing].filter(([nodeId]) => this.#admitted(nodeId)));
+    const missing = Math.max(0, entry.desiredReplicas - admittedExisting.size);
     if (missing === 0) return Object.freeze({ ok: true, chunkId, repaired: false, underReplicated: false,
-      confirmedReplicas: existing.size, missingReplicas: 0, reason: 'catalog-target-already-met' });
+      confirmedReplicas: admittedExisting.size, missingReplicas: 0, reason: 'catalog-target-already-met' });
 
     const candidates = [];
     const seen = new Set();
     for (const peer of peers) {
-      if (!peer || !SHA256.test(peer.nodeId ?? '') || seen.has(peer.nodeId) || peer.nodeId === this.coordinator.identity?.nodeId) continue;
+      if (!peer || !SHA256.test(peer.nodeId ?? '') || seen.has(peer.nodeId) || peer.nodeId === this.coordinator.identity?.nodeId || !this.#admitted(peer.nodeId)) continue;
       seen.add(peer.nodeId);
       if (!peer.socket || peer.socket.destroyed || !peer.socket.writable) continue;
       candidates.push(peer);
@@ -80,33 +105,38 @@ export class ReplicaMaintenanceService {
     }
     let recovery = null;
     if (!envelope) {
-      const knownSourcePeers = candidates.filter(peer => existing.has(peer.nodeId));
+      const knownSourcePeers = candidates.filter(peer => admittedExisting.has(peer.nodeId) && this.#admitted(peer.nodeId));
       recovery = await this.recoveryService.recover({ chunkId, peers: knownSourcePeers });
-      if (!recovery.ok) return Object.freeze({ ok: false, chunkId, repaired: false, underReplicated: true,
-        confirmedReplicas: existing.size, missingReplicas: missing, reason: 'no-verified-source-for-repair', recovery });
+      if (!recovery.ok || (recovery.sourceNodeId && !this.#admitted(recovery.sourceNodeId))) return Object.freeze({ ok: false, chunkId, repaired: false, underReplicated: true,
+        confirmedReplicas: admittedExisting.size, missingReplicas: missing, reason: 'no-verified-source-for-repair', recovery });
       envelope = recovery.envelope;
     }
 
     if (!Buffer.isBuffer(envelope) || createHash('sha256').update(envelope).digest('hex') !== chunkId || envelope.length !== entry.bytes) {
       return Object.freeze({ ok: false, chunkId, repaired: false, underReplicated: true,
-        confirmedReplicas: existing.size, missingReplicas: missing, reason: 'source-envelope-does-not-match-catalog' });
+        confirmedReplicas: admittedExisting.size, missingReplicas: missing, reason: 'source-envelope-does-not-match-catalog' });
     }
 
-    const destinations = candidates.filter(peer => !existing.has(peer.nodeId));
+    const destinations = candidates.filter(peer => !existing.has(peer.nodeId) && this.#admitted(peer.nodeId));
     if (destinations.length === 0) return Object.freeze({ ok: false, chunkId, repaired: false, underReplicated: true,
-      confirmedReplicas: existing.size, missingReplicas: missing, reason: 'no-new-eligible-destinations' });
+      confirmedReplicas: admittedExisting.size, missingReplicas: missing, reason: 'no-new-eligible-destinations' });
 
     const result = await this.coordinator.replicate({ envelope, peers: destinations, replicaCount: Math.min(missing, destinations.length),
       excludedNodeIds: [...existing.keys()] });
     const merged = new Map(existing);
+    const accepted = [];
     for (const receipt of result.receipts) {
-      if (receipt.chunkId === chunkId && receipt.storedBytes === entry.bytes && !merged.has(receipt.nodeId)) merged.set(receipt.nodeId, receipt);
+      // Revoked mid-replicate: the receipt neither merges nor counts.
+      if (receipt.chunkId === chunkId && receipt.storedBytes === entry.bytes && !merged.has(receipt.nodeId) && this.#admitted(receipt.nodeId)) {
+        merged.set(receipt.nodeId, receipt); accepted.push(receipt);
+      }
     }
+    const confirmed = admittedExisting.size + accepted.length;
     const updated = await this.catalog.recordReplication({ chunkId, bytes: entry.bytes, desiredReplicas: entry.desiredReplicas,
       receipts: [...merged.values()].slice(0, 100) });
-    return Object.freeze({ ok: updated.receipts.length >= updated.desiredReplicas, chunkId, repaired: result.receipts.length > 0,
-      underReplicated: updated.status !== 'replication-confirmed', confirmedReplicas: updated.receipts.length,
-      missingReplicas: Math.max(0, updated.desiredReplicas - updated.receipts.length), source: recovery ? recovery.sourceNodeId : 'local',
+    return Object.freeze({ ok: confirmed >= updated.desiredReplicas, chunkId, repaired: accepted.length > 0,
+      underReplicated: confirmed < updated.desiredReplicas, confirmedReplicas: confirmed,
+      missingReplicas: Math.max(0, updated.desiredReplicas - confirmed), source: recovery ? recovery.sourceNodeId : 'local',
       replication: result, catalogEntry: updated });
   }
 

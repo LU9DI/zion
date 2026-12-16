@@ -18,17 +18,20 @@ const validCap = value => value === undefined || (Number.isSafeInteger(value) &&
  * reply), which also fails every other request in flight on that socket.
  * Resolves with an array of Buffers in the same order as `chunks`, or rejects with an AggregateError listing
  * every chunk that no peer could supply.
+ * Optional authorizePeer(nodeId): synchronous voucher-admission gate (exact true, fail-closed;
+ * docs/parallel-fetch-authorizer.md). Not-admitted peers are never asked (no wanted-chunkId leak),
+ * consume no worker slots, and a peer revoked mid-fetch receives no further dispatch.
  */
 export async function fetchChunksParallel(args = {}) {
   const known = ['transport', 'storageService', 'peers', 'chunks', 'concurrencyPerPeer',
-    'timeoutMs', 'signal', 'maxChunks', 'maxPeers', 'maxWorkers'];
+    'timeoutMs', 'signal', 'maxChunks', 'maxPeers', 'maxWorkers', 'authorizePeer'];
   if (!args || typeof args !== 'object' || Array.isArray(args) ||
       Reflect.ownKeys(args).some(k => !known.includes(k))) throw new TypeError('Unknown parallel fetch option');
   const { transport, storageService, peers, chunks, concurrencyPerPeer = 2, timeoutMs = 10_000, signal,
     // Caller-input ceilings (B4): a manifest or peer list from an untrusted
     // source must not turn into unbounded workers, queue scans or result
     // buffers. Owners fetching larger files raise maxChunks explicitly.
-    maxChunks = 10_000, maxPeers = 256, maxWorkers = 64 } = args;
+    maxChunks = 10_000, maxPeers = 256, maxWorkers = 64, authorizePeer = null } = args;
   if (!transport || typeof transport.send !== 'function' || !storageService || typeof storageService.fetchChunk !== 'function' || !Array.isArray(peers) || !Array.isArray(chunks) ||
     !Number.isSafeInteger(maxChunks) || maxChunks < 1 || maxChunks > 100_000 ||
     !Number.isSafeInteger(maxPeers) || maxPeers < 1 || maxPeers > 4096 ||
@@ -36,6 +39,7 @@ export async function fetchChunksParallel(args = {}) {
     chunks.length > maxChunks || peers.length > maxPeers ||
     !Number.isSafeInteger(concurrencyPerPeer) || concurrencyPerPeer < 1 || concurrencyPerPeer > 16 ||
     !Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 120_000 ||
+    (authorizePeer !== null && typeof authorizePeer !== 'function') ||
     !validCap(storageService.maxTransfers) || !validCap(storageService.maxBufferedBytes) || !validCap(storageService.maxChunkBytes) ||
     (signal !== undefined && (!signal || typeof signal.aborted !== 'boolean' ||
       typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function')) ||
@@ -59,9 +63,16 @@ export async function fetchChunksParallel(args = {}) {
     else wantedByKey.set(key, { chunkId, peerIds, indices: [index] });
   });
   const wanted = [...wantedByKey.values()];
+  // Admission verdict, re-checked before every dispatch so revocation
+  // mid-fetch stops new work (docs/parallel-fetch-authorizer.md).
+  const admitted = nodeId => {
+    if (!authorizePeer) return true;
+    try { return authorizePeer(nodeId) === true; } catch { return false; }
+  };
   const seen = new Set();
   const usable = peers.filter(peer => {
     const ok = peer && typeof peer.nodeId === 'string' && SHA256.test(peer.nodeId) && peer.nodeId !== storageService.identity?.nodeId &&
+      admitted(peer.nodeId) &&
       peer.socket && !peer.socket.destroyed && peer.socket.writable && !seen.has(peer.nodeId) &&
       peer.quarantined !== true && (peer.integrityStatus === undefined || peer.integrityStatus === 'verified');
     if (ok) seen.add(peer.nodeId);
@@ -72,7 +83,7 @@ export async function fetchChunksParallel(args = {}) {
   const failed = new Map();
   const queue = wanted.map(({ chunkId, peerIds }, index) => ({ chunkId, index, peerIds }));
   const eligible = (item, peer) => !triedBy[item.index].has(peer.nodeId) && (item.peerIds === null || item.peerIds.has(peer.nodeId));
-  const candidatesFor = item => usable.filter(peer => item.peerIds === null || item.peerIds.has(peer.nodeId));
+  const candidatesFor = item => usable.filter(peer => admitted(peer.nodeId) && (item.peerIds === null || item.peerIds.has(peer.nodeId)));
   let inFlight = 0; let wakeups = [];
   const wake = () => { const current = wakeups; wakeups = []; for (const resolve of current) resolve(); };
   const serviceCap = Math.max(1, Math.min(storageService.maxTransfers ?? Infinity,
@@ -86,7 +97,7 @@ export async function fetchChunksParallel(args = {}) {
     // Pull the next chunk this peer may serve. While other workers still have requests in flight a failure may
     // requeue a chunk, so an idle worker waits instead of exiting; it exits once nothing is left or in flight.
     for (;;) {
-      if (signal?.aborted || peer.socket.destroyed || !peer.socket.writable) { wake(); return; }
+      if (signal?.aborted || peer.socket.destroyed || !peer.socket.writable || !admitted(peer.nodeId)) { wake(); return; }
       const position = queue.findIndex(item => eligible(item, peer));
       if (position === -1) {
         if (inFlight === 0) { wake(); return; }
@@ -97,6 +108,9 @@ export async function fetchChunksParallel(args = {}) {
       inFlight++;
       await acquire();
       try {
+        // Revoked while waiting for a slot: requeue untouched, dispatch
+        // nothing to this peer; its worker exits at the loop top.
+        if (!admitted(peer.nodeId)) { queue.push(item); continue; }
         const envelope = await storageService.fetchChunk(transport, peer.socket, peer.nodeId, item.chunkId, { timeoutMs, signal });
         if (!Buffer.isBuffer(envelope)) throw new TypeError('Fetched chunk is not a Buffer');
         if (createHash('sha256').update(envelope).digest('hex') !== item.chunkId) throw new Error('Fetched chunk digest mismatch');

@@ -4,23 +4,45 @@ import { planReplicas } from './replica-scheduler.js';
 import { ErasureWireService } from './erasure-wire.js';
 
 const MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+const MAX_REVOKED_PEERS = 10_000;
 
 /** Coordinates one bounded replication round. A receipt is an authenticated claim, not proof of continued availability. */
 export class ReplicationCoordinator {
   constructor(options = {}) {
-    const known = ['identity', 'transport', 'storageService', 'tracker', 'requestTimeoutMs', 'maxChunkBytes', 'fairSharePolicy', 'catalog', 'now'];
+    const known = ['identity', 'transport', 'storageService', 'tracker', 'requestTimeoutMs', 'maxChunkBytes', 'fairSharePolicy', 'catalog', 'now', 'authorizePeer'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown replication coordinator option');
     const { identity, transport, storageService, tracker = new ReplicaReceiptTracker(), requestTimeoutMs = 15_000,
-      maxChunkBytes = MAX_CHUNK_BYTES, fairSharePolicy = null, catalog = null, now = () => Date.now() } = options;
+      maxChunkBytes = MAX_CHUNK_BYTES, fairSharePolicy = null, catalog = null, now = () => Date.now(), authorizePeer = null } = options;
     if (!identity?.nodeId || !transport || !storageService || !tracker || typeof now !== 'function' ||
       !Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 100 || requestTimeoutMs > 120_000 ||
       !Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 33) throw new TypeError('Invalid replication coordinator configuration');
     this.identity = identity; this.transport = transport; this.storageService = storageService;
     if (fairSharePolicy !== null && typeof fairSharePolicy.reserve !== 'function') throw new TypeError('Invalid fair-share policy');
     if (catalog !== null && typeof catalog.recordReplication !== 'function') throw new TypeError('Invalid replica catalog');
+    if (authorizePeer !== null && typeof authorizePeer !== 'function') throw new TypeError('authorizePeer must be a function');
+    this.authorizePeer = authorizePeer; this.revokedPeers = new Set();
     this.tracker = tracker; this.requestTimeoutMs = requestTimeoutMs; this.maxChunkBytes = maxChunkBytes; this.fairSharePolicy = fairSharePolicy; this.catalog = catalog; this.now = now;
     this.waiting = new Map();
+  }
+
+  // Optional voucher-admission gate (docs/replication-authorizer.md): synchronous
+  // exact-true, fail-closed; a revokePeer tombstone wins over the authorizer.
+  #admitted(nodeId) {
+    if (this.revokedPeers.has(nodeId)) return false;
+    if (!this.authorizePeer) return true;
+    try { return this.authorizePeer(nodeId) === true; } catch { return false; }
+  }
+
+  /** Tombstone a peer: excluded from later rounds and from any in-flight send. */
+  revokePeer(nodeId) {
+    if (typeof nodeId !== 'string' || nodeId.length < 1 || nodeId.length > 256 || /[\r\n\0]/.test(nodeId)) {
+      throw new TypeError('nodeId must be a peer id');
+    }
+    if (!this.revokedPeers.has(nodeId) && this.revokedPeers.size >= MAX_REVOKED_PEERS) {
+      throw new RangeError('Revoked-peer tombstone capacity reached');
+    }
+    this.revokedPeers.add(nodeId);
   }
 
   /** Route authenticated incoming protocol messages from PeerTransport.onMessage here. */
@@ -104,7 +126,7 @@ export class ReplicationCoordinator {
     const peerById = new Map();
     for (const peer of peers) {
       if (!peer || typeof peer.nodeId !== 'string' || peer.nodeId === this.identity.nodeId || !peer.socket || peer.socket.destroyed) continue;
-      if (peerById.has(peer.nodeId)) continue;
+      if (peerById.has(peer.nodeId) || !this.#admitted(peer.nodeId)) continue;
       peerById.set(peer.nodeId, peer);
     }
     const nodes = [...peerById.values()].map(peer => ({
@@ -139,6 +161,9 @@ export class ReplicationCoordinator {
   }
 
   async #sendOne(peer, envelope, chunkId) {
+    // Re-check at send time: revocation after planning (fallback wave,
+    // authorizer flip) must stop the envelope leaving, pre-request.
+    if (!this.#admitted(peer.nodeId)) return { ok: false, nodeId: peer.nodeId, reason: 'not-admitted' };
     let request;
     try {
       request = createStoreRequest({ chunkId, bytes: envelope.length, targetNodeId: peer.nodeId, now: this.now(), ttlMs: this.requestTimeoutMs });
@@ -157,6 +182,9 @@ export class ReplicationCoordinator {
         await this.storageService.sendStoreChunk(this.transport, peer.socket, envelope, peer.nodeId, () => request);
         const receipt = await receiptPromise;
         clearTimeout(timeout);
+        // Revoked while the send was in flight: the receipt does not count
+        // as a confirmed replica, so the round falls back to admitted peers.
+        if (!this.#admitted(peer.nodeId)) return { ok: false, nodeId: peer.nodeId, reason: 'not-admitted' };
         return { ok: true, nodeId: peer.nodeId, receipt };
       } catch (error) {
         clearTimeout(timeout); this.waiting.delete(request.requestId); this.tracker.pending.delete(request.requestId);
