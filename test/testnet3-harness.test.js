@@ -71,5 +71,18 @@ test('testnet3: 3 public + 2 NAT processes pass every gate',
     assert.equal(report.soak72h.dialOk, 3);
     assert.equal(report.eclipse.minProvidersToEclipse, 2);
     assert.equal(report.stranger.admitted, 0);
+    assert.equal(report.stranger.attempts, 3);
     assert.equal(report.revocation.postRevokeDialOk, 0);
+    assert.equal(report.natFallback.decision.path, 'relay-fallback');
+    assert.equal(report.natFallback.decision.holePunchAttempted, false);
+    assert.equal(report.churn.deadDialOk, 0);
+    assert.equal(report.churn.redialOk, 2);
+    assert.equal(report.relayChurn.directDuringRelayLossOk, 2);
+    assert.equal(report.relayChurn.reRegistrations, 2);
+    assert.deepEqual(report.sybilEclipse.map(r => r.acceptedSybil),
+      [4, 32, 200, 0]);
+    assert.equal(report.killSwitch.hotApplied, true);
+    assert.equal(report.killSwitch.livePostKillDialOk, 0);
+    assert.equal(report.availability.availability, 1);
+    assert.equal(report.availability.authUnaccounted, 0);
   });

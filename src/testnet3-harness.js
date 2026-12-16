@@ -25,7 +25,10 @@ import { createPeerAnnouncement } from './peer-discovery.js';
 import { createBootstrapManifest } from './bootstrap-manifest.js';
 import { createTrustManifest } from './trust-manifest.js';
 import { calculateNetworkId } from './protocol-genesis.js';
-import { validatePublicNetworkProfile } from './public-network-profile.js';
+import { createPublicNetworkNode, validatePublicNetworkProfile }
+  from './public-network-profile.js';
+import { decideDeliveryPath, simulateSybilEclipse,
+  summarizeAvailability } from './alpha-stress.js';
 
 const NODE_SCRIPT = join(dirname(fileURLToPath(import.meta.url)),
   '..', 'scripts', 'testnet3-node.mjs');
@@ -171,11 +174,14 @@ class Child {
       { stdio: ['pipe', 'pipe', 'pipe'] });
     this.stderr = '';
     this.proc.stderr.on('data', d => { this.stderr += d; });
+    this.exited = new Promise(res =>
+      this.proc.once('exit', code => res(code)));
     this.ready = new Promise((resolve, reject) => {
       this.resolveReady = resolve;
       this.proc.once('exit', code => reject(new Error(
         `${this.name} exited (${code}): ${this.stderr.slice(0, 300)}`)));
     });
+    this.ready.catch(() => {}); // churn kills are expected, not unhandled
     let buf = '';
     this.proc.stdout.on('data', d => {
       buf += d;
@@ -273,8 +279,9 @@ export async function runTestnet3Harness({
         announcements: [createPeerAnnouncement({ identity: identities[1],
           host: PUBLIC_HOSTS[1], port: 47472 })] }) });
 
+    const childConfigs = [];
     for (let i = 0; i < 3; i++) {
-      children.push(new Child({
+      childConfigs.push({
         name: NAMES[i],
         identity: { nodeId: identities[i].nodeId,
           publicKeyPem: identities[i].publicKeyPem,
@@ -285,7 +292,8 @@ export async function runTestnet3Harness({
         revokedNodeIds: profiles[i].revokedNodeIds,
         serveRelay: i === 1,
         relayRegistrantIds: i === 1 ? profiles[i].relayNodeIds : [],
-      }));
+      });
+      children.push(new Child(childConfigs[i]));
     }
     for (let i = 0; i < 2; i++) {
       natChildren.push(new Child({
@@ -370,14 +378,17 @@ export async function runTestnet3Harness({
       subnetRateLimiter: new PeerRateLimiter(
         { capacity: 512, refillPerSecond: 250 }) });
     let strangerAdmitted = 0;
-    try {
-      const socket = await strangerTransport.connect(
-        '127.0.0.1', ready[0].port);
-      strangerAdmitted =
-        await strangerTransport.waitAuthenticated(socket,
-          { timeoutMs: 1000 }) ? 1 : 0;
-      socket.destroy();
-    } catch { /* refused at TLS/handshake: also not admitted */ }
+    const strangerAttempts = 3;
+    for (let i = 0; i < strangerAttempts; i++) {
+      try {
+        const socket = await strangerTransport.connect(
+          '127.0.0.1', ready[0].port);
+        strangerAdmitted +=
+          await strangerTransport.waitAuthenticated(socket,
+            { timeoutMs: 1000 }) ? 1 : 0;
+        socket.destroy();
+      } catch { /* refused at TLS/handshake: also not admitted */ }
+    }
     strangerTransport.close();
 
     // 72h-equivalent accelerated soak: one epoch = one simulated hour
@@ -435,6 +446,73 @@ export async function runTestnet3Harness({
       return s.relayed.received === relayMessages;
     }, 5000, 'nat-relay');
     const natStats = await natChildren[1].command({ cmd: 'stats' });
+    // NAT fallback chain, measured end to end: inbound direct to the
+    // NAT endpoint already failed above, the decision is relay (no
+    // hole punching exists to attempt), and relay delivery succeeds.
+    const fallbackDecision = decideDeliveryPath({
+      natClassification: 'outbound-only-relay-required',
+      directReachable: natInbound.ok > 0, relayAvailable: true });
+    const fallbackCount = 5;
+    const fallbackSend = await natChildren[0].command({
+      cmd: 'relay-send', toNodeId: natIdentities[1].nodeId,
+      count: fallbackCount, payloadBytes });
+    await waitFor(async () => {
+      const st = await natChildren[1].command({ cmd: 'stats' });
+      return st.relayed.received === relayMessages + fallbackCount;
+    }, 5000, 'nat-fallback');
+    const fallbackStats = await natChildren[1].command({ cmd: 'stats' });
+
+    // Churn: SIGKILL node-c, dials fail, restart the same identity
+    // (new port/announcement), rejoin, direct + relay recover.
+    // Reconnection time is kill-to-authenticated-dial.
+    const churnStart = Date.now();
+    children[2].kill();
+    await children[2].exited;
+    const deadDial = await children[0].command({ cmd: 'dial',
+      announcement: announcements[2], rounds: 1 });
+    children[2] = new Child(childConfigs[2]);
+    const cReady2 = await children[2].ready;
+    announcements[2] = createPeerAnnouncement(
+      { identity: identities[2], host: '127.0.0.1', port: cReady2.port });
+    const cRejoin = await children[2].command({ cmd: 'join',
+      announcements: [announcements[0], announcements[1]] });
+    const cRedial = await children[0].command({ cmd: 'dial',
+      announcement: announcements[2], rounds: 2 });
+    const churnReconnectMs = Date.now() - churnStart;
+    await children[2].command({ cmd: 'relay-register',
+      announcement: announcements[1] });
+    const churnRelay = await children[0].command({ cmd: 'relay-send',
+      toNodeId: identities[2].nodeId, count: 1, payloadBytes });
+    await waitFor(async () => {
+      const st = await children[2].command({ cmd: 'stats' });
+      return st.relayed.received === 1;
+    }, 5000, 'churn-relay');
+
+    // Relay churn: SIGKILL the relay (node-b); direct a<->c still
+    // works (availability without relay), restart b, both re-register,
+    // relay delivery recovers.
+    const relayChurnStart = Date.now();
+    children[1].kill();
+    await children[1].exited;
+    const directDuringRelayLoss = await children[0].command(
+      { cmd: 'dial', announcement: announcements[2], rounds: 2 });
+    children[1] = new Child(childConfigs[1]);
+    const bReady2 = await children[1].ready;
+    announcements[1] = createPeerAnnouncement(
+      { identity: identities[1], host: '127.0.0.1', port: bReady2.port });
+    const reRegistrations = await Promise.all([0, 2].map(i =>
+      children[i].command({ cmd: 'relay-register',
+        announcement: announcements[1] })));
+    const relayRecoverySend = await children[0].command(
+      { cmd: 'relay-send', toNodeId: identities[2].nodeId, count: 1,
+        payloadBytes });
+    await waitFor(async () => {
+      const st = await children[2].command({ cmd: 'stats' });
+      return st.relayed.received === 2;
+    }, 5000, 'relay-recovery');
+    const relayReconnectMs = Date.now() - relayChurnStart;
+
+    const sybilEclipse = simulateSybilEclipse();
     const providerCorrelation = simulateProviderCorrelation();
 
     // Revocation: node-a revokes node-c live; c's dials must then fail.
@@ -444,6 +522,53 @@ export async function runTestnet3Harness({
       nodeId: identities[2].nodeId });
     const postRevoke = await children[2].command({ cmd: 'dial',
       announcement: announcements[0], rounds: 3 });
+
+    // Kill-switch: an empty-trusted manifest cannot be created and a
+    // public transport refuses an empty allowlist, so the operator
+    // shutdown manifest is trusted=[operator] + relay=[] + every peer
+    // revoked, hot-applied (construction with it fails closed because
+    // bootstrap seeds are untrusted -- restart stays shut). Proven on
+    // a constructed public node and live on node-a.
+    let emptyTrustRefused = false;
+    try {
+      createTrustManifest({ operatorIdentity: operator, sequence: 3,
+        networkId, trustedPeerIds: [] });
+    } catch { emptyTrustRefused = true; }
+    const killManifest = createTrustManifest({
+      operatorIdentity: operator, sequence: 3, networkId,
+      trustedPeerIds: [operator.nodeId], relayNodeIds: [],
+      revokedNodeIds: [stranger.nodeId,
+        ...identities.slice(1).map(x => x.nodeId),
+        ...natIdentities.map(x => x.nodeId)] });
+    const publicNode = createPublicNetworkNode(profileOptions(0));
+    const killApplied = publicNode.applyTrustManifest(killManifest);
+    const killRelayAuthorized =
+      publicNode.relayAuthorizeRegistration(identities[1].nodeId);
+    let killConstructionRefused = false;
+    try {
+      validatePublicNetworkProfile({ ...profileOptions(0),
+        trustManifest: killManifest, trustMinSequence: 3 });
+    } catch { killConstructionRefused = true; }
+    publicNode.transport.close();
+    await children[0].command({ cmd: 'kill-switch',
+      nodeIds: [...identities.slice(1).map(x => x.nodeId),
+        ...natIdentities.map(x => x.nodeId)] });
+    const postKillDial = await children[1].command({ cmd: 'dial',
+      announcement: announcements[0], rounds: 2 });
+
+    // Availability over non-chaos authenticated dials (handshake +
+    // soak + NAT outbound + recovery redials); chaos failures are
+    // reported in churn, not averaged into the denominator.
+    const availability = summarizeAvailability({
+      attempts: handshakeAttempts + soakEpochs + 4 + cRedial.attempts +
+        directDuringRelayLoss.attempts,
+      successes: handshakeOk + soakDialOk +
+        natOutbound.reduce((n, r) => n + r.ok, 0) + cRedial.ok +
+        directDuringRelayLoss.ok,
+      reconnectionsMs: [churnReconnectMs, relayReconnectMs],
+      authAttempts: handshakeAttempts + strangerAttempts,
+      authSuccesses: handshakeOk,
+      authRefusals: strangerAttempts - strangerAdmitted });
 
     const report = {
       milestone: 'testnet3-local-3-public+2-nat',
@@ -464,7 +589,7 @@ export async function runTestnet3Harness({
         encryptedReceived: stats[2].relayed.encrypted,
         latencyMs: summarizeMs(stats[2].relayed.latenciesMs),
         relayStats },
-      stranger: { attempts: 1, admitted: strangerAdmitted },
+      stranger: { attempts: strangerAttempts, admitted: strangerAdmitted },
       soak72h: { simulatedHours: soakEpochs, epochs: soakEpochs,
         dialOk: soakDialOk, directSent: soakDirectSent,
         relaySent: soakRelaySent, wallMs: soakWallMs,
@@ -480,6 +605,32 @@ export async function runTestnet3Harness({
         relaySent: natRelaySend.sent,
         relayReceived: natStats.relayed.received,
         relayEncryptedReceived: natStats.relayed.encrypted },
+      natFallback: { decision: fallbackDecision,
+        directAttempts: natInbound.attempts, directOk: natInbound.ok,
+        relaySent: fallbackSend.sent,
+        relayReceivedTotal: fallbackStats.relayed.received,
+        relayEncryptedTotal: fallbackStats.relayed.encrypted },
+      churn: { killedNode: 'node-c', deadDialOk: deadDial.ok,
+        deadDialAttempts: deadDial.attempts, rejoinOk: cRejoin.ok,
+        redialOk: cRedial.ok, redialAttempts: cRedial.attempts,
+        reconnectMs: churnReconnectMs, relayAfterRestartSent:
+          churnRelay.sent },
+      relayChurn: { killedNode: 'node-b-relay',
+        directDuringRelayLossOk: directDuringRelayLoss.ok,
+        directDuringRelayLossAttempts: directDuringRelayLoss.attempts,
+        reRegistrations: reRegistrations.filter(r => r.ok).length,
+        relayAfterRestartSent: relayRecoverySend.sent,
+        reconnectMs: relayReconnectMs },
+      sybilEclipse,
+      killSwitch: { emptyTrustManifestRefused: emptyTrustRefused,
+        hotApplied: killApplied.ok, sequence: killApplied.sequence,
+        trustedAfter: killApplied.trustedPeerIds,
+        relayAfter: killApplied.relayNodeIds,
+        relayRegistrationAuthorizedAfter: killRelayAuthorized,
+        constructionWithKillManifestRefused: killConstructionRefused,
+        livePostKillDialAttempts: postKillDial.attempts,
+        livePostKillDialOk: postKillDial.ok },
+      availability,
       providerCorrelation,
       eclipse: { providers: 3, seedsPerNode: 2,
         maxSeedsPerSubnet: 1, minProvidersToEclipse: 2,
@@ -522,6 +673,30 @@ export async function runTestnet3Harness({
         report.nat.relayRegistrations === 2 &&
         report.nat.relayReceived === relayMessages &&
         report.nat.relayEncryptedReceived === relayMessages,
+      natFallbackAll: fallbackDecision.path === 'relay-fallback' &&
+        fallbackDecision.holePunchAttempted === false &&
+        fallbackSend.sent === fallbackCount &&
+        fallbackStats.relayed.received ===
+          relayMessages + fallbackCount,
+      churnRecovery: deadDial.ok === 0 && cRejoin.ok === true &&
+        cRedial.ok === cRedial.attempts && churnRelay.sent === 1,
+      relayChurnRecovery: directDuringRelayLoss.ok ===
+          directDuringRelayLoss.attempts &&
+        reRegistrations.every(r => r.ok) &&
+        relayRecoverySend.sent === 1,
+      sybilAllowlist: sybilEclipse[3].acceptedSybil === 0 &&
+        sybilEclipse[3].honestRetained === 2 &&
+        sybilEclipse[0].acceptedSybil === 4 &&
+        sybilEclipse[1].acceptedSybil === 32 &&
+        sybilEclipse[2].acceptedSybil === 200,
+      killSwitchAll: emptyTrustRefused && killApplied.ok &&
+        killApplied.trustedPeerIds.length === 1 &&
+        killApplied.relayNodeIds.length === 0 &&
+        killRelayAuthorized === false && killConstructionRefused &&
+        postKillDial.ok === 0,
+      availabilityAll: availability.availability === 1 &&
+        availability.authUnaccounted === 0 &&
+        availability.authRefusals === strangerAttempts,
       rhoStress: providerCorrelation[3].pAllProvidersDown >
           providerCorrelation[0].pAllProvidersDown &&
         providerCorrelation[3].empiricalRho >

@@ -153,6 +153,17 @@ async function handle(cmd) {
       node.revokeRelayRegistration(cmd.nodeId);
       return { ok: true };
     }
+    case 'kill-switch': {
+      // Operator shutdown mirror: revoke every known peer and drop
+      // relay registrations; admission then fails closed for all.
+      for (const nodeId of cmd.nodeIds) {
+        node.transport.revokePeer(nodeId);
+        node.book.revokePeer(nodeId);
+        node.revokeRelayRegistration(nodeId);
+      }
+      return { ok: true, revoked: cmd.nodeIds.length,
+        connections: node.transport.connections.size };
+    }
     case 'stats':
       return { ok: true, direct, relayed,
         relayStats: node.relayStats(), bookSize: node.book.size,

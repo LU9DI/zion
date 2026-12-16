@@ -24,6 +24,7 @@ function isPrivateV4([a, b, c]) {
     (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
     (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 192 && b === 88 && c === 99) || // 6to4 relay, deprecated
     (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
     (a === 203 && b === 0 && c === 113);
 }
@@ -46,10 +47,26 @@ export function classifyHost(host) {
   const { groups, mappedV4 } = expandV6(host);
   if (mappedV4) { const c = classifyHost(mappedV4); return { ...c, family: 6 }; }
   const g = groups.map(x => parseInt(x || '0', 16));
+  // IPv4-mapped in hex form (::ffff:7f00:1): classify by the embedded
+  // IPv4, exactly like the dotted form above, or loopback/private
+  // endpoints slip past the public-address policy in hex clothing.
+  if (g.slice(0, 5).every(x => x === 0) && g[5] === 0xffff) {
+    const mapped = classifyHost(
+      `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`);
+    return { ...mapped, family: 6 };
+  }
   const priv = g.every(x => x === 0) || // ::
     (g.slice(0, 7).every(x => x === 0) && g[7] === 1) || // ::1
     (g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xfe00) === 0xfc00 ||
-    (g[0] & 0xff00) === 0xff00 || (g[0] === 0x2001 && g[1] === 0x0db8);
+    (g[0] & 0xff00) === 0xff00 || (g[0] === 0x2001 && g[1] === 0x0db8) ||
+    // IANA special-purpose, non-global: discard-only 100::/64,
+    // NAT64 64:ff9b::/96 + 64:ff9b:1::/48, SRv6 SIDs 5f00::/16,
+    // Teredo 2001::/32, benchmarking 2001:2::/48, ORCHID 2001:10::/28
+    // and ORCHIDv2 2001:20::/28. None is a dialable public endpoint.
+    (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) ||
+    (g[0] === 0x0064 && g[1] === 0xff9b) || g[0] === 0x5f00 ||
+    (g[0] === 0x2001 && (g[1] === 0 || g[1] === 2 ||
+      (g[1] & 0xfff0) === 0x0010 || (g[1] & 0xfff0) === 0x0020));
   return { family: 6, subnet: `v6:${g.slice(0, 4).join(':')}::/64`, private: priv };
 }
 
