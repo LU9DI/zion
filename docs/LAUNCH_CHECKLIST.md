@@ -39,7 +39,9 @@ flood to 4 (one /24) / 32 (one introducer) accepted. Optional
 `authorizePeer` (voucher admission, sync exact-true, fail-closed)
 gates booking before slot accounting and purges revoked peers on
 next use; `revokePeer` tombstones manually
-(`docs/discovery-admission-authorizer.md`); `RelayBook` mirrors it
+(`docs/discovery-admission-authorizer.md`), and dialing re-checks it
+before any direct dial or relay fallback
+(`docs/peer-dial-authorizer.md`); `RelayBook` mirrors it
 via `authorizeRelay`/`revokeRelay`
 (`docs/relay-discovery-authorizer.md`), and selection/failover/
 registration re-check it before dialing

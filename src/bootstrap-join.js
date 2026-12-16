@@ -528,13 +528,33 @@ export function createBootstrapNode(options = {}) {
    * NAT that cannot be dialed directly is 'unreachable-relay-required',
    * never silently reachable.
    */
-  async function dialPeer(announcement, { timeoutMs = 5_000 } = {}) {
+  // Peer admission re-check before any dial (docs/peer-dial-authorizer.md):
+  // undefined = book's authorizePeer, function = per-call replacement,
+  // explicit null = disabled for this call (relay registration path,
+  // gated by authorizeRelay instead). Exact true admits, else closed.
+  const peerAdmitted = (authorizePeer, nodeId) => {
+    const gate = authorizePeer === undefined ? book.authorizePeer
+      : authorizePeer;
+    if (gate === null || gate === undefined) return true;
+    if (typeof gate !== 'function') {
+      throw new TypeError('authorizePeer must be a function');
+    }
+    try { return gate(nodeId) === true; } catch { return false; }
+  };
+
+  async function dialPeer(announcement,
+      { timeoutMs = 5_000, authorizePeer } = {}) {
     checkTimeout(timeoutMs, 'timeoutMs');
     const v = verifyPeerAnnouncement(announcement,
       { allowPrivateAddresses: book.allowPrivateAddresses });
     if (!v.ok) {
       return Object.freeze({ ok: false, socket: null, reason: v.reason,
         reachability: classifyReachability(announcement, { ok: false, reason: v.reason }) });
+    }
+    if (!peerAdmitted(authorizePeer, announcement.nodeId)) {
+      return Object.freeze({ ok: false, socket: null,
+        reason: 'not-admitted',
+        reachability: classifyReachability(announcement) });
     }
     let socket;
     try {
@@ -557,14 +577,14 @@ export function createBootstrapNode(options = {}) {
 
   /** Dial up to `count` diverse peers from the book (see PeerBook.select). */
   async function dialDiscovered({ count = 4, timeoutMs = 5_000,
-      excludeNodeIds = [] } = {}) {
+      excludeNodeIds = [], authorizePeer } = {}) {
     if (!Number.isSafeInteger(count) || count < 1 || count > 32) {
       throw new RangeError('count must be an integer in [1, 32]');
     }
     const results = [];
     for (const ann of book.select(count, { excludeNodeIds })) {
       results.push(Object.freeze({ nodeId: ann.nodeId,
-        ...(await dialPeer(ann, { timeoutMs })) }));
+        ...(await dialPeer(ann, { timeoutMs, authorizePeer })) }));
     }
     return Object.freeze(results);
   }
@@ -649,7 +669,7 @@ export function createBootstrapNode(options = {}) {
         reachability: classifyReachability(announcement) });
     }
     const dialed = await dialPeer(announcement,
-      { timeoutMs: options.timeoutMs ?? 5_000 });
+      { timeoutMs: options.timeoutMs ?? 5_000, authorizePeer: null });
     if (!dialed.ok) return Object.freeze({ ok: false, reason: dialed.reason,
       reachability: dialed.reachability });
     return relay.register(dialed.socket, announcement.nodeId, options);
@@ -663,8 +683,9 @@ export function createBootstrapNode(options = {}) {
    * the direct path also exposes the verified socket for transfers.
    */
   async function openPeerChannel(announcement,
-      { relaySession = null, timeoutMs = 5_000 } = {}) {
-    const dialed = await dialPeer(announcement, { timeoutMs });
+      { relaySession = null, timeoutMs = 5_000, authorizePeer } = {}) {
+    const dialed = await dialPeer(announcement,
+      { timeoutMs, authorizePeer });
     if (dialed.ok) {
       return Object.freeze({ ok: true, via: 'direct',
         reachability: 'direct', socket: dialed.socket,
@@ -675,7 +696,7 @@ export function createBootstrapNode(options = {}) {
         },
         close: () => dialed.socket.destroy() });
     }
-    if (relaySession?.ok) {
+    if (relaySession?.ok && dialed.reason !== 'not-admitted') {
       return Object.freeze({ ok: true, via: 'relay',
         reachability: 'relay', socket: null, directReason: dialed.reason,
         send: payload => relaySession.send(announcement.nodeId, payload,
