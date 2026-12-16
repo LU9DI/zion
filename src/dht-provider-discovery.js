@@ -81,7 +81,7 @@ export class Libp2pContentRoutingAdapter {
 export class DhtProviderDiscovery {
   constructor(options = {}) {
     const { routing, hasChunk, maxProviders = DEFAULT_MAX_PROVIDERS, timeoutMs = DEFAULT_TIMEOUT_MS,
-      authorizeProvider = null } = exactOptions(options, ['routing', 'hasChunk', 'maxProviders', 'timeoutMs', 'authorizeProvider'], 'DHT discovery');
+      authorizeProvider = null, revokedNodeIds = null } = exactOptions(options, ['routing', 'hasChunk', 'maxProviders', 'timeoutMs', 'authorizeProvider', 'revokedNodeIds'], 'DHT discovery');
     if (!routing || typeof routing.provideChunk !== 'function' || typeof routing.findChunkProviders !== 'function') {
       throw new TypeError('routing must implement provideChunk() and findChunkProviders()');
     }
@@ -96,7 +96,15 @@ export class DhtProviderDiscovery {
     this.maxProviders = maxProviders;
     this.timeoutMs = timeoutMs;
     this.authorizeProvider = authorizeProvider;
-    this.revokedProviders = new Set();
+    // Optional revokedNodeIds seed/live Set (docs/discovery-relay-tombstone-seeds.md)
+    if (revokedNodeIds !== null && (!(revokedNodeIds instanceof Set || Array.isArray(revokedNodeIds)) ||
+        revokedNodeIds.size > 4096 || revokedNodeIds.length > 4096 ||
+        [...revokedNodeIds].some(id => typeof id !== 'string' || id.length < 1 ||
+          id.length > 256 || /[\r\n\0]/.test(id)))) {
+      throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 provider IDs');
+    }
+    this.revokedProviders = revokedNodeIds instanceof Set ? revokedNodeIds
+      : new Set(revokedNodeIds ?? []);
   }
 
   // Admission verdict (docs/dht-provider-authorizer.md): synchronous

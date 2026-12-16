@@ -5,7 +5,7 @@ const DEFAULT_MAX_EVENTS = 10_000;
 const DEFAULT_MAX_TTL_MS = 10 * 60_000;
 const ALLOWED_TYPES = new Set(['peer-seen', 'peer-expired', 'chunk-available', 'chunk-unavailable']);
 const EVENT_FIELDS = new Set(['originId', 'type', 'createdAt', 'ttlMs', 'chunkId', 'peerId']);
-const KNOWN_OPTIONS = ['maxEvents', 'maxTtlMs', 'now', 'authorizeOrigin'];
+const KNOWN_OPTIONS = ['maxEvents', 'maxTtlMs', 'now', 'authorizeOrigin', 'revokedNodeIds'];
 const KNOWN_CREATE = ['identity', 'type', 'chunkId', 'peerId', 'ttlMs', 'hopsRemaining'];
 function exactSubset(value, known, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
@@ -112,7 +112,7 @@ export class GossipRelay {
   constructor(options = {}) {
     exactSubset(options, KNOWN_OPTIONS, 'gossip relay');
     const { maxEvents = DEFAULT_MAX_EVENTS, maxTtlMs = DEFAULT_MAX_TTL_MS, now = () => Date.now(),
-      authorizeOrigin = null } = options;
+      authorizeOrigin = null, revokedNodeIds = null } = options;
     if (!Number.isSafeInteger(maxEvents) || maxEvents < 1 || maxEvents > 1_000_000) throw new RangeError('Invalid maxEvents');
     if (!Number.isSafeInteger(maxTtlMs) || maxTtlMs < 1 || maxTtlMs > DEFAULT_MAX_TTL_MS) throw new RangeError('Invalid maxTtlMs');
     if (typeof now !== 'function') throw new TypeError('now must be a function');
@@ -120,7 +120,14 @@ export class GossipRelay {
       throw new TypeError('authorizeOrigin must be a function');
     }
     this.authorizeOrigin = authorizeOrigin;
-    this.revokedOrigins = new Set();
+    // Optional revokedNodeIds seed/live Set (docs/discovery-relay-tombstone-seeds.md)
+    if (revokedNodeIds !== null && (!(revokedNodeIds instanceof Set || Array.isArray(revokedNodeIds)) ||
+        revokedNodeIds.size > 4096 || revokedNodeIds.length > 4096 ||
+        [...revokedNodeIds].some(id => typeof id !== 'string' || !HASH.test(id)))) {
+      throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 node IDs');
+    }
+    this.revokedOrigins = revokedNodeIds instanceof Set ? revokedNodeIds
+      : new Set(revokedNodeIds ?? []);
     this.maxEvents = maxEvents;
     this.maxTtlMs = maxTtlMs;
     this.now = now;

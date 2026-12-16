@@ -264,13 +264,13 @@ export function createRelayEndpoint(options = {}) {
     'maxMessagesPerMinute', 'maxBytesPerMinute',
     'maxInboundMessagesPerMinute', 'maxInboundBytesPerMinute',
     'maxGlobalMessagesPerMinute', 'maxGlobalBytesPerMinute',
-    'authorizeRegistration', 'now'];
+    'authorizeRegistration', 'now', 'revokedNodeIds'];
   if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) {
     throw new TypeError('Unknown relay endpoint option');
   }
   const { identity, sendFrame, serve = false, requireE2E = false,
-    authorizeRegistration = null,
+    authorizeRegistration = null, revokedNodeIds = null,
     onRelayMessage = async () => {}, now = () => Date.now() } = options;
   if (typeof requireE2E !== 'boolean' ||
       (authorizeRegistration !== null &&
@@ -327,7 +327,14 @@ export function createRelayEndpoint(options = {}) {
   // authorizer decision for that nodeId is pending must win over a
   // late `true`. Operator-driven only, so growth is operator-bounded.
   const revocationEpoch = new Map(); // nodeId -> count
-  const tombstones = new Set(); // revokeRegistration, operator-bounded
+  // Optional revokedNodeIds seed/live Set (docs/discovery-relay-tombstone-seeds.md)
+  if (revokedNodeIds !== null && (!(revokedNodeIds instanceof Set || Array.isArray(revokedNodeIds)) ||
+      revokedNodeIds.size > 4096 || revokedNodeIds.length > 4096 ||
+      [...revokedNodeIds].some(id => typeof id !== 'string' || !NODE_ID.test(id)))) {
+    throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 node IDs');
+  }
+  const tombstones = revokedNodeIds instanceof Set ? revokedNodeIds
+    : new Set(revokedNodeIds ?? []); // + revokeRegistration, operator-bounded
   const admittedNow = async nodeId => {
     try { return await authorizeRegistration(nodeId) === true; }
     catch { return false; }
@@ -386,7 +393,7 @@ export function createRelayEndpoint(options = {}) {
     }
     if (authorizeRegistration) {
       const epoch = revocationEpoch.get(nodeId) ?? 0;
-      const admitted = await admittedNow(nodeId) &&
+      const admitted = await admittedNow(nodeId) && !tombstones.has(nodeId) &&
         (revocationEpoch.get(nodeId) ?? 0) === epoch;
       if (!admitted) {
         // Fail-closed before slot/budget allocation, so refused Sybil

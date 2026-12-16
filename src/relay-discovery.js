@@ -110,14 +110,14 @@ export class RelayBook {
   #stats = { accepted: 0, rejected: {} };
   constructor(options = {}) {
     const known = ['maxRelays', 'maxPerSubnet', 'maxPerIntroducer',
-      'allowPrivateAddresses', 'selfNodeId', 'now', 'authorizeRelay'];
+      'allowPrivateAddresses', 'selfNodeId', 'now', 'authorizeRelay', 'revokedNodeIds'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
         Reflect.ownKeys(options).some(k => !known.includes(k))) {
       throw new TypeError('Unknown relay book option');
     }
     const { maxRelays = 64, maxPerSubnet = 2, maxPerIntroducer = 8,
       allowPrivateAddresses = false, selfNodeId = null,
-      now = () => Date.now(), authorizeRelay = null } = options;
+      now = () => Date.now(), authorizeRelay = null, revokedNodeIds = null } = options;
     for (const [v, name] of [[maxRelays, 'maxRelays'],
         [maxPerSubnet, 'maxPerSubnet'], [maxPerIntroducer, 'maxPerIntroducer']]) {
       if (!Number.isSafeInteger(v) || v < 1 || v > 100_000) {
@@ -135,6 +135,17 @@ export class RelayBook {
     // 'not-admitted' before slot/cap accounting, and a relay that
     // stops being admitted is purged on next use. Absent = previous
     // behavior. See docs/relay-discovery-authorizer.md.
+    // Optional revokedNodeIds seed/live Set (docs/discovery-relay-tombstone-seeds.md):
+    // wins over authorizeRelay ('revoked' pre-slot, prune on use).
+    if (revokedNodeIds !== null && (!(revokedNodeIds instanceof Set || Array.isArray(revokedNodeIds)) ||
+        revokedNodeIds.size > 4096 || revokedNodeIds.length > 4096 ||
+        [...revokedNodeIds].some(id => typeof id !== 'string' || !NODE_ID.test(id)))) {
+      throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 node IDs');
+    }
+    if (revokedNodeIds !== null) {
+      this.#revoked = revokedNodeIds instanceof Set ? revokedNodeIds
+        : new Set(revokedNodeIds);
+    }
     Object.assign(this, { maxRelays, maxPerSubnet, maxPerIntroducer,
       allowPrivateAddresses, selfNodeId, now, authorizeRelay });
   }
