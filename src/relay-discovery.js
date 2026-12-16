@@ -106,17 +106,18 @@ export function verifyRelayAnnouncement(relayAnn,
  */
 export class RelayBook {
   #relays = new Map(); // nodeId -> {relayAnn, subnet, introducedBy, source}
+  #revoked = new Set(); // operator tombstones (revokeRelay), operator-bounded
   #stats = { accepted: 0, rejected: {} };
   constructor(options = {}) {
     const known = ['maxRelays', 'maxPerSubnet', 'maxPerIntroducer',
-      'allowPrivateAddresses', 'selfNodeId', 'now'];
+      'allowPrivateAddresses', 'selfNodeId', 'now', 'authorizeRelay'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
         Reflect.ownKeys(options).some(k => !known.includes(k))) {
       throw new TypeError('Unknown relay book option');
     }
     const { maxRelays = 64, maxPerSubnet = 2, maxPerIntroducer = 8,
       allowPrivateAddresses = false, selfNodeId = null,
-      now = () => Date.now() } = options;
+      now = () => Date.now(), authorizeRelay = null } = options;
     for (const [v, name] of [[maxRelays, 'maxRelays'],
         [maxPerSubnet, 'maxPerSubnet'], [maxPerIntroducer, 'maxPerIntroducer']]) {
       if (!Number.isSafeInteger(v) || v < 1 || v > 100_000) {
@@ -124,20 +125,38 @@ export class RelayBook {
       }
     }
     if (typeof allowPrivateAddresses !== 'boolean' || typeof now !== 'function' ||
+        (authorizeRelay !== null && typeof authorizeRelay !== 'function') ||
         (selfNodeId !== null && !NODE_ID.test(selfNodeId))) {
       throw new TypeError('Invalid relay book option');
     }
+    // Optional authorizeRelay(nodeId): synchronous voucher-admission
+    // gate (e.g. id => controller.isAdmitted(id)); exact true admits,
+    // anything else (false/non-true/Promise/throw) refuses
+    // 'not-admitted' before slot/cap accounting, and a relay that
+    // stops being admitted is purged on next use. Absent = previous
+    // behavior. See docs/relay-discovery-authorizer.md.
     Object.assign(this, { maxRelays, maxPerSubnet, maxPerIntroducer,
-      allowPrivateAddresses, selfNodeId, now });
+      allowPrivateAddresses, selfNodeId, now, authorizeRelay });
   }
   get size() { this.#prune(); return this.#relays.size; }
   get stats() { return Object.freeze({ accepted: this.#stats.accepted,
     rejected: Object.freeze({ ...this.#stats.rejected }) }); }
+  #admitted(nodeId) {
+    if (!this.authorizeRelay) return true;
+    try { return this.authorizeRelay(nodeId) === true; } catch { return false; }
+  }
   #prune() {
     const now = this.now();
     for (const [id, e] of this.#relays) {
-      if (e.relayAnn.expiresAt <= now) this.#relays.delete(id);
+      if (e.relayAnn.expiresAt <= now || this.#revoked.has(id) ||
+          !this.#admitted(id)) this.#relays.delete(id);
     }
+  }
+  /** Purge a relay now and refuse its future announcements ('revoked'). */
+  revokeRelay(nodeId) {
+    if (!NODE_ID.test(nodeId ?? '')) throw new TypeError('Invalid nodeId');
+    this.#revoked.add(nodeId);
+    return this.#relays.delete(nodeId);
   }
   #reject(reason) {
     this.#stats.rejected[reason] = (this.#stats.rejected[reason] ?? 0) + 1;
@@ -154,6 +173,11 @@ export class RelayBook {
       { now: this.now(), allowPrivateAddresses: this.allowPrivateAddresses });
     if (!v.ok) return this.#reject(v.reason);
     if (relayAnn.nodeId === this.selfNodeId) return this.#reject('self');
+    if (this.#revoked.has(relayAnn.nodeId)) return this.#reject('revoked');
+    if (!this.#admitted(relayAnn.nodeId)) {
+      this.#relays.delete(relayAnn.nodeId); // revocation drops the live entry
+      return this.#reject('not-admitted');
+    }
     this.#prune();
     const existing = this.#relays.get(relayAnn.nodeId);
     if (existing) {
