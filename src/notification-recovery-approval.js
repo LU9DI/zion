@@ -20,14 +20,33 @@ function assertDirectory(path) {
 export class NotificationRecoveryApprovalWorkflow {
   constructor(options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
-      Reflect.ownKeys(options).some(k => !['casebook', 'directory', 'maxEntries'].includes(k))) throw new TypeError('Unknown approval option');
-    const { casebook, directory, maxEntries = MAX_ENTRIES } = options;
+      Reflect.ownKeys(options).some(k => !['casebook', 'directory', 'maxEntries', 'revokedApproverIds'].includes(k))) throw new TypeError('Unknown approval option');
+    const { casebook, directory, maxEntries = MAX_ENTRIES, revokedApproverIds = null } = options;
     if (!casebook || typeof casebook.read !== 'function') throw new TypeError('A NotificationRecoveryCasebook-compatible instance is required');
     if (typeof directory !== 'string' || !directory.trim()) throw new TypeError('Approval directory is required');
     if (!Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_ENTRIES) throw new TypeError('Approval maxEntries must be an integer from 1 to 100000');
+    // Optional approver tombstone seed (array snapshot or live Set,
+    // docs/notification-approval-tombstone-seed.md): a revoked approver
+    // must never record a recovery decision, and prior decisions stop
+    // reading as valid. Absent = previous behavior.
+    if (revokedApproverIds !== null) {
+      const ids = revokedApproverIds instanceof Set ? [...revokedApproverIds] : revokedApproverIds;
+      if (!Array.isArray(ids) || ids.length > 4096 ||
+          ids.some(id => typeof id !== 'string' || !id.trim() || id.length > 200 || /[\r\n\0]/.test(id))) {
+        throw new TypeError('revokedApproverIds must be an array/Set of at most 4096 bounded approver ids');
+      }
+    }
+    this.revokedApproverIds = revokedApproverIds instanceof Set ? revokedApproverIds
+      : revokedApproverIds === null ? null : new Set(revokedApproverIds);
     this.casebook = casebook;
     this.directory = resolve(directory);
     this.maxEntries = maxEntries;
+  }
+
+  #isRevokedApprover(approver) {
+    return typeof approver === 'string' &&
+      (this.revokedApproverIds?.has(approver) === true ||
+       this.revokedApproverIds?.has(approver.trim()) === true);
   }
 
   #countEntries() {
@@ -51,6 +70,9 @@ export class NotificationRecoveryApprovalWorkflow {
     if (typeof approver !== 'string' || !approver.trim() || approver.length > 200) throw new TypeError('Approver is required');
     if (typeof rationale !== 'string' || rationale.trim().length < 8 || rationale.length > 4000) throw new TypeError('A rationale of 8–4000 characters is required');
 
+    if (this.#isRevokedApprover(approver)) {
+      throw fail('NOTIFICATION_APPROVAL_APPROVER_REVOKED', 'Approver is revoked');
+    }
     const currentCase = this.casebook.read(caseId);
     if (!currentCase) throw fail('NOTIFICATION_APPROVAL_CASE_NOT_FOUND', 'Reconciliation case does not exist');
     if (currentCase.reportSha256 !== expectedReportSha256) throw fail('NOTIFICATION_APPROVAL_STALE_REPORT', 'Approval does not match the current report digest');
@@ -106,6 +128,9 @@ export class NotificationRecoveryApprovalWorkflow {
         typeof record.createdAt !== 'string' ||
         record.executionPerformed !== false || sha256(JSON.stringify(body)) !== decisionSha256) {
       throw fail('NOTIFICATION_APPROVAL_INTEGRITY_FAILURE', 'Decision record integrity check failed');
+    }
+    if (this.#isRevokedApprover(record.approver)) {
+      return Object.freeze({ ...record, path, status: 'revoked-invalidated', approvalValid: false });
     }
     const currentCase = this.casebook.read(record.caseId);
     if (!currentCase || currentCase.reportSha256 !== record.reportSha256) {
