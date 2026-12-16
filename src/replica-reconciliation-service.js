@@ -6,13 +6,14 @@ const SHA256 = /^[a-f0-9]{64}$/;
  * Optional authorizePeer(nodeId): synchronous voucher-admission gate (exact true, fail-closed;
  * docs/replica-reconciliation-authorizer.md). Not-admitted peers are never asked (no tracked-
  * chunkId leak), consume no check slots, get no observation, and revocation is re-checked at
- * dispatch and on receipt. */
+ * dispatch and on receipt. Optional revokedNodeIds/revokePeer tombstones
+ * (docs/replica-services-tombstones.md) win over authorizePeer; default off. */
 export class ReplicaReconciliationService {
   constructor(options = {}) {
-    const known = ['catalog', 'transport', 'storageService', 'maxEntries', 'maxPeersPerChunk', 'requestTimeoutMs', 'now', 'authorizePeer'];
+    const known = ['catalog', 'transport', 'storageService', 'maxEntries', 'maxPeersPerChunk', 'requestTimeoutMs', 'now', 'authorizePeer', 'revokedNodeIds'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown replica reconciliation option');
-    const { catalog, transport, storageService, maxEntries = 1000, maxPeersPerChunk = 32, requestTimeoutMs = 10_000, now = () => Date.now(), authorizePeer = null } = options;
+    const { catalog, transport, storageService, maxEntries = 1000, maxPeersPerChunk = 32, requestTimeoutMs = 10_000, now = () => Date.now(), authorizePeer = null, revokedNodeIds = null } = options;
     if (!catalog || typeof catalog.list !== 'function' || typeof catalog.recordAvailability !== 'function' || !transport || !storageService ||
       !Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 10_000 ||
       !Number.isSafeInteger(maxPeersPerChunk) || maxPeersPerChunk < 1 || maxPeersPerChunk > 256 ||
@@ -21,6 +22,23 @@ export class ReplicaReconciliationService {
     }
     this.catalog = catalog; this.transport = transport; this.storageService = storageService;
     this.maxEntries = maxEntries; this.maxPeersPerChunk = maxPeersPerChunk; this.requestTimeoutMs = requestTimeoutMs; this.now = now; this.authorizePeer = authorizePeer;
+    if (revokedNodeIds !== null) {
+      const ids = revokedNodeIds instanceof Set ? [...revokedNodeIds] : revokedNodeIds;
+      if (!Array.isArray(ids) || ids.length > 4096 || ids.some(id => !SHA256.test(id ?? ''))) {
+        throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 SHA-256 node IDs');
+      }
+    }
+    this.revokedNodeIds = revokedNodeIds instanceof Set ? revokedNodeIds
+      : revokedNodeIds === null ? new Set() : new Set(revokedNodeIds);
+  }
+
+  /** Tombstone a peer now (docs/replica-services-tombstones.md): wins over authorizePeer at every re-check. */
+  revokePeer(nodeId) {
+    if (!SHA256.test(nodeId ?? '')) throw new TypeError('Invalid nodeId');
+    if (!this.revokedNodeIds.has(nodeId) && this.revokedNodeIds.size >= 4096) throw new Error('revokedNodeIds capacity reached');
+    const already = this.revokedNodeIds.has(nodeId);
+    this.revokedNodeIds.add(nodeId);
+    return !already;
   }
 
   async reconcile(args = {}) {
@@ -35,6 +53,7 @@ export class ReplicaReconciliationService {
       peerById.set(peer.nodeId, peer);
     }
     const admitted = nodeId => {
+      if (this.revokedNodeIds.has(nodeId)) return false;
       if (!this.authorizePeer) return true;
       try { return this.authorizePeer(nodeId) === true; } catch { return false; }
     };

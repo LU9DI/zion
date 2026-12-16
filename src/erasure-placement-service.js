@@ -27,26 +27,46 @@ const digest = data => createHash('sha256').update(data).digest('hex');
  * peers consume no failure-domain slot and are never stored to or fetched
  * from; revocation is re-checked at store dispatch and on shard receipt,
  * and a revoked holder's shard counts missing so repair replaces it.
+ * Optional revokedNodeIds/revokePeer tombstones (docs/replica-services-tombstones.md)
+ * win over authorizePeer; default off.
  */
 export class ErasurePlacementService {
   constructor(options = {}) {
-    const known = ['catalog', 'storeShard', 'fetchShard', 'now', 'authorizePeer'];
+    const known = ['catalog', 'storeShard', 'fetchShard', 'now', 'authorizePeer', 'revokedNodeIds'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown erasure placement option');
-    const { catalog, storeShard, fetchShard, now = () => Date.now(), authorizePeer = null } = options;
+    const { catalog, storeShard, fetchShard, now = () => Date.now(), authorizePeer = null, revokedNodeIds = null } = options;
     if (!catalog || typeof catalog.recordErasureSet !== 'function' || typeof catalog.getErasureSet !== 'function' ||
       typeof storeShard !== 'function' || typeof fetchShard !== 'function' || typeof now !== 'function' ||
       (authorizePeer !== null && typeof authorizePeer !== 'function')) {
       throw new TypeError('Invalid erasure placement configuration');
     }
     this.catalog = catalog; this.storeShard = storeShard; this.fetchShard = fetchShard; this.now = now; this.authorizePeer = authorizePeer;
+    if (revokedNodeIds !== null) {
+      const ids = revokedNodeIds instanceof Set ? [...revokedNodeIds] : revokedNodeIds;
+      if (!Array.isArray(ids) || ids.length > 4096 || ids.some(id => !SHA256.test(id ?? ''))) {
+        throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 SHA-256 node IDs');
+      }
+    }
+    this.revokedNodeIds = revokedNodeIds instanceof Set ? revokedNodeIds
+      : revokedNodeIds === null ? new Set() : new Set(revokedNodeIds);
     // place/repair for one chunk serialize (see docs/erasure-mutation-serialization.md):
     // concurrent repairs would double-store missing shards and the last
     // catalog write could regress a fuller set. recover() stays unserialized.
     this.mutations = new KeyedMutationQueue(8);
   }
 
+  /** Tombstone a peer now (docs/replica-services-tombstones.md): wins over authorizePeer at every re-check. */
+  revokePeer(nodeId) {
+    if (!SHA256.test(nodeId ?? '')) throw new TypeError('Invalid nodeId');
+    if (!this.revokedNodeIds.has(nodeId) && this.revokedNodeIds.size >= 4096) throw new Error('revokedNodeIds capacity reached');
+    const already = this.revokedNodeIds.has(nodeId);
+    this.revokedNodeIds.add(nodeId);
+    return !already;
+  }
+
   #admitted(nodeId) {
+    if (this.revokedNodeIds.has(nodeId)) return false;
     if (!this.authorizePeer) return true;
     try { return this.authorizePeer(nodeId) === true; } catch { return false; }
   }

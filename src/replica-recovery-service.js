@@ -5,13 +5,15 @@ const SHA256 = /^[a-f0-9]{64}$/;
 /** Attempts retrieval from known peers in order, verifying the content-addressed ciphertext each time.
  * Optional authorizePeer(nodeId): synchronous voucher-admission gate (exact true, fail-closed;
  * docs/replica-recovery-authorizer.md). Not-admitted peers are never asked (no wanted-chunkId
- * leak), consume no candidate slots, and revocation is re-checked at dispatch and on receipt. */
+ * leak), consume no candidate slots, and revocation is re-checked at dispatch and on receipt.
+ * Optional revokedNodeIds/revokePeer tombstones (docs/replica-services-tombstones.md)
+ * win over authorizePeer; default off. */
 export class ReplicaRecoveryService {
   constructor(options = {}) {
-    const known = ['transport', 'storageService', 'destinationStore', 'maxPeers', 'requestTimeoutMs', 'authorizePeer'];
+    const known = ['transport', 'storageService', 'destinationStore', 'maxPeers', 'requestTimeoutMs', 'authorizePeer', 'revokedNodeIds'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown replica recovery option');
-    const { transport, storageService, destinationStore = null, maxPeers = 32, requestTimeoutMs = 10_000, authorizePeer = null } = options;
+    const { transport, storageService, destinationStore = null, maxPeers = 32, requestTimeoutMs = 10_000, authorizePeer = null, revokedNodeIds = null } = options;
     if (!transport || !storageService || !Number.isSafeInteger(maxPeers) || maxPeers < 1 || maxPeers > 256 ||
       !Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 100 || requestTimeoutMs > 120_000 ||
       (authorizePeer !== null && typeof authorizePeer !== 'function')) {
@@ -19,6 +21,23 @@ export class ReplicaRecoveryService {
     }
     this.transport = transport; this.storageService = storageService; this.destinationStore = destinationStore;
     this.maxPeers = maxPeers; this.requestTimeoutMs = requestTimeoutMs; this.authorizePeer = authorizePeer;
+    if (revokedNodeIds !== null) {
+      const ids = revokedNodeIds instanceof Set ? [...revokedNodeIds] : revokedNodeIds;
+      if (!Array.isArray(ids) || ids.length > 4096 || ids.some(id => !SHA256.test(id ?? ''))) {
+        throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 SHA-256 node IDs');
+      }
+    }
+    this.revokedNodeIds = revokedNodeIds instanceof Set ? revokedNodeIds
+      : revokedNodeIds === null ? new Set() : new Set(revokedNodeIds);
+  }
+
+  /** Tombstone a peer now (docs/replica-services-tombstones.md): wins over authorizePeer at every re-check. */
+  revokePeer(nodeId) {
+    if (!SHA256.test(nodeId ?? '')) throw new TypeError('Invalid nodeId');
+    if (!this.revokedNodeIds.has(nodeId) && this.revokedNodeIds.size >= 4096) throw new Error('revokedNodeIds capacity reached');
+    const already = this.revokedNodeIds.has(nodeId);
+    this.revokedNodeIds.add(nodeId);
+    return !already;
   }
 
   async recover(args = {}) {
@@ -30,6 +49,7 @@ export class ReplicaRecoveryService {
     // revocation mid-recovery stops new work and discards envelopes
     // (docs/replica-recovery-authorizer.md).
     const admitted = nodeId => {
+      if (this.revokedNodeIds.has(nodeId)) return false;
       if (!this.authorizePeer) return true;
       try { return this.authorizePeer(nodeId) === true; } catch { return false; }
     };
@@ -58,6 +78,7 @@ export class ReplicaRecoveryService {
         // not persisted; fall through to the next admitted peer.
         if (!admitted(peer.nodeId)) throw new Error('Peer admission revoked during recovery');
         if (this.destinationStore) await this.destinationStore.put(chunkId, envelope);
+        if (!admitted(peer.nodeId)) throw new Error('Peer admission revoked during recovery');
         return Object.freeze({ ok: true, chunkId, sourceNodeId: peer.nodeId, bytes: envelope.length, envelope: Buffer.from(envelope),
           persistedLocally: Boolean(this.destinationStore), attemptedPeers: failures.length + 1, failures: Object.freeze(failures) });
       } catch (error) {
