@@ -85,5 +85,6 @@ investigate after, destroy hosts within budget cap.
 ## Still only Lucas
 
 Exact 3 hosts/providers/regions + budget cap, CA/root-key custody,
-genesis/governance, announcement-TTL policy, public-as-default. A pass
-is evidence for a closed-alpha decision, not public default.
+genesis/governance, announcement-TTL policy, public-as-default. A pass is evidence for a closed-alpha decision, not public default;
+merge of this prep requires Zion validation + CodeQL green on the
+final head (no merge on a red validate, even if early/infra).
