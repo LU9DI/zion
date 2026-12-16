@@ -187,10 +187,7 @@ export function loadRigNode(config, { baseDir = process.cwd(),
     metrics.startedAt = Date.now();
     health = createHealthServer({ snapshot,
       onCheck: () => { metrics.healthChecks++; } });
-    await new Promise((res, rej) => {
-      health.once('error', rej);
-      health.listen(cfg.healthPort, '127.0.0.1', res);
-    });
+    await listenHealthServer(health, cfg.healthPort);
     const t0 = performance.now();
     const joined = await node.join([...profile.bootstrapAnnouncements],
       { timeoutMs: 10_000 });
@@ -205,6 +202,18 @@ export function loadRigNode(config, { baseDir = process.cwd(),
   }
   return Object.freeze({ config: cfg, identity, profile, guard,
     node, metrics, snapshot, start, close });
+}
+
+/**
+ * Bind the health server to loopback only -- the single bind path,
+ * used by start() and asserted by tests. There is no config surface
+ * for another address: health/metrics have no auth by design.
+ */
+export function listenHealthServer(server, port) {
+  return new Promise((res, rej) => {
+    server.once('error', rej);
+    server.listen(port, '127.0.0.1', () => res(server.address()));
+  });
 }
 
 /** Loopback-only health/metrics HTTP. No auth: never expose it. */

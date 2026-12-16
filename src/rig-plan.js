@@ -27,6 +27,9 @@ export function planRig({ operatorIdentity, genesis, nodes,
   if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 3_600_000) {
     fail('ttlMs must be within the 1 h announcement lifetime');
   }
+  if (!Number.isSafeInteger(sequence) || sequence < 0) {
+    fail('sequence must be a non-negative safe integer');
+  }
   if (!Array.isArray(nodes) || nodes.length < 3) {
     fail('at least 3 nodes on distinct hosts are required');
   }
@@ -41,6 +44,12 @@ export function planRig({ operatorIdentity, genesis, nodes,
     if (!v.ok) fail(`${n.name}: announcement refused: ${v.reason}`);
     if (n.announcement.host !== n.host || n.announcement.port !== n.port) {
       fail(`${n.name}: announcement endpoint does not match host/port`);
+    }
+    // The announcement is embedded in the bootstrap manifest: it must
+    // outlive the manifest, or seeds expire mid-rig while the signed
+    // manifest still claims validity.
+    if (n.announcement.expiresAt < Date.now() + ttlMs) {
+      fail(`${n.name}: announcement expires before the manifest TTL`);
     }
     for (const [kind, value] of [['name', n.name], ['host', n.host],
       ['nodeId', n.announcement.nodeId], ['subnet', addr.subnet]]) {
