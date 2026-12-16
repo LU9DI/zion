@@ -40,9 +40,67 @@ behavior is byte-for-byte the previous in-memory model. With it (and
 - Disabled instances never touch the directory.
 
 Not claimed: multi-host/NFS locking, wire binding of the redemption proof
-to the peer handshake, persistence of quota accounting/manifests/credits,
-issuer governance, public-network or Sybil resistance, mTLS defaults
+to the peer handshake, who the initial issuers should be (operator
+governance decision; per-issuer policy enforcement followed in schema
+v4, below), public-network or Sybil resistance, mTLS defaults
 (unchanged, still opt-in), relay/bootstrap changes.
+
+## Persistent quota accounting (schema v2)
+
+The same store now also persists quota accounting transactionally:
+`usedBytes`/`creditedBytes` per lease and the credited-sample key set.
+Schema v1 files are read (accounting defaults to 0) and migrated to v2
+on the next commit; corrupt accounting (e.g. `usedBytes > quotaBytes`,
+duplicate/invalid sample keys) fails closed and is never overwritten.
+`place` charges quota in a locked transaction against fresh on-disk
+accounting after shards are stored — if a peer process spent the quota
+meanwhile, or the store is busy/unavailable, the stored shards are
+rolled back, nothing is charged, and no manifest is recorded. Sample
+credit commits the sample key and the `creditedBytes` increment
+together, so a sample credits exactly once across processes/restarts;
+a store failure grants no credit. (Manifest persistence followed in schema v3, below.)
+
+Criteria (tests: `test/voucher-quota-accounting-store.test.js`):
+Q1 usedBytes survives restart and still bounds quota; Q2 a peer
+instance sees spent quota and its over-quota place charges nothing;
+Q3 sample credit persists with the key recorded once and re-probe
+crediting 0; Q4 v1→current migration on write and corrupt accounting
+failing closed byte-unchanged; Q5 busy store during the place charge
+rolls back shards, charges nothing, records no manifest.
+
+## Persistent manifests (schema v3)
+
+The store now also persists manifests/shard placement records
+(`manifests`: owner, k/n, lengths, original digest, epoch, and per-shard
+index/node/failure-domain/digest/segment digests). Schema v1/v2 files
+are read (manifests default empty) and migrated to the current schema on the next
+commit; a manifest that is not internally consistent (id ≠ original
+digest, wrong erasure geometry, duplicate index/node/failure domain,
+wrong segment-digest count) fails closed and is never overwritten.
+`place` commits the manifest and the quota charge in one locked
+transaction — a peer that placed the same content meanwhile yields
+`manifest-exists` with no charge, and its referenced shards are never
+deleted by the loser's rollback (busy/unavailable likewise leaves
+stored shards as unreferenced orphans rather than risk deleting a
+referenced shard). `repair` commits the holder swap in one transaction
+only if the on-disk records still match the probed ones, else
+`manifest-changed`/busy/unavailable keeps the old records
+authoritative. `manifest`/`recover`/`verifyHolderSample`/`repair`
+re-read the store first, so a restarted instance can recover,
+sample-probe, and repair manifests it never saw placed; holder lease
+shard lists are rebuilt from persisted manifests. A disabled instance
+exposes no manifest from disk. Repair attempt rate-limiting stays
+in-process.
+
+Criteria (tests: `test/voucher-manifest-store.test.js`):
+M1 manifest survives restart; restarted instance recovers
+byte-identical, sample-probes with credit, disabled exposes nothing;
+M2 peer instance sees the manifest and duplicate place charges
+nothing; M3 repair after restart commits the holder swap (epoch,
+20 nodes/domains) and a third instance sees it and recovers;
+M4 corrupt persisted manifest fails closed byte-unchanged;
+M5 v2→current migration on write; M6 busy store during place/repair
+commit records nothing on disk and a later repair succeeds.
 
 ## Criteria registered before implementation
 
@@ -73,3 +131,42 @@ Tests: `test/voucher-admission-store.test.js`.
 - T7: A lock holder killed with SIGKILL mid-transaction commits nothing;
   its lock is reclaimed (dead pid past grace) and the voucher then
   redeems exactly once, with replay rejected.
+
+## Per-issuer policy (schema v4)
+
+A compromised or over-issuing trusted issuer could previously mint
+unbounded leases/quota: the allowlist was all-or-nothing. Leases now
+record `issuerNodeId` (schema v4; v1–v3 files read with unattributed
+`null` and migrate on write; corrupt attribution fails closed
+byte-unchanged), and each allowlist entry may carry an opt-in operator
+policy — no policy fields means previous behavior:
+
+- `maxActiveLeases` / `maxAggregateQuotaBytes`: caps over the issuer's
+  active (latest-per-subject, unexpired) leases, checked against fresh
+  state inside the store transaction (or in-process without a store),
+  so peer processes/restarts cannot race past them. Rejection burns
+  nothing. An active unattributed pre-v4 lease makes a cap unprovable
+  and fails closed (`issuer-policy-unattributed-leases`) until it
+  expires; it is never silently attributed.
+- `maxVoucherQuotaBytes`: per-lease quota ceiling for this issuer.
+- `notBefore` / `notAfter`: trust window binding both voucher issuance
+  and redemption, so rotation is overlapping windows and revocation
+  (`notAfter`) also blocks stockpiled vouchers.
+- Unknown policy fields, invalid values, and duplicate issuer entries
+  are construction errors: a mistyped cap must not silently mean no cap,
+  and a duplicate must not silently replace a policy.
+
+This is enforcement machinery only: who the initial issuers are, and
+what caps/windows they get, remains an operator governance decision.
+Not claimed: distributed issuer governance/consensus, wire binding,
+public-network or Sybil resistance beyond these local caps.
+
+Criteria (tests: `test/voucher-issuer-policy.test.js`), registered
+before implementation: G1 active-lease/aggregate caps reject without
+burning the voucher or mutating state, expiry frees capacity; G2
+per-voucher cap and trust window bind issuance and redemption; G3 caps
+hold across instances/restart via v4 attribution, legacy unattributed
+leases fail closed under a cap and migrate to `null` without one,
+corrupt attribution fails closed byte-unchanged; G4 invalid/duplicate
+policy is a construction error, no policy keeps previous behavior; G5
+issuers are capped independently.

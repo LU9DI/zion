@@ -12,7 +12,12 @@ existing behavior. Enabled with an empty issuer allowlist fails closed.
   nonce, issuerNodeId}` under the domain prefix `zion/store-voucher/v2`.
   Issuers are an operator-configured allowlist of pinned
   `{nodeId, publicKeyPem}`; a voucher-carried key that differs from the
-  pinned key is rejected.
+  pinned key is rejected. An entry may carry an opt-in operator policy
+  (`maxActiveLeases`, `maxAggregateQuotaBytes`, `maxVoucherQuotaBytes`,
+  `notBefore`/`notAfter` trust window for rotation/revocation), enforced
+  transactionally per issuer (schema v4 lease attribution;
+  `docs/voucher-admission-store.md`). No policy fields = previous
+  behavior; who the issuers are remains an operator decision.
 - **Atomic redemption** (synchronous, hence atomic in-process): schema,
   scope, expiry, allowlist, signature, subject-key binding,
   proof-of-possession of the subject key over a caller challenge, and
@@ -60,9 +65,10 @@ in-memory transport):
 ## Limitations
 
 In-process/loopback evidence only — not a public-network, Sybil-proof, or
-launch-readiness claim. No wire integration, no persistence of quota
-accounting/manifests/credits (nullifier+lease issuance persists only with
-opt-in `admissionStoreDir`, same host), no mTLS change (still not
-default), no relay or bootstrap change. Next blockers: wire binding of
-redemption proof to the peer handshake, persistent quota accounting, and
-operator governance of the initial issuer allowlist.
+launch-readiness claim. No wire integration (nullifier+lease issuance,
+quota accounting, and manifests/shard placement records persist only
+with opt-in `admissionStoreDir`, same host, schema v4), no mTLS change
+(still not default), no relay or bootstrap change. Next blockers: wire
+binding of redemption proof to the peer handshake and the operator
+decision of who the initial issuers are and what policy they get
+(enforcement machinery exists; the governance choice does not).

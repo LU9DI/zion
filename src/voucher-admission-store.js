@@ -6,7 +6,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 
-// Transactional nullifier+lease store for voucher store admission
+// Transactional nullifier+lease+manifest store for voucher store admission
 // (docs/voucher-admission-store.md). Same-host / shared-filesystem only:
 // a lock file serializes check-and-commit across processes, and the state
 // file is replaced by atomic rename (the commit point). Synchronous by
@@ -14,9 +14,17 @@ import path from 'node:path';
 // nothing about multi-host/NFS locking or public-network behavior.
 
 const ID = /^[a-f0-9]{64}$/;
-const VERSION = 1;
+const SAMPLE_KEY = /^[a-f0-9]{64}:\d{1,6}:\d{1,6}:[a-f0-9]{64}$/;
+const VERSION = 4; // v1 (no accounting) / v2 (no manifests) / v3 (no issuer attribution) migrate on write
+const MAX_DATA_BYTES = 4 * 1024 * 1024;
+const SAMPLE_BYTES = 256;
+const MANIFEST_FIELDS = ['manifestId', 'ownerNodeId', 'k', 'n', 'originalLength',
+  'shardBytes', 'originalDigest', 'epoch', 'shards'];
+const SHARD_FIELDS = ['index', 'nodeId', 'failureDomain', 'digest', 'bytes', 'segmentDigests'];
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
-const LEASE_FIELDS = ['leaseId', 'subjectNodeId', 'failureDomain', 'quotaBytes', 'issuedAt', 'expiresAt'];
+const LEASE_FIELDS = ['leaseId', 'subjectNodeId', 'failureDomain', 'quotaBytes', 'issuedAt', 'expiresAt', 'usedBytes', 'creditedBytes', 'issuerNodeId'];
+const LEASE_FIELDS_V23 = LEASE_FIELDS.slice(0, 8);
+const LEASE_FIELDS_V1 = LEASE_FIELDS.slice(0, 6);
 const exactFields = (value, fields) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
   Reflect.ownKeys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
@@ -27,6 +35,37 @@ export class AdmissionStoreBusyError extends Error {
 }
 export class AdmissionStoreUnavailableError extends Error {
   constructor(message) { super(message); this.code = 'admission-store-unavailable'; }
+}
+
+// A persisted manifest must be internally consistent enough that a
+// restarted instance can recover/repair from it without trusting the
+// writer: content-addressed id, exact erasure geometry, one shard per
+// index/node/failure domain, and a segment digest per sampled segment.
+function validManifest(manifestId, m) {
+  if (!ID.test(manifestId) || !exactFields(m, MANIFEST_FIELDS) ||
+      m.manifestId !== manifestId || m.originalDigest !== manifestId ||
+      !ID.test(m.ownerNodeId ?? '') ||
+      !Number.isSafeInteger(m.k) || !Number.isSafeInteger(m.n) ||
+      m.k < 1 || m.n <= m.k || m.n > 64 ||
+      !Number.isSafeInteger(m.originalLength) ||
+      m.originalLength < 1 || m.originalLength > MAX_DATA_BYTES ||
+      m.shardBytes !== Math.max(1, Math.ceil(m.originalLength / m.k)) ||
+      !Number.isSafeInteger(m.epoch) || m.epoch < 0 ||
+      !Array.isArray(m.shards) || m.shards.length !== m.n) return false;
+  const segments = Math.ceil(m.shardBytes / SAMPLE_BYTES);
+  const indices = new Set(), nodes = new Set(), domains = new Set();
+  for (const shard of m.shards) {
+    if (!exactFields(shard, SHARD_FIELDS) ||
+        !Number.isSafeInteger(shard.index) || shard.index < 0 || shard.index >= m.n ||
+        indices.has(shard.index) || !ID.test(shard.nodeId ?? '') || nodes.has(shard.nodeId) ||
+        typeof shard.failureDomain !== 'string' || !shard.failureDomain ||
+        shard.failureDomain.length > 128 || domains.has(shard.failureDomain) ||
+        !ID.test(shard.digest ?? '') || shard.bytes !== m.shardBytes ||
+        !Array.isArray(shard.segmentDigests) || shard.segmentDigests.length !== segments ||
+        shard.segmentDigests.some(d => !ID.test(d ?? ''))) return false;
+    indices.add(shard.index); nodes.add(shard.nodeId); domains.add(shard.failureDomain);
+  }
+  return true;
 }
 
 export class VoucherAdmissionStore {
@@ -73,7 +112,7 @@ export class VoucherAdmissionStore {
     let st;
     try { st = lstatSync(this.file); }
     catch (e) {
-      if (e.code === 'ENOENT') return { version: VERSION, nullifiers: [], leases: {} };
+      if (e.code === 'ENOENT') return { version: VERSION, nullifiers: [], leases: {}, creditedSamples: [], manifests: {} };
       throw new AdmissionStoreUnavailableError(`Admission store unreadable: ${e.code ?? e.message}`);
     }
     if (!st.isFile() || st.isSymbolicLink() || st.size > MAX_FILE_BYTES) {
@@ -82,10 +121,20 @@ export class VoucherAdmissionStore {
     let state;
     try { state = JSON.parse(readFileSync(this.file, 'utf8')); }
     catch { throw new AdmissionStoreUnavailableError('Admission store is corrupt; refusing to overwrite it'); }
-    if (!exactFields(state, ['version', 'nullifiers', 'leases']) || state.version !== VERSION ||
+    const fields = state?.version === 1 ? ['version', 'nullifiers', 'leases']
+      : state?.version === 2 ? ['version', 'nullifiers', 'leases', 'creditedSamples']
+      : ['version', 'nullifiers', 'leases', 'creditedSamples', 'manifests'];
+    if (!exactFields(state, fields) || ![1, 2, 3, VERSION].includes(state.version) ||
         !Array.isArray(state.nullifiers) || state.nullifiers.length > this.maxEntries ||
         !state.leases || typeof state.leases !== 'object' || Array.isArray(state.leases) ||
-        Object.keys(state.leases).length > this.maxEntries) {
+        Object.keys(state.leases).length > this.maxEntries ||
+        (state.version >= 2 &&
+          (!Array.isArray(state.creditedSamples) ||
+           state.creditedSamples.length > this.maxEntries * 20)) ||
+        (state.version >= 3 &&
+          (!state.manifests || typeof state.manifests !== 'object' ||
+           Array.isArray(state.manifests) ||
+           Object.keys(state.manifests).length > this.maxEntries))) {
       throw new AdmissionStoreUnavailableError('Unsupported or invalid admission store schema');
     }
     const seen = new Set();
@@ -96,16 +145,44 @@ export class VoucherAdmissionStore {
       seen.add(nullifier);
     }
     for (const [leaseId, lease] of Object.entries(state.leases)) {
-      if (!ID.test(leaseId) || !exactFields(lease, LEASE_FIELDS) || lease.leaseId !== leaseId ||
+      if (!ID.test(leaseId) ||
+          !exactFields(lease, state.version === 1 ? LEASE_FIELDS_V1 : state.version === VERSION ? LEASE_FIELDS : LEASE_FIELDS_V23) ||
+          lease.leaseId !== leaseId ||
           !ID.test(lease.subjectNodeId ?? '') ||
           typeof lease.failureDomain !== 'string' || !lease.failureDomain || lease.failureDomain.length > 128 ||
           !Number.isSafeInteger(lease.quotaBytes) || lease.quotaBytes < 1 ||
           !Number.isSafeInteger(lease.issuedAt) || lease.issuedAt < 0 ||
-          !Number.isSafeInteger(lease.expiresAt) || lease.expiresAt <= lease.issuedAt) {
+          !Number.isSafeInteger(lease.expiresAt) || lease.expiresAt <= lease.issuedAt ||
+          (state.version >= 2 &&
+            (!Number.isSafeInteger(lease.usedBytes) || lease.usedBytes < 0 ||
+             lease.usedBytes > lease.quotaBytes ||
+             !Number.isSafeInteger(lease.creditedBytes) || lease.creditedBytes < 0)) ||
+          (state.version === VERSION &&
+            lease.issuerNodeId !== null && !ID.test(lease.issuerNodeId ?? ''))) {
         throw new AdmissionStoreUnavailableError('Admission store lease validation failed');
       }
+      if (state.version === 1) { lease.usedBytes = 0; lease.creditedBytes = 0; }
+      // Pre-v4 leases carry no issuer attribution; null means unknown,
+      // never silently attributed to a current issuer.
+      if (state.version < VERSION) lease.issuerNodeId = null;
     }
-    return state;
+    const samples = state.version === 1 ? [] : state.creditedSamples;
+    const manifests = state.version >= 3 ? state.manifests : {};
+    for (const [manifestId, manifest] of Object.entries(manifests)) {
+      if (!validManifest(manifestId, manifest)) {
+        throw new AdmissionStoreUnavailableError('Admission store manifest validation failed');
+      }
+    }
+    const seenSamples = new Set();
+    for (const sample of samples) {
+      if (!SAMPLE_KEY.test(sample ?? '') || seenSamples.has(sample)) {
+        throw new AdmissionStoreUnavailableError('Admission store credited-sample validation failed');
+      }
+      seenSamples.add(sample);
+    }
+    // Normalize to the current schema; the next commit rewrites as v4.
+    return { version: VERSION, nullifiers: state.nullifiers, leases: state.leases,
+      creditedSamples: samples, manifests };
   }
 
   /**
@@ -194,7 +271,9 @@ export class VoucherAdmissionStore {
   }
 
   #write(state) {
-    if (state.nullifiers.length > this.maxEntries || Object.keys(state.leases).length > this.maxEntries) {
+    if (state.nullifiers.length > this.maxEntries || Object.keys(state.leases).length > this.maxEntries ||
+        state.creditedSamples.length > this.maxEntries * 20 ||
+        Object.keys(state.manifests ?? {}).length > this.maxEntries) {
       throw new AdmissionStoreUnavailableError('Admission store capacity reached; refusing redemption');
     }
     const serialized = `${JSON.stringify(state)}\n`;
