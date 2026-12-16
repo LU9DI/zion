@@ -6,6 +6,7 @@ import { signPeerFrame, verifyPeerMessage, ReplayGuard, PeerRateLimiter } from '
 import { calculateNetworkId, validateGenesisDocument } from './protocol-genesis.js';
 import { validateProtocolOperation } from './protocol-operation-validator.js';
 import { assessTlsMaterial, peerCertificateNodeId } from './tls-identity.js';
+import { createHandshakeRedemptionProof } from './voucher-store-admission.js';
 
 const MAX_FRAME_BYTES = 256 * 1024;
 const isLoopbackAddress = host => {
@@ -64,7 +65,7 @@ export class PeerTransport {
     socketRateLimiter = new PeerRateLimiter({ capacity: 256, refillPerSecond: 200 }),
     // Global pre-verification budget caps CPU across rapid reconnects that obtain fresh socket IDs.
     globalRateLimiter = new PeerRateLimiter({ capacity: 4096, refillPerSecond: 2000, maxPeers: 1 }), transferScheduler = null,
-    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, requireTlsIdentityBinding = false } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'requireTlsIdentityBinding'], 'peer transport');
+    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, requireTlsIdentityBinding = false, storeVoucherAdmission = null, storeVoucherRedemption = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'requireTlsIdentityBinding', 'storeVoucherAdmission', 'storeVoucherRedemption'], 'peer transport');
     if (!identity?.privateKey || typeof identity.nodeId !== 'string') throw new TypeError('A node identity is required');
     if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid bind address');
     if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 256) throw new RangeError('Invalid transport limits');
@@ -109,6 +110,24 @@ export class PeerTransport {
     if (admissionController !== null && (networkMode !== 'official' || !protocolGenesis || !trustedPeerIds || trustedPeerIds.length === 0 || typeof admissionController.admit !== 'function' || typeof admissionController.isAdmitted !== 'function')) throw new Error('Invite admission requires an official network, genesis, bootstrap allowlist, and compatible admission controller');
     if (!Array.isArray(admissionVouchers) || admissionVouchers.length > 16) throw new TypeError('admissionVouchers must be an array of at most 16 vouchers');
     if (admissionVouchers.length && (networkMode !== 'official' || !protocolGenesis)) throw new Error('Admission vouchers require an official network with a protocol genesis');
+    // Opt-in store-voucher wire binding (default off both ends): the ACK
+    // presenter proves voucher possession bound to this handshake; the
+    // verifier redeems it into a lease. Requires the genesis handshake;
+    // mTLS defaults are unchanged.
+    if (storeVoucherAdmission !== null &&
+        (typeof storeVoucherAdmission?.redeemFromHandshake !== 'function' ||
+         typeof storeVoucherAdmission?.isAdmitted !== 'function' || !protocolGenesis)) {
+      throw new Error('Store voucher admission requires a genesis handshake and a compatible admission instance');
+    }
+    if (storeVoucherRedemption !== null &&
+        (!protocolGenesis || !storeVoucherRedemption?.voucher ||
+         storeVoucherRedemption.voucher.subjectNodeId !== identity.nodeId ||
+         Reflect.ownKeys(storeVoucherRedemption).some(k => !['voucher', 'requestedBytes', 'failureDomain'].includes(k)))) {
+      throw new Error('Store voucher redemption requires a genesis handshake and a voucher for this node identity');
+    }
+    this.storeVoucherAdmission = storeVoucherAdmission;
+    this.storeVoucherRedemption = storeVoucherRedemption === null ? null
+      : Object.freeze({ ...storeVoucherRedemption });
     this.integrityGuard = integrityGuard;
     this.admissionController = admissionController;
     this.admissionVouchers = Object.freeze([...admissionVouchers]);
@@ -466,8 +485,23 @@ export class PeerTransport {
   #sendHandshake(socket, payload) {
     const boundPayload = payload?.type === 'ZION_HANDSHAKE' || payload?.type === 'ZION_HANDSHAKE_ACK'
       ? { ...payload, channelBinding: this.#channelBinding(socket) } : payload;
-    const handshakePayload = boundPayload?.type === 'ZION_HANDSHAKE' && this.admissionVouchers.length
+    let handshakePayload = boundPayload?.type === 'ZION_HANDSHAKE' && this.admissionVouchers.length
       ? { ...boundPayload, vouchers: this.admissionVouchers } : boundPayload;
+    if (boundPayload?.type === 'ZION_HANDSHAKE_ACK' && this.storeVoucherRedemption) {
+      // Proof bound to this session: both nonces + TLS channel binding.
+      // A captured ACK/proof cannot redeem on another connection.
+      const { voucher, requestedBytes, failureDomain } = this.storeVoucherRedemption;
+      handshakePayload = { ...boundPayload, storeVoucherRedemption: {
+        voucher,
+        ...(requestedBytes !== undefined ? { requestedBytes } : {}),
+        ...(failureDomain !== undefined ? { failureDomain } : {}),
+        proof: createHandshakeRedemptionProof(this.identity, {
+          networkId: this.networkId, proverNonce: boundPayload.nonce,
+          verifierNonce: boundPayload.echo,
+          channelBinding: boundPayload.channelBinding ?? null,
+          subjectNodeId: this.identity.nodeId, voucherId: voucher.id }),
+      } };
+    }
     const { frame } = signPeerFrame(this.identity, handshakePayload, { now: this.now() });
     if (frame.length > this.maxFrameBytes) { socket.destroy(); return; }
     socket.write(frame);
@@ -604,6 +638,30 @@ export class PeerTransport {
           // the update sweep already moved the bound session under
           // admission re-checks instead.
           if (this.trustedPeerIds && !this.trustedPeerIds.has(checked.nodeId) && !this.admissionController) { socket.destroy(); return; }
+          if (payload.storeVoucherRedemption !== undefined && this.storeVoucherAdmission) {
+            // Opt-in wire redemption: challenge derived from THIS session
+            // (prover nonce = ACK nonce, verifier nonce = our local nonce),
+            // subject must be the handshake peer. Invalid proof fails
+            // closed; an already-active lease (reconnect) is idempotent.
+            const presented = payload.storeVoucherRedemption;
+            let outcome;
+            try {
+              outcome = this.storeVoucherAdmission.redeemFromHandshake({
+                voucher: presented?.voucher, proof: presented?.proof,
+                subjectPublicKeyPem: message.publicKeyPem,
+                requestedBytes: presented?.requestedBytes,
+                failureDomain: presented?.failureDomain,
+                handshake: { networkId: this.networkId, proverNonce: payload.nonce,
+                  verifierNonce: session.localNonce,
+                  channelBinding: payload.channelBinding ?? null,
+                  peerNodeId: checked.nodeId } });
+            } catch { outcome = { ok: false }; }
+            if (!outcome?.ok &&
+                !(outcome?.reason === 'already-admitted' &&
+                  this.storeVoucherAdmission.isAdmitted(checked.nodeId))) {
+              socket.destroy(); return;
+            }
+          }
           if (!acceptReplay()) { socket.destroy(); return; }
           session.boundNodeId = checked.nodeId;
           session.peerNodeId = checked.nodeId;

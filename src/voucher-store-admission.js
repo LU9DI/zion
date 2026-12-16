@@ -2,8 +2,9 @@ import { createHash, createPublicKey, randomBytes, sign, verify } from 'node:cry
 import { erasureEncode, erasureDecode, ERASURE_DEFAULTS } from './erasure-coding.js';
 import { VoucherAdmissionStore } from './voucher-admission-store.js';
 
-// Opt-in voucher admission bound to erasure durability/repair. Default OFF
-// and not wired into any transport: constructing this without
+// Opt-in voucher admission bound to erasure durability/repair. Default OFF;
+// wire redemption is opt-in on both PeerTransport ends (ACK presentation,
+// handshake-bound proof). Constructing this without
 // { enabled: true } changes no existing behavior, and every mutating call
 // on a disabled instance is rejected without state change. Enabled with an
 // empty issuer allowlist fails closed (no issuer => no admission).
@@ -114,6 +115,38 @@ export function createRedemptionProof(identity, { voucherId, challenge } = {}) {
     throw new TypeError('Invalid redemption proof fields');
   }
   return sign(null, redemptionBytes(voucherId, challenge), identity.privateKey).toString('base64');
+}
+
+/**
+ * Wire binding: derive the redemption challenge from one authenticated
+ * peer handshake, so a captured proof is useless on any other session.
+ * The challenge commits to the network, both handshake nonces (prover =
+ * voucher subject, verifier = redeeming node), the TLS channel binding
+ * when present (null on plaintext loopback), the subject and the voucher.
+ * Any field change yields a different challenge and the proof fails.
+ */
+export function handshakeRedemptionChallenge({ networkId, proverNonce, verifierNonce,
+  channelBinding = null, subjectNodeId, voucherId } = {}) {
+  if (typeof networkId !== 'string' || !networkId || networkId.length > 128 ||
+      !ID.test(proverNonce ?? '') || !ID.test(verifierNonce ?? '') ||
+      proverNonce === verifierNonce ||
+      (channelBinding !== null && !ID.test(channelBinding ?? '')) ||
+      !ID.test(subjectNodeId ?? '') || !HEX32.test(voucherId ?? '')) {
+    throw new TypeError('Invalid handshake redemption binding fields');
+  }
+  return sha256(['zion/store-voucher/handshake-redeem/v1', networkId, proverNonce,
+    verifierNonce, channelBinding ?? 'no-channel-binding', subjectNodeId, voucherId].join('\n'));
+}
+
+/** Subject proves possession bound to one handshake (see above). */
+export function createHandshakeRedemptionProof(identity, binding = {}) {
+  if (!identity?.privateKey || binding.subjectNodeId !== identity.nodeId) {
+    throw new TypeError('Handshake redemption proof must be made by the voucher subject');
+  }
+  return createRedemptionProof(identity, {
+    voucherId: binding.voucherId,
+    challenge: handshakeRedemptionChallenge(binding),
+  });
 }
 
 const segmentDigests = data => {
@@ -445,6 +478,33 @@ export class VoucherStoreAdmission {
     this.leases.set(lease.leaseId, lease);
     this.leaseBySubject.set(lease.subjectNodeId, lease.leaseId);
     return Object.freeze({ ok: true, lease: this.#leaseView(lease) });
+  }
+
+  /**
+   * Redeem a voucher whose proof is bound to one peer handshake. The
+   * handshake peer must be the voucher subject, and the challenge is
+   * derived here from the handshake fields — never accepted from the
+   * presenter — so a proof captured on another session, network or TLS
+   * channel cannot redeem. Rejections mutate nothing (see redeem()).
+   */
+  redeemFromHandshake({ voucher, subjectPublicKeyPem, proof, requestedBytes,
+    failureDomain, handshake } = {}) {
+    const reject = reason => Object.freeze({ ok: false, reason });
+    if (!handshake || typeof handshake !== 'object' || Array.isArray(handshake) ||
+        !ID.test(handshake.peerNodeId ?? '')) return reject('invalid-handshake-binding');
+    if (voucher?.subjectNodeId !== handshake.peerNodeId) {
+      return reject('handshake-subject-mismatch');
+    }
+    let challenge;
+    try {
+      challenge = handshakeRedemptionChallenge({
+        networkId: handshake.networkId, proverNonce: handshake.proverNonce,
+        verifierNonce: handshake.verifierNonce,
+        channelBinding: handshake.channelBinding ?? null,
+        subjectNodeId: handshake.peerNodeId, voucherId: voucher.id });
+    } catch { return reject('invalid-handshake-binding'); }
+    return this.redeem({ voucher, subjectPublicKeyPem, challenge, proof,
+      requestedBytes, failureDomain });
   }
 
   #leaseView(lease) {

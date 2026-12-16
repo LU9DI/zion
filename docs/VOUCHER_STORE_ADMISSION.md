@@ -1,9 +1,10 @@
 # Voucher store admission (opt-in, default off)
 
 `src/voucher-store-admission.js` binds voucher admission to erasure
-durability/repair. It is **not wired into any transport** and defaults to
-disabled; a disabled instance rejects every mutation and changes no
-existing behavior. Enabled with an empty issuer allowlist fails closed.
+durability/repair. It defaults to disabled; a disabled instance rejects
+every mutation and changes no existing behavior. Enabled with an empty
+issuer allowlist fails closed. Wire redemption is opt-in on both ends of
+`PeerTransport` (below) and changes nothing when not configured.
 
 ## Design
 
@@ -43,6 +44,22 @@ existing behavior. Enabled with an empty issuer allowlist fails closed.
   the store-ack digest are verified **before** the old holder's lease
   entry is revoked; failure rolls back new stores and keeps old records.
 
+- **Wire binding to the peer handshake** (opt-in, default off):
+  `PeerTransport({ storeVoucherRedemption: { voucher, requestedBytes?,
+  failureDomain? } })` presents the voucher in the genesis
+  `ZION_HANDSHAKE_ACK` with a proof whose challenge is derived from
+  `(networkId, proverNonce, verifierNonce, channelBinding, subjectNodeId,
+  voucherId)` (`handshakeRedemptionChallenge` /
+  `createHandshakeRedemptionProof`). The verifier side opts in with
+  `storeVoucherAdmission: <VoucherStoreAdmission>` and redeems via
+  `redeemFromHandshake`, deriving the challenge from its own session —
+  never from presenter-supplied fields — and requiring the handshake peer
+  to be the voucher subject. A captured proof therefore cannot redeem on
+  another session, network, or TLS channel. An invalid presentation fails
+  closed (socket destroyed, no lease, voucher not burned); reconnecting
+  with an already-active lease is idempotent. No lease receipt is sent
+  back yet, and mTLS remains non-default.
+
 ## Pre-registered criteria and evidence
 
 `test/voucher-store-admission.test.js` (in-process model, injected/default
@@ -61,14 +78,22 @@ in-memory transport):
   coordinator refused without mutation (≤ 1 coordinator).
 - Disabled / no-issuer: fail closed, zero mutation; expired lease cannot
   place.
+- Wire binding (`test/voucher-handshake-binding.test.js`): changing
+  network, either nonce, or channel binding, or presenting as a peer that
+  is not the voucher subject, rejects 100% with identical `stateDigest()`;
+  the genuine proof then redeems exactly once. Loopback: ACK presentation
+  mints one lease with the presented quota/failure domain, reconnect is
+  idempotent, untrusted-issuer presentation destroys the socket with no
+  lease; options require genesis + own-subject voucher.
 
 ## Limitations
 
 In-process/loopback evidence only — not a public-network, Sybil-proof, or
-launch-readiness claim. No wire integration (nullifier+lease issuance,
+launch-readiness claim. Wire redemption is opt-in and genesis-handshake
+only, with no lease receipt/renewal message yet (nullifier+lease issuance,
 quota accounting, and manifests/shard placement records persist only
 with opt-in `admissionStoreDir`, same host, schema v4), no mTLS change
-(still not default), no relay or bootstrap change. Next blockers: wire
-binding of redemption proof to the peer handshake and the operator
-decision of who the initial issuers are and what policy they get
-(enforcement machinery exists; the governance choice does not).
+(still not default), no relay or bootstrap change. Next blockers: lease
+receipt/renewal over the wire and the operator decision of who the
+initial issuers are and what policy they get (enforcement machinery
+exists; the governance choice does not).
