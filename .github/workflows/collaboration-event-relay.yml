@@ -1,0 +1,144 @@
+name: Collaboration event relay
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, closed]
+  workflow_run:
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+  pull-requests: read
+
+concurrency:
+  group: collaboration-relay-${{ github.event_name }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.name != 'Collaboration event relay'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build and publish structured event
+        uses: actions/github-script@v7
+        id: relay
+        with:
+          script: |
+            const fs = require('fs');
+            const p = context.payload;
+            const wr = p.workflow_run || null;
+            const sha = wr?.head_sha || p.pull_request?.head?.sha || p.after || p.head_commit?.id || context.sha;
+            const branch = wr?.head_branch || p.pull_request?.head?.ref || context.ref.replace(/^refs\/heads\//, '');
+            const eventType = context.eventName === 'workflow_run'
+              ? 'ci_completed'
+              : context.eventName === 'pull_request'
+                ? 'pull_request_' + p.action
+                : 'push';
+            const workflowName = wr?.name || null;
+            const conclusion = wr?.conclusion || null;
+            const eventKey = [eventType, sha, workflowName || ''].join(':');
+            const marker = '<!-- collaboration-event:' + eventKey + ' -->';
+            const repo = context.repo;
+            let prNumbers = [];
+
+            if (context.eventName === 'pull_request') {
+              prNumbers = [p.pull_request.number];
+            } else if (context.eventName === 'workflow_run') {
+              prNumbers = (wr.pull_requests || []).map(x => x.number).filter(Boolean);
+              if (!prNumbers.length && branch) {
+                const headOwner = wr.head_repository?.owner?.login || repo.owner;
+                const prs = await github.rest.pulls.list({
+                  ...repo, state: 'open', head: headOwner + ':' + branch, per_page: 100
+                });
+                prNumbers = prs.data.map(x => x.number);
+              }
+            } else if (branch) {
+              const prs = await github.rest.pulls.list({
+                ...repo, state: 'open', head: repo.owner + ':' + branch, per_page: 100
+              });
+              prNumbers = prs.data.map(x => x.number);
+            }
+
+            const event = {
+              schema: 'github-collaboration-event/v1',
+              repository: repo.owner + '/' + repo.repo,
+              event_type: eventType,
+              action: p.action || null,
+              branch,
+              commit_sha: sha,
+              pull_requests: prNumbers,
+              workflow: workflowName,
+              workflow_run_id: wr?.id || context.runId,
+              workflow_run_url: wr?.html_url || process.env.GITHUB_SERVER_URL + '/' + repo.owner + '/' + repo.repo + '/actions/runs/' + context.runId,
+              conclusion,
+              commit_message: p.head_commit?.message || p.pull_request?.title || wr?.display_title || null,
+              created_at: new Date().toISOString(),
+              deduplication_key: eventKey
+            };
+            fs.writeFileSync('collaboration-event.json', JSON.stringify(event, null, 2));
+
+            async function publish(issue_number) {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                ...repo, issue_number, per_page: 100
+              });
+              if (comments.some(c => (c.body || '').includes(marker))) return 'duplicate';
+              const summary = [
+                marker,
+                '## GitHub collaboration event',
+                '',
+                '- **Repository:** ' + event.repository,
+                '- **Event:** ' + event.event_type + (event.action ? ' (' + event.action + ')' : ''),
+                '- **Branch:** ' + (branch || 'n/a'),
+                '- **Commit:** ' + sha,
+                '- **CI workflow:** ' + (workflowName || 'n/a'),
+                '- **CI conclusion:** ' + (conclusion || 'not applicable'),
+                '- **Related PRs:** ' + (prNumbers.length ? prNumbers.map(n => '#' + n).join(', ') : 'none'),
+                '- **Run:** ' + event.workflow_run_url,
+                '',
+                '**Muse handoff:** consume this event, inspect the exact remote SHA and relevant checks, then publish a concise technical update with evidence, blockers, and next step. Distinguish local tests from GitHub CI. Do not merge, deploy, release, change permissions, or weaken gates.',
+                '',
+                '_This is an event record, not an AI review or proof that ChatGPT was automatically awakened._'
+              ].join('\n');
+              await github.rest.issues.createComment({ ...repo, issue_number, body: summary });
+              return 'published';
+            }
+
+            let destinations = [];
+            for (const n of [...new Set(prNumbers)]) destinations.push({number:n, kind:'pull_request'});
+
+            if (!destinations.length) {
+              const inboxTitle = '[COLLAB] Event inbox — Muse / GPT';
+              const issues = await github.paginate(github.rest.issues.listForRepo, {
+                ...repo, state:'open', per_page:100
+              });
+              let inbox = issues.find(i => !i.pull_request && i.title === inboxTitle);
+              if (!inbox) {
+                const created = await github.rest.issues.create({
+                  ...repo,
+                  title: inboxTitle,
+                  body: 'Automated event inbox for repository development and CI. Muse should poll new comments, verify each remote SHA and report findings. This inbox does not trigger ChatGPT by itself.'
+                });
+                inbox = created.data;
+              }
+              destinations.push({number:inbox.number, kind:'event_inbox'});
+            }
+
+            const outcomes = [];
+            for (const d of destinations) {
+              outcomes.push({target:d.kind + '#' + d.number, result:await publish(d.number)});
+            }
+            core.setOutput('event_key', eventKey);
+            core.setOutput('outcomes', JSON.stringify(outcomes));
+            core.info(JSON.stringify({event, outcomes}, null, 2));
+
+      - name: Preserve event artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: collaboration-event-${{ github.run_id }}
+          path: collaboration-event.json
+          if-no-files-found: error
+          retention-days: 30
