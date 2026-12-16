@@ -46,27 +46,37 @@ export class LocalSandboxTransport {
   snapshot(){return Object.freeze({closed:this.closed,nodeCount:this.nodes.size,requests:this.sequence,mode:'local-sandbox'});}
 }
 
-/** All requests race, but only a caller-validated response can win. */
+/** All requests race, but only a caller-validated response can win.
+ * Optional authorizePeer(peerId): synchronous voucher-admission gate (exact
+ * true, fail-closed; docs/race-validated-authorizer.md). Not-admitted peers
+ * are never sent the message and cannot win; admission withdrawn during
+ * validation discards that win. */
 export async function raceValidatedRequests(options={}) {
   if(!options||typeof options!=='object'||Array.isArray(options)||
-    Reflect.ownKeys(options).some(k=>!['transport','peerIds','message','validate','signal'].includes(k)))throw new TypeError('Unknown racing request option');
-  const {transport,peerIds,message,validate,signal}=options;
+    Reflect.ownKeys(options).some(k=>!['transport','peerIds','message','validate','signal','authorizePeer'].includes(k)))throw new TypeError('Unknown racing request option');
+  const {transport,peerIds,message,validate,signal,authorizePeer=null}=options;
   assertTransportAdapter(transport);
   if(!Array.isArray(peerIds)||peerIds.length<1||peerIds.length>64||typeof validate!=='function')throw new TypeError('Invalid racing request configuration');
+  if(authorizePeer!==null&&typeof authorizePeer!=='function')throw new TypeError('authorizePeer must be a function');
+  const admits=peerId=>{if(!authorizePeer)return true;try{return authorizePeer(peerId)===true;}catch{return false;}};
   const unique=[...new Set(peerIds)];
   const errors=[];
-  let pending=unique.length;
+  const admitted=unique.filter(peerId=>{if(admits(peerId))return true;errors.push({peerId,reason:'not-admitted'});return false;});
+  let pending=admitted.length;
   return new Promise((resolve,reject)=>{
     let settled=false;
-    for(const peerId of unique){
+    const fail=()=>{if(!settled){settled=true;reject(Object.assign(new Error('No peer returned a valid response'),{code:'ZION_NO_VALID_RACE_RESPONSE',errors}));}};
+    if(pending===0){fail();return;}
+    for(const peerId of admitted){
       Promise.resolve().then(()=>transport.send(peerId,message,{signal})).then(async response=>{
         if(settled)return;
         let valid=false;try{valid=await validate(response,peerId);}catch{}
-        if(valid&&!settled){settled=true;resolve(Object.freeze({peerId,response}));}
-        else {errors.push({peerId,reason:'invalid-response'});if(--pending===0&&!settled){settled=true;reject(Object.assign(new Error('No peer returned a valid response'),{code:'ZION_NO_VALID_RACE_RESPONSE',errors}));}}
+        if(settled)return;
+        if(valid&&admits(peerId)){settled=true;resolve(Object.freeze({peerId,response}));}
+        else {errors.push({peerId,reason:valid?'not-admitted':'invalid-response'});if(--pending===0)fail();}
       }).catch(error=>{
         if(settled)return;errors.push({peerId,reason:error?.code??error?.name??'request-failed'});
-        if(--pending===0&&!settled){settled=true;reject(Object.assign(new Error('No peer returned a valid response'),{code:'ZION_NO_VALID_RACE_RESPONSE',errors}));}
+        if(--pending===0)fail();
       });
     }
   });

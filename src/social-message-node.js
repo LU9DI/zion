@@ -70,10 +70,10 @@ function boundedIntegerParam(params, name, fallback, min, max) {
 export class SocialMessageNode {
   constructor(options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
-      Reflect.ownKeys(options).some(k => !['inbox','filePath','bearerToken','host','port','allowRemoteBinding','authorizeSender','authorizeRecipient','verifyEnvelope','verifyAcknowledgement','identityDirectory','authorizeInboxAccess','sessionAuthority','maxRequestsPerMinute','dualSignaturePolicy'].includes(k))) throw new TypeError('Unknown social message node option');
+      Reflect.ownKeys(options).some(k => !['inbox','filePath','bearerToken','host','port','allowRemoteBinding','authorizeSender','authorizeRecipient','verifyEnvelope','verifyAcknowledgement','identityDirectory','authorizeInboxAccess','sessionAuthority','maxRequestsPerMinute','dualSignaturePolicy','revokedIdentityIds'].includes(k))) throw new TypeError('Unknown social message node option');
     const { inbox, filePath, bearerToken, host = '127.0.0.1', port = 0, allowRemoteBinding = false,
     authorizeSender = async () => false, authorizeRecipient = async () => false,
-    verifyEnvelope = verifySocialEnvelopeSignature, verifyAcknowledgement, identityDirectory = null, authorizeInboxAccess = async () => false, sessionAuthority = null, maxRequestsPerMinute = 120, dualSignaturePolicy = 'off' } = options;
+    verifyEnvelope = verifySocialEnvelopeSignature, verifyAcknowledgement, identityDirectory = null, authorizeInboxAccess = async () => false, sessionAuthority = null, maxRequestsPerMinute = 120, dualSignaturePolicy = 'off', revokedIdentityIds = null } = options;
     if (!inbox && !filePath) throw new TypeError('inbox or filePath is required');
     if (typeof bearerToken !== 'string' || Buffer.byteLength(bearerToken) < 32 || Buffer.byteLength(bearerToken) > 4096) throw new TypeError('bearerToken must contain 32-4096 bytes');
     if (typeof authorizeSender !== 'function' || typeof authorizeRecipient !== 'function' || typeof verifyEnvelope !== 'function' || typeof authorizeInboxAccess !== 'function' || (verifyAcknowledgement !== undefined && typeof verifyAcknowledgement !== 'function')) throw new TypeError('authorization and verification callbacks are required');
@@ -93,6 +93,18 @@ export class SocialMessageNode {
       if (inbox?.dualEnvelopePolicy === 'forbid') throw new TypeError('dualSignaturePolicy directory conflicts with a forbid dualEnvelopePolicy inbox');
     }
     this.dualSignaturePolicy = dualSignaturePolicy;
+    // Optional identity tombstones (array snapshot or live Set,
+    // docs/social-node-revocation-recheck.md): win over authorizers,
+    // session and directory admission on send/list/ack.
+    if (revokedIdentityIds !== null) {
+      const ids = revokedIdentityIds instanceof Set ? [...revokedIdentityIds] : revokedIdentityIds;
+      if (!Array.isArray(ids) || ids.length > 4096 ||
+          ids.some(id => typeof id !== 'string' || id.length > 256)) {
+        throw new TypeError('revokedIdentityIds must be an array/Set of at most 4096 bounded strings');
+      }
+    }
+    this.revokedIdentityIds = revokedIdentityIds instanceof Set ? revokedIdentityIds
+      : revokedIdentityIds === null ? null : new Set(revokedIdentityIds);
     // Plain HTTP: bearer/session tokens are only safe on loopback or behind a
     // trusted TLS ingress the operator explicitly opts into, mirroring the
     // inactivity HTTP APIs. Silently accepting 0.0.0.0 exposed tokens in clear.
@@ -141,6 +153,8 @@ export class SocialMessageNode {
     this.server.requestTimeout = 15_000;
     this.server.maxHeadersCount = 50;
   }
+
+  #revoked(id) { return this.revokedIdentityIds?.has(id) === true; }
 
   #rateLimited(req) {
     const ip = req.socket.remoteAddress ?? 'unknown';
@@ -235,17 +249,19 @@ export class SocialMessageNode {
 
       if (req.method === 'POST' && url.pathname === '/api/v1/messages') {
         const envelope = await readJson(req);
+        if (this.#revoked(envelope?.senderId)) return send(res, 403, { error: 'sender_forbidden' });
+        if (this.#revoked(envelope?.recipientId)) return send(res, 403, { error: 'recipient_forbidden' });
         const senderProfile = this.identityDirectory ? await this.identityDirectory.getById(envelope?.senderId) : null;
-        const senderAllowed = this.sessionAuthority
-          ? Boolean(session.identityId === envelope?.senderId && senderProfile && senderProfile.signingPublicKeyPem === envelope?.senderSigningPublicKeyPem)
+        const checkSender = async profile => this.sessionAuthority
+          ? Boolean(session.identityId === envelope?.senderId && profile && profile.signingPublicKeyPem === envelope?.senderSigningPublicKeyPem)
           : this.identityDirectory
-            ? Boolean(senderProfile && senderProfile.signingPublicKeyPem === envelope?.senderSigningPublicKeyPem)
-            : await this.authorizeSender({ senderId: envelope?.senderId, token, envelope });
-        if (!senderAllowed) return send(res, 403, { error: 'sender_forbidden' });
-        const recipientAllowed = this.identityDirectory
+            ? Boolean(profile && profile.signingPublicKeyPem === envelope?.senderSigningPublicKeyPem)
+            : Boolean(await this.authorizeSender({ senderId: envelope?.senderId, token, envelope }));
+        const checkRecipient = async () => this.identityDirectory
           ? Boolean(await this.identityDirectory.getById(envelope?.recipientId))
-          : await this.authorizeRecipient({ recipientId: envelope?.recipientId, token, envelope });
-        if (!recipientAllowed) return send(res, 403, { error: 'recipient_forbidden' });
+          : Boolean(await this.authorizeRecipient({ recipientId: envelope?.recipientId, token, envelope }));
+        if (!await checkSender(senderProfile)) return send(res, 403, { error: 'sender_forbidden' });
+        if (!await checkRecipient()) return send(res, 403, { error: 'recipient_forbidden' });
         const envelopeVerified = this.dualSignaturePolicy === 'directory'
           ? Boolean(senderProfile && (senderProfile.version === 2
             ? envelope?.senderMlDsaPublicKeyPem === senderProfile.mlDsaPublicKeyPem &&
@@ -257,8 +273,17 @@ export class SocialMessageNode {
             : verifySocialEnvelopeSignature(envelope, {
                 trustedSenderSigningPublicKeyPem: senderProfile.signingPublicKeyPem,
                 allowDualSignature: false })))
-          : this.verifyEnvelope(envelope);
+          : await this.verifyEnvelope(envelope);
         if (!envelopeVerified) return send(res, 400, { error: 'invalid_signature' });
+        // Revocation re-check: withdrawal/tombstone/directory deletion
+        // landing during the awaits above must not deliver. Fail closed.
+        try {
+          if (this.#revoked(envelope?.senderId)) return send(res, 403, { error: 'sender_forbidden' });
+          if (this.#revoked(envelope?.recipientId)) return send(res, 403, { error: 'recipient_forbidden' });
+          const freshProfile = this.identityDirectory ? await this.identityDirectory.getById(envelope?.senderId) : null;
+          if (!await checkSender(freshProfile)) return send(res, 403, { error: 'sender_forbidden' });
+          if (!await checkRecipient()) return send(res, 403, { error: 'recipient_forbidden' });
+        } catch { return send(res, 403, { error: 'sender_forbidden' }); }
         const result = await this.inbox.enqueue(envelope);
         return send(res, result.duplicate ? 200 : 202, result);
       }
@@ -270,23 +295,31 @@ export class SocialMessageNode {
         const limit = boundedIntegerParam(params, 'limit', 100, 1, 500);
         const after = boundedIntegerParam(params, 'after', 0, 0, Number.MAX_SAFE_INTEGER);
         if (limit === null || after === null) return send(res, 400, { error: 'invalid_query' });
-        const recipientAllowed = recipientId && (this.sessionAuthority
+        if (this.#revoked(recipientId)) return send(res, 403, { error: 'recipient_forbidden' });
+        const checkInboxAccess = async () => Boolean(recipientId && (this.sessionAuthority
           ? session.identityId === recipientId
           : this.identityDirectory
             ? Boolean(await this.identityDirectory.getById(recipientId)) && await this.authorizeInboxAccess({ recipientId, token, request: req })
-            : await this.authorizeRecipient({ recipientId, token }));
-        if (!recipientAllowed) return send(res, 403, { error: 'recipient_forbidden' });
+            : await this.authorizeRecipient({ recipientId, token })));
+        if (!await checkInboxAccess()) return send(res, 403, { error: 'recipient_forbidden' });
+        try {
+          if (this.#revoked(recipientId) || !await checkInboxAccess()) return send(res, 403, { error: 'recipient_forbidden' });
+        } catch { return send(res, 403, { error: 'recipient_forbidden' }); }
         return send(res, 200, { messages: await this.inbox.list(recipientId, { limit, after }) });
       }
       if (req.method === 'POST' && url.pathname === '/api/v1/inbox/ack') {
         const body = await readJson(req);
-        const recipientAllowed = body?.recipientId && (this.sessionAuthority
+        if (this.#revoked(body?.recipientId)) return send(res, 403, { error: 'recipient_forbidden' });
+        const checkAckAccess = async () => Boolean(body?.recipientId && (this.sessionAuthority
           ? session.identityId === body.recipientId && Boolean(await this.identityDirectory.getById(body.recipientId))
           : this.identityDirectory
             ? Boolean(await this.identityDirectory.getById(body.recipientId))
-            : await this.authorizeRecipient({ recipientId: body.recipientId, token }));
-        if (!recipientAllowed) return send(res, 403, { error: 'recipient_forbidden' });
+            : await this.authorizeRecipient({ recipientId: body.recipientId, token })));
+        if (!await checkAckAccess()) return send(res, 403, { error: 'recipient_forbidden' });
         if (!await this.verifyAcknowledgement(body)) return send(res, 400, { error: 'invalid_recipient_acknowledgement' });
+        try {
+          if (this.#revoked(body?.recipientId) || !await checkAckAccess()) return send(res, 403, { error: 'recipient_forbidden' });
+        } catch { return send(res, 403, { error: 'recipient_forbidden' }); }
         return send(res, 200, await this.inbox.acknowledge(body.recipientId, body.queueIds));
       }
       if (!['GET', 'POST', 'HEAD'].includes(req.method)) return send(res, 405, { error: 'method_not_allowed' });

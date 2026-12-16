@@ -9,7 +9,7 @@
 import { randomBytes } from 'node:crypto';
 import { PeerTransport } from './peer-transport.js';
 import { createRelayEndpoint } from './peer-relay.js';
-import { createRelayHealth, relayFailover, selectRelays }
+import { checkRevoked, createRelayHealth, relayFailover, selectRelays }
   from './relay-selection.js';
 import { verifyBootstrapManifestWithLifecycle }
   from './bootstrap-key-lifecycle.js';
@@ -214,9 +214,24 @@ export function createBootstrapNode(options = {}) {
               { ok: false, reason: 'identity-mismatch' });
             return;
           }
-          const r = handlePeerDiscoveryFrame(book, payload, { introducedBy: nodeId });
+          // Join admission re-check (docs/join-authorizer.md): a seed
+          // withdrawn/revoked during the exchange books nothing it
+          // offered; learned peers the per-call authorizer refuses
+          // are filtered before booking (offered = full offer).
+          if (p.admit && !p.admit(nodeId)) {
+            settle(pendingExchange, payload.requestId,
+              { ok: false, reason: 'not-admitted' });
+            return;
+          }
+          const offered = Array.isArray(payload.announcements)
+            ? payload.announcements.length : 0;
+          const frame = p.admit && Array.isArray(payload.announcements)
+            ? { ...payload, announcements: payload.announcements.filter(a =>
+                /^[a-f0-9]{64}$/.test(a?.nodeId ?? '') && p.admit(a.nodeId)) }
+            : payload;
+          const r = handlePeerDiscoveryFrame(book, frame, { introducedBy: nodeId });
           settle(pendingExchange, payload.requestId,
-            { ok: r.ok, accepted: r.accepted ?? 0, offered: r.offered ?? 0,
+            { ok: r.ok, accepted: r.accepted ?? 0, offered,
               ...(r.ok ? {} : { reason: r.reason }) });
           return;
         }
@@ -258,6 +273,15 @@ export function createBootstrapNode(options = {}) {
               { ok: false, reason: 'identity-mismatch' });
             return;
           }
+          // Relay discovery re-check (docs/relay-discovery-recheck.md):
+          // an introducer withdrawn/revoked during the exchange books
+          // no relays it offered; each relay still passes RelayBook's
+          // authorizeRelay/tombstone gate inside add().
+          if (p.admit && !p.admit(nodeId)) {
+            settle(pendingRelayDiscovery, payload.requestId,
+              { ok: false, reason: 'not-admitted' });
+            return;
+          }
           const r = handleRelayDiscoveryFrame(relayBook, payload,
             { introducedBy: nodeId });
           settle(pendingRelayDiscovery, payload.requestId,
@@ -270,13 +294,14 @@ export function createBootstrapNode(options = {}) {
       }
     } });
 
-  const awaitReply = (map, key, expectedNodeId, socket, timeoutMs) =>
+  const awaitReply = (map, key, expectedNodeId, socket, timeoutMs,
+      admit = null) =>
     new Promise(resolve => {
       const timer = setTimeout(() => {
         map.delete(key); resolve({ ok: false, reason: 'timeout' });
       }, timeoutMs);
       timer.unref?.();
-      map.set(key, { resolve, expectedNodeId, socket, timer });
+      map.set(key, { resolve, expectedNodeId, socket, timer, admit });
     });
 
   // Serve one NAT probe: report the endpoint this socket actually came
@@ -338,6 +363,21 @@ export function createBootstrapNode(options = {}) {
     } catch { socket.destroy(); }
   }
 
+  // Peer admission re-check before any dial (docs/peer-dial-authorizer.md):
+  // undefined = book's authorizePeer, function = per-call replacement,
+  // explicit null = disabled for this call (relay registration path,
+  // gated by authorizeRelay instead). Exact true admits, else closed.
+  const peerAdmitted = (authorizePeer, nodeId) => {
+    if (authorizePeer === undefined) return book.admits(nodeId);
+    if (authorizePeer === null) return true; // relay path, own gate
+    if (typeof authorizePeer !== 'function') {
+      throw new TypeError('authorizePeer must be a function');
+    }
+    // Operator tombstone wins over a per-call authorizer.
+    if (book.isRevoked(nodeId)) return false;
+    try { return authorizePeer(nodeId) === true; } catch { return false; }
+  };
+
   /**
    * Probe NAT reachability via 1..8 operator bootstrap announcements:
    * each is signature-checked before dialing and must answer as its
@@ -348,8 +388,18 @@ export function createBootstrapNode(options = {}) {
    * exceed the server's dial-back timeout when wantDialback is set.
    */
   async function probeNat(bootstrapAnnouncements,
-      { listenPort = null, wantDialback = false, timeoutMs = 5_000 } = {}) {
+      { listenPort = null, wantDialback = false, timeoutMs = 5_000,
+        authorizePeer } = {}) {
     checkTimeout(timeoutMs, 'timeoutMs');
+    if (authorizePeer !== undefined && authorizePeer !== null &&
+        typeof authorizePeer !== 'function') {
+      throw new TypeError('authorizePeer must be a function');
+    }
+    // Admission re-check (docs/probenat-authorizer.md): same per-call
+    // forms as dialPeer, but no second gate exists here, so an
+    // operator tombstone wins over every form, including null.
+    const probeAdmitted = nodeId =>
+      !book.isRevoked(nodeId) && peerAdmitted(authorizePeer, nodeId);
     if (!Array.isArray(bootstrapAnnouncements) ||
         bootstrapAnnouncements.length < 1 ||
         bootstrapAnnouncements.length > MAX_BOOTSTRAP) {
@@ -371,6 +421,11 @@ export function createBootstrapNode(options = {}) {
           reason: v.reason }));
         continue;
       }
+      if (!probeAdmitted(ann.nodeId)) {
+        failures.push(Object.freeze({ nodeId: ann.nodeId,
+          reason: 'not-admitted' }));
+        continue;
+      }
       let socket;
       try {
         socket = await transport.connect(ann.host, ann.port);
@@ -380,7 +435,12 @@ export function createBootstrapNode(options = {}) {
         transport.send(socket, { type: 'NAT_PROBE_REQUEST', requestId,
           listenPort, wantDialback });
         const reply = await replyPromise;
-        if (reply.ok) {
+        if (reply.ok && !probeAdmitted(ann.nodeId)) {
+          // Revoked/withdrawn in flight: the observation (and any
+          // dial-back proof sourced from this bootstrap) is discarded.
+          failures.push(Object.freeze({ nodeId: ann.nodeId,
+            reason: 'not-admitted' }));
+        } else if (reply.ok) {
           observations.push(Object.freeze({ bootstrapNodeId: ann.nodeId,
             observedHost: reply.observedHost,
             observedPort: reply.observedPort, dialback: reply.dialback,
@@ -466,11 +526,20 @@ export function createBootstrapNode(options = {}) {
    * with source 'bootstrap' (cap-exempt, still signature/expiry/address
    * checked); learned peers enter as 'pex' under the Sybil caps.
    * The bootstrap socket is closed after the exchange.
+   * authorizePeer (docs/join-authorizer.md): per-call admission for
+   * seeds and learned peers, same forms as probeNat, tombstone wins
+   * over every form; the book's authorizer remains a booking floor.
    */
   async function join(bootstrapAnnouncements,
       { want = 16, timeoutMs = 5_000, discoverRelays = relayBook !== null,
-        relayWant = 8, relayTimeoutMs = 1_000 } = {}) {
+        relayWant = 8, relayTimeoutMs = 1_000, authorizePeer } = {}) {
     checkTimeout(timeoutMs, 'timeoutMs');
+    if (authorizePeer !== undefined && authorizePeer !== null &&
+        typeof authorizePeer !== 'function') {
+      throw new TypeError('authorizePeer must be a function');
+    }
+    const joinAdmitted = nodeId =>
+      !book.isRevoked(nodeId) && peerAdmitted(authorizePeer, nodeId);
     if (typeof discoverRelays !== 'boolean' ||
         (discoverRelays && !relayBook)) {
       throw new TypeError('discoverRelays requires relayDiscoveryOptions');
@@ -483,6 +552,12 @@ export function createBootstrapNode(options = {}) {
     }
     const failures = [];
     for (const ann of bootstrapAnnouncements) {
+      if (/^[a-f0-9]{64}$/.test(ann?.nodeId ?? '') &&
+          !joinAdmitted(ann.nodeId)) {
+        failures.push(Object.freeze({ nodeId: ann.nodeId,
+          reason: 'not-admitted' }));
+        continue; // never seeded, never dialed
+      }
       const seeded = book.add(ann, { source: 'bootstrap' });
       if (!seeded.accepted && seeded.reason !== 'duplicate') {
         failures.push(Object.freeze({ nodeId: ann?.nodeId ?? null, reason: seeded.reason }));
@@ -491,6 +566,12 @@ export function createBootstrapNode(options = {}) {
       let socket;
       try {
         socket = await transport.connect(ann.host, ann.port);
+        if (!joinAdmitted(ann.nodeId)) {
+          // Withdrawn during dial: no self-announcement, no exchange.
+          failures.push(Object.freeze({ nodeId: ann.nodeId,
+            reason: 'not-admitted' }));
+          continue;
+        }
         if (currentSelfAnnouncement &&
             verifyPeerAnnouncement(currentSelfAnnouncement,
               { allowPrivateAddresses: book.allowPrivateAddresses }).ok) {
@@ -501,17 +582,19 @@ export function createBootstrapNode(options = {}) {
         if (selfRelayAnn) sendRelayAnnouncement(transport, socket, selfRelayAnn);
         const requestId = sendPeerExchangeRequest(transport, socket, { want });
         const reply = await awaitReply(pendingExchange, requestId,
-          ann.nodeId, socket, timeoutMs);
+          ann.nodeId, socket, timeoutMs, joinAdmitted);
         if (reply.ok) {
           // Relay discovery rides the same verified bootstrap socket;
           // failure (incl. a bootstrap without it) never fails the join.
           let relaysLearned = 0; let relaysOffered = 0; let relayReason = null;
-          if (discoverRelays) {
+          if (discoverRelays && !joinAdmitted(ann.nodeId)) {
+            relayReason = 'not-admitted'; // no new trust post-withdrawal
+          } else if (discoverRelays) {
             try {
               const rid = sendRelayDiscoveryRequest(transport, socket,
                 { want: relayWant });
               const rr = await awaitReply(pendingRelayDiscovery, rid,
-                ann.nodeId, socket, relayTimeoutMs);
+                ann.nodeId, socket, relayTimeoutMs, joinAdmitted);
               relaysLearned = rr.accepted ?? 0;
               relaysOffered = rr.offered ?? 0;
               if (!rr.ok) relayReason = rr.reason;
@@ -544,21 +627,6 @@ export function createBootstrapNode(options = {}) {
    * NAT that cannot be dialed directly is 'unreachable-relay-required',
    * never silently reachable.
    */
-  // Peer admission re-check before any dial (docs/peer-dial-authorizer.md):
-  // undefined = book's authorizePeer, function = per-call replacement,
-  // explicit null = disabled for this call (relay registration path,
-  // gated by authorizeRelay instead). Exact true admits, else closed.
-  const peerAdmitted = (authorizePeer, nodeId) => {
-    if (authorizePeer === undefined) return book.admits(nodeId);
-    if (authorizePeer === null) return true; // relay path, own gate
-    if (typeof authorizePeer !== 'function') {
-      throw new TypeError('authorizePeer must be a function');
-    }
-    // Operator tombstone wins over a per-call authorizer.
-    if (book.isRevoked(nodeId)) return false;
-    try { return authorizePeer(nodeId) === true; } catch { return false; }
-  };
-
   async function dialPeer(announcement,
       { timeoutMs = 5_000, authorizePeer } = {}) {
     checkTimeout(timeoutMs, 'timeoutMs');
@@ -582,6 +650,11 @@ export function createBootstrapNode(options = {}) {
       transport.send(socket, { type: 'PING', nonce });
       const reply = await replyPromise;
       if (!reply.ok) throw Object.assign(new Error(reply.reason), { reason: reply.reason });
+      // Admission withdrawn during verification discards the dial
+      // (docs/peer-channel-revocation.md); catch destroys the socket.
+      if (!peerAdmitted(authorizePeer, announcement.nodeId)) {
+        throw Object.assign(new Error('not-admitted'), { reason: 'not-admitted' });
+      }
       return Object.freeze({ ok: true, socket, reason: 'verified',
         reachability: 'direct' });
     } catch (error) {
@@ -647,15 +720,15 @@ export function createBootstrapNode(options = {}) {
   async function registerWithRelayPool(candidates, options = {}) {
     if (!relay) throw new TypeError('relayOptions are required to use a relay');
     const { timeoutMs = 5_000, keepalive, maxAttempts, authorizeRelay,
-      ...selectionOptions } = options;
+      revokedNodeIds, ...selectionOptions } = options;
     const selection = selectRelays(candidates, {
       selfNodeId: identity.nodeId, health: relayHealth,
       allowPrivateAddresses: book.allowPrivateAddresses,
-      authorizeRelay, ...selectionOptions });
+      authorizeRelay, revokedNodeIds, ...selectionOptions });
     return relayFailover(selection, { health: relayHealth, maxAttempts,
-      authorizeRelay,
-      attempt: ({ announcement }) =>
-        registerWithRelay(announcement, { timeoutMs, keepalive }) });
+      authorizeRelay, revokedNodeIds,
+      attempt: ({ announcement }) => registerWithRelay(announcement,
+        { timeoutMs, keepalive, authorizeRelay, revokedNodeIds }) });
   }
 
   /**
@@ -672,6 +745,12 @@ export function createBootstrapNode(options = {}) {
 
   async function registerWithRelay(announcement, options = {}) {
     if (!relay) throw new TypeError('relayOptions are required to use a relay');
+    // Tombstone wins pre-dial over absent/admitting authorizeRelay
+    // (docs/relay-tombstone-register-failover.md); malformed throws.
+    if (checkRevoked(options.revokedNodeIds)?.has(announcement?.nodeId)) {
+      return Object.freeze({ ok: false, reason: 'not-admitted',
+        reachability: classifyReachability(announcement) });
+    }
     // Optional authorizeRelay gate before any dial (exact-true,
     // fail-closed; docs/relay-selection-authorizer.md).
     if (options.authorizeRelay !== undefined &&
@@ -707,6 +786,10 @@ export function createBootstrapNode(options = {}) {
       return Object.freeze({ ok: true, via: 'direct',
         reachability: 'direct', socket: dialed.socket,
         send: async payload => {
+          // Re-check per payload: revocation after open stops delivery.
+          if (!peerAdmitted(authorizePeer, announcement.nodeId)) {
+            return Object.freeze({ ok: false, reason: 'not-admitted' });
+          }
           try { transport.send(dialed.socket, payload); return Object.freeze({ ok: true }); }
           catch (error) { return Object.freeze({ ok: false,
             reason: error?.message ?? 'send-failed' }); }
@@ -716,8 +799,9 @@ export function createBootstrapNode(options = {}) {
     if (relaySession?.ok && dialed.reason !== 'not-admitted') {
       return Object.freeze({ ok: true, via: 'relay',
         reachability: 'relay', socket: null, directReason: dialed.reason,
-        send: payload => relaySession.send(announcement.nodeId, payload,
-          { timeoutMs }),
+        send: async payload => peerAdmitted(authorizePeer, announcement.nodeId)
+          ? relaySession.send(announcement.nodeId, payload, { timeoutMs })
+          : Object.freeze({ ok: false, reason: 'not-admitted' }),
         close: () => {} });
     }
     return Object.freeze({ ok: false, via: null, socket: null,

@@ -87,13 +87,17 @@ test('relay admission: revocation and refused renewal drop live registration', a
     { ok: false, reason: 'sender-not-registered' });
   assert.equal((await attempt(idB)).sess.reason, 'not-admitted');
 
-  // Refused renewal drops the existing registration too.
+  // Tombstone wins even once the authorizer admits again
+  // (docs/relay-tombstone-register-failover.md).
   admitted.add(idB.nodeId);
-  const b2 = await attempt(idB);
-  assert.equal(b2.sess.ok, true);
-  admitted.delete(idB.nodeId);
   assert.equal((await attempt(idB)).sess.reason, 'not-admitted');
-  assert.deepEqual(await plain(a.sess, idB.nodeId),
+
+  // Refused renewal drops the existing registration too.
+  const idC = createNodeIdentity(); admitted.add(idC.nodeId);
+  assert.equal((await attempt(idC)).sess.ok, true);
+  admitted.delete(idC.nodeId);
+  assert.equal((await attempt(idC)).sess.reason, 'not-admitted');
+  assert.deepEqual(await plain(a.sess, idC.nodeId),
     { ok: false, reason: 'not-registered' });
   // A itself is unaffected throughout.
   assert.equal(relay.relayStats().registrations, 1);

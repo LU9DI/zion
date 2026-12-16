@@ -24,6 +24,17 @@ const admitted = (authorizeRelay, nodeId) => {
   if (!authorizeRelay) return true;
   try { return authorizeRelay(nodeId) === true; } catch { return false; }
 };
+// Optional revokedNodeIds tombstones (array snapshot or live Set,
+// docs/relay-tombstone-register-failover.md): win over authorizeRelay.
+export const checkRevoked = v => {
+  if (v === null || v === undefined) return null;
+  const ids = v instanceof Set ? [...v] : v;
+  if (!Array.isArray(ids) || ids.length > 4096 ||
+      ids.some(id => typeof id !== 'string' || id.length > 128)) {
+    throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 bounded strings');
+  }
+  return v instanceof Set ? v : new Set(ids);
+};
 const checkAuthorizer = v => {
   if (v !== null && v !== undefined && typeof v !== 'function') {
     throw new TypeError('authorizeRelay must be a function');
@@ -110,7 +121,7 @@ export function createRelayHealth(options = {}) {
 export function selectRelays(candidates, options = {}) {
   const known = ['selfNodeId', 'health', 'now', 'allowPrivateAddresses',
     'limit', 'maxPerSubnet', 'maxPerIntroducer', 'minDistinctSubnets', 'seed',
-    'authorizeRelay'];
+    'authorizeRelay', 'revokedNodeIds'];
   if (!Array.isArray(candidates) || candidates.length > 4096 ||
       !options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) {
@@ -130,6 +141,7 @@ export function selectRelays(candidates, options = {}) {
   const minDistinctSubnets = boundedInt(options.minDistinctSubnets ?? 2,
     'minDistinctSubnets', 1, 64);
   const authorizeRelay = checkAuthorizer(options.authorizeRelay);
+  const revoked = checkRevoked(options.revokedNodeIds);
   const seed = options.seed ?? randomBytes(16).toString('hex');
   if (typeof seed !== 'string' || seed.length < 8 || seed.length > 256) {
     throw new TypeError('Invalid relay selection seed');
@@ -148,7 +160,7 @@ export function selectRelays(candidates, options = {}) {
     }
     if (nodeId === selfNodeId) { rejected.push({ nodeId, reason: 'self' }); continue; }
     // Before expiry/host/cap accounting: not-admitted consumes no slot.
-    if (!admitted(authorizeRelay, nodeId)) {
+    if (revoked?.has(nodeId) || !admitted(authorizeRelay, nodeId)) {
       rejected.push({ nodeId, reason: 'not-admitted' }); continue;
     }
     if (ann.expiresAt <= now) { rejected.push({ nodeId, reason: 'expired' }); continue; }
@@ -219,8 +231,9 @@ export function selectRelays(candidates, options = {}) {
  */
 export async function relayFailover(selection, { attempt, health = null,
     maxAttempts, authorizeRelay: authorizeOption = null,
-    now = () => Date.now() } = {}) {
+    revokedNodeIds = null, now = () => Date.now() } = {}) {
   const authorizeRelay = checkAuthorizer(authorizeOption);
+  const revoked = checkRevoked(revokedNodeIds);
   if (!selection || !Array.isArray(selection.selected) ||
       typeof attempt !== 'function' || typeof now !== 'function' ||
       (health !== null && typeof health?.record !== 'function')) {
@@ -231,8 +244,9 @@ export async function relayFailover(selection, { attempt, health = null,
   const attempts = [];
   for (const candidate of selection.selected.slice(0, cap)) {
     const nodeId = candidate.announcement.nodeId;
-    // Re-check at attempt time: revocation after selection stops the dial.
-    if (!admitted(authorizeRelay, nodeId)) {
+    // Re-check at attempt time: revocation/tombstone after selection
+    // (incl. landing in a live Set during a prior attempt) stops the dial.
+    if (revoked?.has(nodeId) || !admitted(authorizeRelay, nodeId)) {
       attempts.push(Object.freeze({ nodeId, ok: false, reason: 'not-admitted' }));
       continue;
     }
@@ -241,6 +255,8 @@ export async function relayFailover(selection, { attempt, health = null,
     try { result = await attempt(candidate); }
     catch (error) { result = { ok: false, reason: error?.message ?? 'attempt-failed' }; }
     const latencyMs = Number.isSafeInteger(started) ? now() - started : undefined;
+    // Tombstone landing during the attempt discards its win.
+    if (revoked?.has(nodeId)) result = { ok: false, reason: 'not-admitted' };
     health?.record(nodeId, { ok: result?.ok === true, latencyMs });
     attempts.push(Object.freeze({ nodeId, ok: result?.ok === true,
       ...(result?.ok === true ? {} : { reason: result?.reason ?? 'refused' }) }));

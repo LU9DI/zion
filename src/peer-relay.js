@@ -250,10 +250,13 @@ function openRelayPayload(identity, keypair, verified) {
  * id => admissionController.isAdmitted(id); admission is re-checked
  * on every send/key-query, so revoking a subject stops its live
  * registration at once. Absent = previous behavior.
- * revokeRegistration(nodeId) drops a live registration immediately
- * and wins over a pending authorizer decision. See
- * docs/relay-registration-admission.md and
- * docs/relay-admission-recheck.md.
+ * revokeRegistration(nodeId) drops a live registration immediately,
+ * wins over a pending authorizer decision, and tombstones the
+ * identity: re-registration is refused 'not-admitted' even with no
+ * authorizer or one returning true again. See
+ * docs/relay-registration-admission.md,
+ * docs/relay-admission-recheck.md and
+ * docs/relay-tombstone-register-failover.md.
  */
 export function createRelayEndpoint(options = {}) {
   const known = ['identity', 'sendFrame', 'serve', 'onRelayMessage',
@@ -324,6 +327,7 @@ export function createRelayEndpoint(options = {}) {
   // authorizer decision for that nodeId is pending must win over a
   // late `true`. Operator-driven only, so growth is operator-bounded.
   const revocationEpoch = new Map(); // nodeId -> count
+  const tombstones = new Set(); // revokeRegistration, operator-bounded
   const admittedNow = async nodeId => {
     try { return await authorizeRegistration(nodeId) === true; }
     catch { return false; }
@@ -374,6 +378,12 @@ export function createRelayEndpoint(options = {}) {
     };
     if (!REQUEST_ID.test(payload.requestId ?? '')) return;
     if (nodeId === identity.nodeId) { stats.refused++; return reply(false, { reason: 'self-registration' }); }
+    if (tombstones.has(nodeId)) {
+      // Tombstone wins over absent/admitting authorizer, pre-slot/budget.
+      registry.delete(nodeId);
+      stats.refused++; stats.notAdmitted++;
+      return reply(false, { reason: 'not-admitted' });
+    }
     if (authorizeRegistration) {
       const epoch = revocationEpoch.get(nodeId) ?? 0;
       const admitted = await admittedNow(nodeId) &&
@@ -434,6 +444,11 @@ export function createRelayEndpoint(options = {}) {
     }
     let dest = live(payload.toNodeId);
     if (!dest) return refuse('not-registered');
+    if (tombstones.has(nodeId) || tombstones.has(payload.toNodeId)) {
+      registry.delete(nodeId); registry.delete(payload.toNodeId);
+      stats.notAdmitted++;
+      return refuse(tombstones.has(nodeId) ? 'not-admitted' : 'not-registered');
+    }
     if (authorizeRegistration) {
       // Admission is re-checked per send, not only at registration:
       // revoking a subject in the authorizer stops its live
@@ -456,6 +471,12 @@ export function createRelayEndpoint(options = {}) {
       }
       dest = live(payload.toNodeId);
       if (!dest) return refuse('not-registered');
+    }
+    // A tombstone landing during the authorizer awaits also wins.
+    if (tombstones.has(nodeId) || tombstones.has(payload.toNodeId)) {
+      registry.delete(nodeId); registry.delete(payload.toNodeId);
+      stats.notAdmitted++;
+      return refuse(tombstones.has(nodeId) ? 'not-admitted' : 'not-registered');
     }
     const v = verifyRelayEnvelope(payload.envelope,
       { toNodeId: payload.toNodeId, maxEnvelopeBytes, now: now() });
@@ -490,7 +511,8 @@ export function createRelayEndpoint(options = {}) {
     if (!sender || sender.socket !== socket) {
       stats.refused++; return reply(false, { reason: 'sender-not-registered' });
     }
-    if (authorizeRegistration && !await admittedNow(nodeId)) {
+    if (tombstones.has(nodeId) ||
+        (authorizeRegistration && !await admittedNow(nodeId))) {
       registry.delete(nodeId);
       stats.refused++; stats.notAdmitted++;
       return reply(false, { reason: 'not-admitted' });
@@ -507,7 +529,8 @@ export function createRelayEndpoint(options = {}) {
     sender.budget.key.count++; stats.keyQueries++;
     let dest = NODE_ID.test(payload.toNodeId ?? '') ? live(payload.toNodeId) : null;
     if (!dest) return reply(false, { reason: 'not-registered' });
-    if (authorizeRegistration && !await admittedNow(payload.toNodeId)) {
+    if (tombstones.has(payload.toNodeId) ||
+        (authorizeRegistration && !await admittedNow(payload.toNodeId))) {
       // A revoked destination's key is not served and its registration
       // is dropped, same as on the send path.
       registry.delete(payload.toNodeId);
@@ -715,6 +738,7 @@ export function createRelayEndpoint(options = {}) {
   return Object.freeze({ handle, register,
     revokeRegistration: nodeId => {
       revocationEpoch.set(nodeId, (revocationEpoch.get(nodeId) ?? 0) + 1);
+      if (typeof nodeId === 'string') tombstones.add(nodeId);
       return registry.delete(nodeId);
     },
     stats: () => Object.freeze({ ...stats,
