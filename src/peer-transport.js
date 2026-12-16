@@ -65,7 +65,7 @@ export class PeerTransport {
     socketRateLimiter = new PeerRateLimiter({ capacity: 256, refillPerSecond: 200 }),
     // Global pre-verification budget caps CPU across rapid reconnects that obtain fresh socket IDs.
     globalRateLimiter = new PeerRateLimiter({ capacity: 4096, refillPerSecond: 2000, maxPeers: 1 }), transferScheduler = null,
-    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, requireTlsIdentityBinding = false, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'requireTlsIdentityBinding', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt'], 'peer transport');
+    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, requireTlsIdentityBinding = false, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null, authorizePeer = null, revokedNodeIds = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'requireTlsIdentityBinding', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt', 'authorizePeer', 'revokedNodeIds'], 'peer transport');
     if (!identity?.privateKey || typeof identity.nodeId !== 'string') throw new TypeError('A node identity is required');
     if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid bind address');
     if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 256) throw new RangeError('Invalid transport limits');
@@ -73,6 +73,21 @@ export class PeerTransport {
     if (!Number.isSafeInteger(frameAssemblyTimeoutMs) || frameAssemblyTimeoutMs < 100 || frameAssemblyTimeoutMs > 60_000) throw new RangeError('Invalid frame assembly timeout');
     if (!Number.isSafeInteger(admissionRecheckIntervalMs) || admissionRecheckIntervalMs < 0 || admissionRecheckIntervalMs > 3_600_000) throw new RangeError('Invalid admission recheck interval');
     if (typeof onMessage !== 'function') throw new TypeError('onMessage must be a function');
+    // Opt-in peer authorizer + tombstones (default off; docs/peer-transport-authorizer.md):
+    // authorizePeer(nodeId) synchronous exact-true fail-closed; revokedNodeIds
+    // (array snapshot or live Set) wins over authorizer/allowlist/controller.
+    if (authorizePeer !== null && typeof authorizePeer !== 'function') throw new TypeError('authorizePeer must be a function or null');
+    if (revokedNodeIds !== null) {
+      const ids = revokedNodeIds instanceof Set ? [...revokedNodeIds] : revokedNodeIds;
+      if (!Array.isArray(ids) || ids.length > 4096 ||
+          ids.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id))) {
+        throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 SHA-256 node IDs');
+      }
+      if (ids.includes(identity.nodeId)) throw new Error('Own node identity is revoked');
+    }
+    this.authorizePeer = authorizePeer;
+    this.revokedNodeIds = revokedNodeIds instanceof Set ? revokedNodeIds
+      : revokedNodeIds === null ? new Set() : new Set(revokedNodeIds);
     if (typeof allowHaveWant !== 'boolean' || typeof allowContentRevocation !== 'boolean' || typeof allowPeerDiscovery !== 'boolean' || typeof allowRelay !== 'boolean' || typeof allowGossip !== 'boolean' || typeof requireTlsIdentityBinding !== 'boolean') throw new TypeError('allowHaveWant/allowContentRevocation/allowPeerDiscovery/allowRelay/allowGossip/requireTlsIdentityBinding must be boolean');
     if (!['legacy', 'official'].includes(networkMode)) throw new TypeError('networkMode must be legacy or official');
     if (networkMode === 'official' && protocolGenesis === null) throw new Error('Official Zion network mode requires a reviewed protocol genesis');
@@ -279,6 +294,27 @@ export class PeerTransport {
       this.listenCompletion = null;
       settleListen();
     }
+  }
+
+  // Tombstone wins, then exact-true authorizer; neither configured = admitted.
+  #peerAdmitted(nodeId) {
+    if (this.revokedNodeIds.has(nodeId)) return false;
+    if (!this.authorizePeer) return true;
+    try { return this.authorizePeer(nodeId) === true; } catch { return false; }
+  }
+
+  /** Tombstone a peer now: live sessions destroyed, future frames/send refused. */
+  revokePeer(nodeId) {
+    if (!/^[a-f0-9]{64}$/.test(nodeId ?? '')) throw new TypeError('Invalid nodeId');
+    this.revokedNodeIds.add(nodeId);
+    this.admittedPeerIds.delete(nodeId);
+    let destroyed = 0;
+    for (const socket of [...this.connections]) {
+      const session = socket.__zionSession;
+      const peerNodeId = session?.boundNodeId ?? (this.genesis ? null : session?.peerNodeId);
+      if (peerNodeId === nodeId && !socket.destroyed) { socket.destroy(); destroyed++; }
+    }
+    return Object.freeze({ nodeId, destroyed });
   }
 
   /**
@@ -635,6 +671,7 @@ export class PeerTransport {
     const session = socket.__zionSession;
     const trustedByAllowlist = !this.trustedPeerIds || this.trustedPeerIds.has(checked.nodeId);
     if (!trustedByAllowlist && !this.admissionController) { socket.destroy(); return; }
+    if (!this.#peerAdmitted(checked.nodeId)) { socket.destroy(); return; }
     // Identity binding: the TLS principal must be bound to the same nodeId
     // that signed this frame. Without it any CA-issued certificate could
     // carry frames for any nodeId, so certificate revocation/rotation
@@ -679,6 +716,8 @@ export class PeerTransport {
         tierLimiter.refund?.(checked.nodeId);
         return;
       }
+      // Withdrawal/tombstone during awaited rate work fences every branch below.
+      if (!this.#peerAdmitted(checked.nodeId)) { socket.destroy(); return; }
       // Size comes from the canonical text verifyPeerMessage already built; no second serialisation.
       const payloadBytes = checked.payloadBytes;
       if (!Number.isSafeInteger(payloadBytes) || payloadBytes > this.maxMessageBytes || !checked.payload || typeof checked.payload !== 'object' || Array.isArray(checked.payload)) { socket.destroy(); return; }
@@ -725,6 +764,7 @@ export class PeerTransport {
             if (!admission?.ok && !admittedAfterAttempt) { socket.destroy(); return; }
             this.admittedPeerIds.add(checked.nodeId);
           }
+          if (!this.#peerAdmitted(checked.nodeId)) { socket.destroy(); return; }
           if (!acceptReplay()) { socket.destroy(); return; }
           session.boundNodeId = checked.nodeId;
           session.peerNodeId = checked.nodeId;
@@ -786,6 +826,7 @@ export class PeerTransport {
               if (!session.pendingLeaseReceipt) { socket.destroy(); return; }
             }
           }
+          if (!this.#peerAdmitted(checked.nodeId)) { socket.destroy(); return; }
           if (!acceptReplay()) { socket.destroy(); return; }
           session.boundNodeId = checked.nodeId;
           session.peerNodeId = checked.nodeId;
@@ -985,6 +1026,10 @@ export class PeerTransport {
     // session whose peer was removed from the live bootstrap allowlist
     // and is not governed by controller admission re-checks.
     const sessionPeerNodeId = socket.__zionSession?.boundNodeId ?? (this.genesis ? null : socket.__zionSession?.peerNodeId);
+    if (sessionPeerNodeId && !this.#peerAdmitted(sessionPeerNodeId)) {
+      socket.destroy();
+      throw new Error('Peer not admitted or revoked; send refused');
+    }
     if (sessionPeerNodeId && this.trustedPeerIds && !this.trustedPeerIds.has(sessionPeerNodeId) &&
         !socket.__zionSession?.admittedViaController && !this.admissionController) {
       socket.destroy();
