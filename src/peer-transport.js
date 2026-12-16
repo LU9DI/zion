@@ -471,7 +471,7 @@ export class PeerTransport {
 
   #attach(socket) {
     this.connections.add(socket);
-    const session = { id: randomBytes(16).toString('hex'), localNonce: randomBytes(32).toString('hex'), remoteNonce: null, authenticated: !this.genesis };
+    const session = { id: randomBytes(16).toString('hex'), localNonce: randomBytes(32).toString('hex'), remoteNonce: null, authenticated: !this.genesis, authWaiters: [] };
     if (this.tlsOptions) session.tlsFingerprint = peerCertificateFingerprint(socket);
     socket.__zionSession = session;
     socket.setTimeout(15_000, () => socket.destroy());
@@ -627,6 +627,33 @@ export class PeerTransport {
       this.pendingOutboundSettlements.delete(pendingSettlement);
       settlePending();
     }
+  }
+
+  /**
+   * Resolve true once this socket's genesis handshake has authenticated
+   * (immediately in legacy mode), false on close/timeout. connect()
+   * resolves at TLS/TCP ready, before the handshake ACK, and send()
+   * refuses pre-auth frames -- dialers (bootstrap join/dial/relay) must
+   * await this before their first application frame.
+   */
+  waitAuthenticated(socket, { timeoutMs = this.tlsHandshakeTimeoutMs } = {}) {
+    const session = socket?.__zionSession;
+    if (!session || socket.destroyed) return Promise.resolve(false);
+    if (session.authenticated) return Promise.resolve(true);
+    return new Promise(resolve => {
+      const timer = setTimeout(() => { cleanup(); resolve(false); }, timeoutMs);
+      timer.unref?.();
+      const wake = ok => { cleanup(); resolve(ok); };
+      const onClose = () => wake(false);
+      const cleanup = () => {
+        clearTimeout(timer);
+        socket.off('close', onClose);
+        const i = session.authWaiters.indexOf(wake);
+        if (i >= 0) session.authWaiters.splice(i, 1);
+      };
+      session.authWaiters.push(wake);
+      socket.once('close', onClose);
+    });
   }
 
   #channelBinding(socket) {
@@ -861,6 +888,7 @@ export class PeerTransport {
           session.boundNodeId = checked.nodeId;
           session.peerNodeId = checked.nodeId;
           session.authenticated = true;
+          for (const wake of session.authWaiters.splice(0)) wake(true);
           if (session.pendingLeaseReceipt) {
             const lease = session.pendingLeaseReceipt;
             session.pendingLeaseReceipt = null;

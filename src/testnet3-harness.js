@@ -1,0 +1,537 @@
+// Testnet3 harness: measurable milestone toward a public 3-host testnet
+// (docs/testnet3-harness.md). It validates the fail-closed public-network
+// profile for 3 nodes with public addresses, then runs the same 3 nodes
+// as separate local processes on loopback with the profile's forced
+// safeguards mirrored (official genesis, mTLS identity binding, signed
+// trust-manifest allowlist/revocations, subnet rate tier, relay
+// allowlist + E2E) and measures join, handshake, direct delivery, relay
+// delivery, revocation, and stranger refusal.
+//
+// The only delta from a public deployment is addressing: the profile
+// refuses loopback/private binds by design, so live sockets bind
+// 127.0.0.1 and dial loopback announcements while the signed bootstrap
+// manifest carries the public addresses. Nothing here deploys, binds a
+// public address, or defines a CA/host/operator: material is ephemeral
+// (tmp dir, deleted on exit) and keys reach children over stdin only.
+import { spawn, execFileSync } from 'node:child_process';
+import { createServer } from 'node:net';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createNodeIdentity, PeerRateLimiter } from './peer-security.js';
+import { PeerTransport } from './peer-transport.js';
+import { createPeerAnnouncement } from './peer-discovery.js';
+import { createBootstrapManifest } from './bootstrap-manifest.js';
+import { createTrustManifest } from './trust-manifest.js';
+import { calculateNetworkId } from './protocol-genesis.js';
+import { validatePublicNetworkProfile } from './public-network-profile.js';
+
+const NODE_SCRIPT = join(dirname(fileURLToPath(import.meta.url)),
+  '..', 'scripts', 'testnet3-node.mjs');
+// Distinct public /24s so the eclipse guard sees real subnet diversity.
+const PUBLIC_HOSTS = ['45.33.10.11', '91.198.5.11', '185.60.216.11'];
+const NAMES = ['node-a', 'node-b-relay', 'node-c', 'nat-d', 'nat-e'];
+
+export const testnet3Genesis = () => ({
+  schemaVersion: 1, networkName: 'Zion testnet3 local', protocolMajor: 1,
+  genesisTime: 1800000000, serialization: 'canonical-json-v1',
+  crypto: { identity: 'Ed25519', signature: 'Ed25519', hash: 'SHA-256',
+    aead: 'AES-256-GCM' },
+  contentAddress: { algorithm: 'SHA-256', encoding: 'lowercase-hex' },
+  erasureCoding: { algorithm: 'Reed-Solomon', dataShards: 10,
+    parityShards: 20 },
+  limits: { maxFrameBytes: 262144, maxMessageBytes: 262144,
+    maxTtlMs: 600000, maxHops: 16 },
+  replay: { maxClockSkewMs: 120000, nonceBytes: 32, retentionMs: 120000 },
+  rules: { gossipIsDiscoveryOnly: true,
+    localResourceLimitsAreAuthoritative: true,
+    breakingChangesRequireNewNetwork: true },
+});
+
+export function summarizeMs(values) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const at = q => sorted[Math.min(sorted.length - 1,
+    Math.floor(q * sorted.length))];
+  const round = v => Math.round(v * 100) / 100;
+  return { min: round(sorted[0]), median: round(at(0.5)),
+    p95: round(at(0.95)), max: round(sorted[sorted.length - 1]) };
+}
+
+
+// Correlated provider-failure stress (Claude rho/eclipse): 3 providers,
+// one public node each. Gaussian-copula latent factor with correlation
+// rho between providers, marginal down probability downProb per epoch.
+// Deterministic (seeded PRNG): same numbers on every run. Eclipse reads
+// off the same rig: a node's 2 bootstrap seeds sit on 2 distinct
+// providers/subnets, so compromising/failing 1 provider can never
+// eclipse it; isolation needs both seed providers down (prob. below).
+function inverseNormalCdf(p) { // Acklam approximation
+  const a = [-3.969683028665376e+01, 2.209460984245205e+02,
+    -2.759285984469534e+02, 1.383577518672690e+02,
+    -3.066479806614716e+01, 2.506628277459239e+00];
+  const b = [-5.447609879822406e+01, 1.615858368580409e+02,
+    -1.556989798598866e+02, 6.680131188771972e+01,
+    -1.328068155288572e+01];
+  const c = [-7.784894002430293e-03, -3.223964580411365e-01,
+    -2.400758277161838e+00, -2.549732539343734e+00,
+    4.374664141464968e+00, 2.938163982698783e+00];
+  const d = [7.784695709041462e-03, 3.224671290700398e-01,
+    2.445134137142996e+00, 3.754408661907416e+00];
+  const plow = 0.02425;
+  if (p < plow) {
+    const q = Math.sqrt(-2 * Math.log(p));
+    return (((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) /
+      ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1);
+  }
+  if (p > 1 - plow) return -inverseNormalCdf(1 - p);
+  const q = p - 0.5, r = q * q;
+  return (((((a[0]*r+a[1])*r+a[2])*r+a[3])*r+a[4])*r+a[5]) * q /
+    (((((b[0]*r+b[1])*r+b[2])*r+b[3])*r+b[4])*r+1);
+}
+
+export function simulateProviderCorrelation({
+  trials = 20_000, downProb = 0.1, rhos = [0, 0.3, 0.6, 0.9],
+  seed = 42 } = {}) {
+  const threshold = inverseNormalCdf(downProb);
+  const round = v => Math.round(v * 1e6) / 1e6;
+  return rhos.map(rho => {
+    let state = seed >>> 0;
+    const rand = () => { // mulberry32
+      state = (state + 0x6D2B79F5) >>> 0;
+      let t = state;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const gauss = () => Math.sqrt(-2 * Math.log(rand() || 1e-12)) *
+      Math.cos(2 * Math.PI * rand());
+    let allDown = 0, atLeast2Up = 0, seedPairDown = 0;
+    const down = [0, 0, 0], pairDown = [0, 0, 0];
+    for (let t = 0; t < trials; t++) {
+      const common = gauss();
+      const isDown = [0, 1, 2].map(() =>
+        Math.sqrt(rho) * common + Math.sqrt(1 - rho) * gauss() < threshold);
+      isDown.forEach((d, i) => { if (d) down[i]++; });
+      [[0,1],[0,2],[1,2]].forEach(([i,j], k) => {
+        if (isDown[i] && isDown[j]) pairDown[k]++;
+      });
+      if (isDown.every(Boolean)) allDown++;
+      if (isDown.filter(d => !d).length >= 2) atLeast2Up++;
+      if (isDown[1] && isDown[2]) seedPairDown++; // node-a isolated
+    }
+    const pDown = down.map(n => n / trials);
+    const empiricalRho = pairDown.map((n, k) => {
+      const [i, j] = [[0,1],[0,2],[1,2]][k];
+      return (n / trials - pDown[i] * pDown[j]) /
+        Math.sqrt(pDown[i] * (1 - pDown[i]) * pDown[j] * (1 - pDown[j]));
+    }).reduce((a, b) => a + b, 0) / 3;
+    return { rho, trials, downProb,
+      empiricalDownProb: round(pDown.reduce((a,b)=>a+b,0)/3),
+      empiricalRho: round(empiricalRho),
+      pAllProvidersDown: round(allDown / trials),
+      pAtLeast2ProvidersUp: round(atLeast2Up / trials),
+      pNodeIsolatedBothSeedsDown: round(seedPairDown / trials) };
+  });
+}
+
+function ephemeralMaterial(dir, nodeIds) {
+  const run = args => execFileSync('openssl', args,
+    { cwd: dir, stdio: 'ignore' });
+  const ec = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
+    '-nodes'];
+  run(['req', '-x509', ...ec, '-keyout', 'ca.key', '-out', 'ca.crt',
+    '-subj', '/CN=Zion Testnet3 Ephemeral CA', '-days', '2',
+    '-addext', 'basicConstraints=critical,CA:TRUE',
+    '-addext', 'keyUsage=critical,keyCertSign,cRLSign']);
+  const ca = readFileSync(join(dir, 'ca.crt'), 'utf8');
+  return nodeIds.map((nodeId, i) => {
+    run(['req', '-new', ...ec, '-keyout', `leaf${i}.key`,
+      '-out', `leaf${i}.csr`, '-subj', `/CN=${NAMES[i] ?? 'stranger'}`]);
+    writeFileSync(join(dir, `leaf${i}.ext`),
+      'basicConstraints=critical,CA:false\n' +
+      'keyUsage=critical,digitalSignature\n' +
+      'extendedKeyUsage=serverAuth,clientAuth\n' +
+      `subjectAltName=IP:127.0.0.1,DNS:localhost,URI:zion:node:${nodeId}\n`);
+    run(['x509', '-req', '-in', `leaf${i}.csr`, '-CA', 'ca.crt',
+      '-CAkey', 'ca.key', '-CAcreateserial', '-out', `leaf${i}.crt`,
+      '-days', '2', '-sha256', '-extfile', `leaf${i}.ext`]);
+    return { key: readFileSync(join(dir, `leaf${i}.key`), 'utf8'),
+      cert: readFileSync(join(dir, `leaf${i}.crt`), 'utf8'), ca };
+  });
+}
+
+class Child {
+  constructor(config) {
+    this.name = config.name;
+    this.seq = 0;
+    this.pending = new Map();
+    this.proc = spawn(process.execPath, [NODE_SCRIPT],
+      { stdio: ['pipe', 'pipe', 'pipe'] });
+    this.stderr = '';
+    this.proc.stderr.on('data', d => { this.stderr += d; });
+    this.ready = new Promise((resolve, reject) => {
+      this.resolveReady = resolve;
+      this.proc.once('exit', code => reject(new Error(
+        `${this.name} exited (${code}): ${this.stderr.slice(0, 300)}`)));
+    });
+    let buf = '';
+    this.proc.stdout.on('data', d => {
+      buf += d;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        if (msg.event === 'ready') this.resolveReady(msg);
+        else if (this.pending.has(msg.id)) {
+          this.pending.get(msg.id)(msg);
+          this.pending.delete(msg.id);
+        }
+      }
+    });
+    this.proc.stdin.write(`${JSON.stringify(config)}\n`);
+  }
+
+  command(cmd, timeoutMs = 20_000) {
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(
+        `${this.name} command ${cmd.cmd} timed out`)), timeoutMs);
+      this.pending.set(id, msg => { clearTimeout(timer); resolve(msg); });
+      this.proc.stdin.write(`${JSON.stringify({ id, ...cmd })}\n`);
+    });
+  }
+
+  kill() { try { this.proc.kill('SIGKILL'); } catch {} }
+}
+
+const waitFor = async (pred, ms = 5000, label='') => {
+  const start = Date.now();
+  while (!(await pred())) {
+    if (Date.now() - start > ms) throw new Error(`waitFor timed out: ${label}`);
+    await new Promise(r => setTimeout(r, 25));
+  }
+};
+
+export async function runTestnet3Harness({
+  handshakeRounds = 5, directMessages = 30, relayMessages = 30,
+  payloadBytes = 1024, soakEpochs = 72,
+} = {}) {
+  const startedAt = Date.now();
+  const genesis = testnet3Genesis();
+  const networkId = calculateNetworkId(genesis).slice('zion:'.length);
+  const operator = createNodeIdentity();
+  const identities = [createNodeIdentity(), createNodeIdentity(),
+    createNodeIdentity()];
+  const natIdentities = [createNodeIdentity(), createNodeIdentity()];
+  const stranger = createNodeIdentity();
+  const dir = mkdtempSync(join(tmpdir(), 'zion-testnet3-'));
+  const children = [];
+  const natChildren = [];
+  let natBlocker = null;
+  try {
+    const tls = ephemeralMaterial(dir,
+      [...identities.map(i => i.nodeId),
+       ...natIdentities.map(i => i.nodeId), stranger.nodeId]);
+    const guard = () => ({ async checkHealthy() {}, assertHealthy() {} });
+    // Per-node signed governance: each node trusts the other two; the
+    // relay registrant allowlist lives on node-b, relay use on a/c.
+    const trustFor = (i, sequence = 1, extra = {}) => createTrustManifest({
+      operatorIdentity: operator, sequence, networkId,
+      trustedPeerIds: [...identities.filter((_, j) => j !== i),
+        ...natIdentities].map(x => x.nodeId),
+      relayNodeIds: i === 1
+        ? [identities[0].nodeId, identities[2].nodeId,
+           ...natIdentities.map(x => x.nodeId)]
+        : [identities[1].nodeId],
+      revokedNodeIds: [stranger.nodeId], ...extra });
+    const bootstrapFor = i => createBootstrapManifest({
+      operatorIdentity: operator, networkId, sequence: 1,
+      announcements: identities.map((identity, j) => ({ identity, j }))
+        .filter(({ j }) => j !== i)
+        .map(({ identity, j }) => createPeerAnnouncement(
+          { identity, host: PUBLIC_HOSTS[j], port: 47471 + j })) });
+    const profileOptions = i => ({
+      identity: identities[i], host: PUBLIC_HOSTS[i], port: 47471 + i,
+      protocolGenesis: genesis, integrityGuard: guard(),
+      tlsOptions: tls[i], trustManifest: trustFor(i), trustMinSequence: 1,
+      bootstrapManifest: bootstrapFor(i),
+      pinnedOperatorNodeId: operator.nodeId, bootstrapMinSequence: 1,
+      allowRelay: true });
+    const profiles = identities.map((_, i) =>
+      validatePublicNetworkProfile(profileOptions(i)));
+    // Revocation governance proof: sequence 2 revoking node-c validates
+    // for node-a (and sequence 1 would then be a rollback).
+    const revokedTrust = trustFor(0, 2,
+      { revokedNodeIds: [stranger.nodeId, identities[2].nodeId] });
+    validatePublicNetworkProfile({ ...profileOptions(0),
+      trustManifest: revokedTrust, trustMinSequence: 2,
+      bootstrapManifest: createBootstrapManifest({
+        operatorIdentity: operator, networkId, sequence: 1,
+        announcements: [createPeerAnnouncement({ identity: identities[1],
+          host: PUBLIC_HOSTS[1], port: 47472 })] }) });
+
+    for (let i = 0; i < 3; i++) {
+      children.push(new Child({
+        name: NAMES[i],
+        identity: { nodeId: identities[i].nodeId,
+          publicKeyPem: identities[i].publicKeyPem,
+          privateKeyPem: identities[i].privateKey.export(
+            { type: 'pkcs8', format: 'pem' }).toString() },
+        genesis, tlsOptions: tls[i],
+        trustedPeerIds: profiles[i].trustedPeerIds,
+        revokedNodeIds: profiles[i].revokedNodeIds,
+        serveRelay: i === 1,
+        relayRegistrantIds: i === 1 ? profiles[i].relayNodeIds : [],
+      }));
+    }
+    for (let i = 0; i < 2; i++) {
+      natChildren.push(new Child({
+        name: NAMES[3 + i],
+        identity: { nodeId: natIdentities[i].nodeId,
+          publicKeyPem: natIdentities[i].publicKeyPem,
+          privateKeyPem: natIdentities[i].privateKey.export(
+            { type: 'pkcs8', format: 'pem' }).toString() },
+        genesis, tlsOptions: tls[3 + i],
+        trustedPeerIds: [...identities,
+          natIdentities[1 - i]].map(x => x.nodeId),
+        revokedNodeIds: [stranger.nodeId],
+        serveRelay: false, relayRegistrantIds: [],
+      }));
+    }
+    const ready = await Promise.all(children.map(c => c.ready));
+    const natReady = await Promise.all(natChildren.map(c => c.ready));
+    const announcements = identities.map((identity, i) =>
+      createPeerAnnouncement({ identity, host: '127.0.0.1',
+        port: ready[i].port }));
+    const others = i => announcements.filter((_, j) => j !== i);
+
+    const joinResults = await Promise.all(children.map((c, i) =>
+      c.command({ cmd: 'join', announcements: others(i) })));
+
+    const handshakeTimings = [];
+    let handshakeOk = 0;
+    for (let i = 0; i < 3; i++) {
+      for (let j = 0; j < 3; j++) {
+        if (i === j) continue;
+        const r = await children[i].command({ cmd: 'dial',
+          announcement: announcements[j], rounds: handshakeRounds });
+        handshakeOk += r.ok;
+        handshakeTimings.push(...r.timingsMs);
+      }
+    }
+    const handshakeAttempts = 6 * handshakeRounds;
+
+    // Direct mesh delivery: every directed pair sends directMessages.
+    let directSent = 0;
+    for (let i = 0; i < 3; i++) {
+      for (let j = 0; j < 3; j++) {
+        if (i === j) continue;
+        const r = await children[i].command({ cmd: 'direct-send',
+          announcement: announcements[j], count: directMessages,
+          payloadBytes });
+        directSent += r.sent ?? 0;
+      }
+    }
+    await waitFor(async () => {
+      const stats = await Promise.all(
+        children.map(c => c.command({ cmd: 'stats' })));
+        return stats.reduce((n, s) => n + s.direct.received, 0) ===
+        directSent;
+    }, 5000, 'direct');
+    let stats = await Promise.all(
+      children.map(c => c.command({ cmd: 'stats' })));
+    const directReceived = stats.reduce((n, s) => n + s.direct.received, 0);
+    const directLatencies = stats.flatMap(s => s.direct.latenciesMs);
+
+    // Relay: a and c register with b (allowlist + E2E), a -> c via b.
+    const registrations = await Promise.all([0, 2].map(i =>
+      children[i].command({ cmd: 'relay-register',
+        announcement: announcements[1] })));
+    const relaySend = await children[0].command({ cmd: 'relay-send',
+      toNodeId: identities[2].nodeId, count: relayMessages,
+      payloadBytes });
+    await waitFor(async () => {
+      const s = await children[2].command({ cmd: 'stats' });
+      return s.relayed.received === relayMessages;
+    }, 5000, 'relay');
+    stats = await Promise.all(children.map(c => c.command({ cmd: 'stats' })));
+    const relayStats = stats[1].relayStats;
+
+    // Stranger probe: valid CA cert bound to an untrusted+revoked
+    // identity must not be admitted by node-a.
+    const strangerTransport = new PeerTransport({
+      identity: stranger, host: '127.0.0.1', port: 0,
+      protocolGenesis: genesis, networkMode: 'official',
+      integrityGuard: guard(), tlsOptions: tls[5],
+      requireTlsIdentityBinding: true,
+      subnetRateLimiter: new PeerRateLimiter(
+        { capacity: 512, refillPerSecond: 250 }) });
+    let strangerAdmitted = 0;
+    try {
+      const socket = await strangerTransport.connect(
+        '127.0.0.1', ready[0].port);
+      strangerAdmitted =
+        await strangerTransport.waitAuthenticated(socket,
+          { timeoutMs: 1000 }) ? 1 : 0;
+      socket.destroy();
+    } catch { /* refused at TLS/handshake: also not admitted */ }
+    strangerTransport.close();
+
+    // 72h-equivalent accelerated soak: one epoch = one simulated hour
+    // with a handshake, direct delivery, and relay delivery; 72 epochs
+    // run back-to-back. This measures per-epoch success under churn of
+    // fresh sockets, not 72h of wall-clock ageing (leases/clocks real).
+    const soakStarted = Date.now();
+    let soakDialOk = 0, soakDirectSent = 0, soakRelaySent = 0;
+    for (let epoch = 0; epoch < soakEpochs; epoch++) {
+      const target = epoch % 2 === 0 ? 1 : 2;
+      const dial = await children[0].command({ cmd: 'dial',
+        announcement: announcements[target], rounds: 1 });
+      soakDialOk += dial.ok;
+      const direct = await children[0].command({ cmd: 'direct-send',
+        announcement: announcements[target], count: 2, payloadBytes });
+      soakDirectSent += direct.sent;
+      const relay = await children[0].command({ cmd: 'relay-send',
+        toNodeId: identities[2].nodeId, count: 1, payloadBytes });
+      soakRelaySent += relay.sent;
+    }
+    await waitFor(async () => {
+      const s = await Promise.all(children.map(c =>
+        c.command({ cmd: 'stats' })));
+      return s.reduce((n, x) => n + x.direct.received, 0) ===
+          directReceived + soakDirectSent &&
+        s[2].relayed.received === relayMessages + soakRelaySent;
+    }, 10_000, 'soak');
+    const soakWallMs = Date.now() - soakStarted;
+
+    // 2 NAT clients (alpha rig): outbound dial + relay registration
+    // work, inbound direct dial to the NAT-announced endpoint is
+    // blocked (gateway drops it: no port forwarding), relay D->E via
+    // node-b delivers E2E. Simulation of addressing only -- same
+    // safeguards, no real NAT/CGNAT.
+    const natJoin = await Promise.all(natChildren.map(c =>
+      c.command({ cmd: 'join', announcements: [announcements[1]] })));
+    const natOutbound = await Promise.all(natChildren.map(c =>
+      c.command({ cmd: 'dial', announcement: announcements[0],
+        rounds: 2 })));
+    natBlocker = createServer(socket => socket.destroy());
+    await new Promise(res => natBlocker.listen(0, '127.0.0.1', res));
+    const natAnnouncements = natIdentities.map(identity =>
+      createPeerAnnouncement({ identity, host: '127.0.0.1',
+        port: natBlocker.address().port }));
+    const natInbound = await children[0].command({ cmd: 'dial',
+      announcement: natAnnouncements[0], rounds: 2 });
+    const natRegistrations = await Promise.all(natChildren.map(c =>
+      c.command({ cmd: 'relay-register',
+        announcement: announcements[1] })));
+    const natRelaySend = await natChildren[0].command({
+      cmd: 'relay-send', toNodeId: natIdentities[1].nodeId,
+      count: relayMessages, payloadBytes });
+    await waitFor(async () => {
+      const s = await natChildren[1].command({ cmd: 'stats' });
+      return s.relayed.received === relayMessages;
+    }, 5000, 'nat-relay');
+    const natStats = await natChildren[1].command({ cmd: 'stats' });
+    const providerCorrelation = simulateProviderCorrelation();
+
+    // Revocation: node-a revokes node-c live; c's dials must then fail.
+    await children[0].command({ cmd: 'revoke',
+      nodeId: identities[2].nodeId });
+    await children[1].command({ cmd: 'revoke',
+      nodeId: identities[2].nodeId });
+    const postRevoke = await children[2].command({ cmd: 'dial',
+      announcement: announcements[0], rounds: 3 });
+
+    const report = {
+      milestone: 'testnet3-local-3-public+2-nat',
+      nodes: 3, natClients: 2,
+      processes: children.length + natChildren.length,
+      publicProfileValidated: profiles.length,
+      bootstrapSubnetsPerNode: profiles.map(p => p.bootstrapSubnetCount),
+      trustSequences: profiles.map(p => p.trustSequence),
+      join: { attempts: 3,
+        ok: joinResults.filter(r => r.ok).length,
+        bookSizes: joinResults.map(r => r.bookSize) },
+      handshake: { attempts: handshakeAttempts, ok: handshakeOk,
+        ms: summarizeMs(handshakeTimings) },
+      direct: { sent: directSent, received: directReceived,
+        payloadBytes, latencyMs: summarizeMs(directLatencies) },
+      relay: { registrations: registrations.filter(r => r.ok).length,
+        sent: relaySend.sent, received: stats[2].relayed.received,
+        encryptedReceived: stats[2].relayed.encrypted,
+        latencyMs: summarizeMs(stats[2].relayed.latenciesMs),
+        relayStats },
+      stranger: { attempts: 1, admitted: strangerAdmitted },
+      soak72h: { simulatedHours: soakEpochs, epochs: soakEpochs,
+        dialOk: soakDialOk, directSent: soakDirectSent,
+        relaySent: soakRelaySent, wallMs: soakWallMs,
+        accelerationFactor: Math.round(soakEpochs * 3_600_000 /
+          Math.max(1, soakWallMs)) },
+      nat: { clients: 2,
+        joinOk: natJoin.filter(r => r.ok).length,
+        outboundDialOk: natOutbound.reduce((n, r) => n + r.ok, 0),
+        outboundDialAttempts: 4,
+        inboundDirectAttempts: natInbound.attempts,
+        inboundDirectOk: natInbound.ok,
+        relayRegistrations: natRegistrations.filter(r => r.ok).length,
+        relaySent: natRelaySend.sent,
+        relayReceived: natStats.relayed.received,
+        relayEncryptedReceived: natStats.relayed.encrypted },
+      providerCorrelation,
+      eclipse: { providers: 3, seedsPerNode: 2,
+        maxSeedsPerSubnet: 1, minProvidersToEclipse: 2,
+        seedShareIfOneProviderCompromised: 0.5 },
+      revocation: { trustManifestSequence2Validated: true,
+        postRevokeDialAttempts: postRevoke.attempts,
+        postRevokeDialOk: postRevoke.ok,
+        postRevokeReasons: postRevoke.reasons },
+      durationMs: Date.now() - startedAt,
+      deltaFromPublic: [
+        'live bind/dial on 127.0.0.1 (profile refuses loopback; ' +
+          'public addresses exist only in the signed bootstrap manifest)',
+        'ephemeral CA/operator/genesis, no-op integrity guard',
+        'single host: NAT is simulated addressing (inbound drop), no real NAT/CGNAT, WAN latency, or live subnet diversity',
+        '72h soak is accelerated epochs (fresh-socket churn), not wall-clock ageing',
+      ],
+      blockersOnlyLucas: [
+        'CA/issuer for zion:node:<nodeId> bindings',
+        '3 public hosts/domains and operator pin',
+        'bootstrap/relay governance and public-default decision',
+      ],
+    };
+    report.gates = {
+      profile3of3: report.publicProfileValidated === 3 &&
+        report.bootstrapSubnetsPerNode.every(n => n === 2),
+      join3of3: report.join.ok === 3,
+      handshakeAll: handshakeOk === handshakeAttempts,
+      directAll: directReceived === directSent && directSent > 0,
+      relayAll: report.relay.registrations === 2 &&
+        report.relay.received === relayMessages &&
+        report.relay.encryptedReceived === relayMessages,
+      strangerRefused: strangerAdmitted === 0,
+      revocationEffective: postRevoke.ok === 0,
+      soakAll: soakDialOk === soakEpochs &&
+        soakDirectSent === 2 * soakEpochs &&
+        soakRelaySent === soakEpochs,
+      natAll: report.nat.joinOk === 2 &&
+        report.nat.outboundDialOk === 4 &&
+        report.nat.inboundDirectOk === 0 &&
+        report.nat.relayRegistrations === 2 &&
+        report.nat.relayReceived === relayMessages &&
+        report.nat.relayEncryptedReceived === relayMessages,
+      rhoStress: providerCorrelation[3].pAllProvidersDown >
+          providerCorrelation[0].pAllProvidersDown &&
+        providerCorrelation[3].empiricalRho >
+          providerCorrelation[0].empiricalRho + 0.3,
+    };
+    report.ok = Object.values(report.gates).every(Boolean);
+    return report;
+  } finally {
+    for (const c of [...children, ...natChildren]) c.kill();
+    natBlocker?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}

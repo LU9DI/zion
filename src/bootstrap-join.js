@@ -341,6 +341,7 @@ export function createBootstrapNode(options = {}) {
         let back;
         try {
           back = await transport.connect(observedHost, payload.listenPort);
+          if (!await transport.waitAuthenticated(back, { timeoutMs: natProbe.dialbackTimeoutMs })) throw new Error('handshake-not-authenticated');
           const nonce = randomBytes(16).toString('hex');
           const replyPromise = awaitReply(pendingPing, nonce, nodeId, back,
             natProbe.dialbackTimeoutMs);
@@ -429,6 +430,7 @@ export function createBootstrapNode(options = {}) {
       let socket;
       try {
         socket = await transport.connect(ann.host, ann.port);
+        if (!await transport.waitAuthenticated(socket, { timeoutMs })) throw new Error('handshake-not-authenticated');
         const requestId = randomBytes(16).toString('hex');
         const replyPromise = awaitReply(pendingNatProbe, requestId,
           ann.nodeId, socket, timeoutMs);
@@ -573,6 +575,7 @@ export function createBootstrapNode(options = {}) {
       let socket;
       try {
         socket = await transport.connect(ann.host, ann.port);
+        if (!await transport.waitAuthenticated(socket, { timeoutMs })) { failures.push(Object.freeze({ nodeId: ann.nodeId, reason: 'handshake-not-authenticated' })); continue; }
         if (!joinAdmitted(ann.nodeId)) {
           // Withdrawn during dial: no self-announcement, no exchange.
           failures.push(Object.freeze({ nodeId: ann.nodeId,
@@ -651,6 +654,7 @@ export function createBootstrapNode(options = {}) {
     let socket;
     try {
       socket = await transport.connect(announcement.host, announcement.port);
+      if (!await transport.waitAuthenticated(socket, { timeoutMs })) throw Object.assign(new Error('handshake-not-authenticated'), { reason: 'handshake-not-authenticated' });
       const nonce = randomBytes(16).toString('hex');
       const replyPromise = awaitReply(pendingPing, nonce,
         announcement.nodeId, socket, timeoutMs);

@@ -26,7 +26,8 @@
     "content:screen-local": "node scripts/screen-content-local.js",
     "content:verify-uploader": "node scripts/verify-uploader-attribution.js",
     "client:demo": "node scripts/demo-consumer-client.js",
-    "demo:witness-gossip": "node scripts/demo-witness-gossip-experimental.js"
+    "demo:witness-gossip": "node scripts/demo-witness-gossip-experimental.js",
+    "testnet3": "node scripts/testnet3.mjs"
   },
   "devDependencies": {
     "pg": "^8.23.1"
