@@ -64,4 +64,8 @@ test('receipts: hash chain appends unattended, tamper/gap fails', () => {
   assert.equal(verifyReceiptChain([{ ...rows[0], drill: 'edited' }, rows[1]]), false);
   assert.equal(verifyReceiptChain([]), false);
   assert.ok(makeReceipt(null, { runId: 'x' }).hash.length === 64);
+  const nested = makeReceipt(null, { runId: 'x', health: [{ host: 'a', status: 200 }] });
+  assert.equal(verifyReceiptChain([nested]), true);
+  assert.equal(verifyReceiptChain([{ ...nested,
+    health: [{ host: 'a', status: 500 }] }]), false);
 });

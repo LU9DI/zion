@@ -122,7 +122,12 @@ export function evaluateCanaryGates(m, t = CANARY_EXTERNAL_THRESHOLDS) {
 // 72h evidence needs no operator handling: each receipt binds runId,
 // drill/event, timestamps and the previous receipt hash. Any gap,
 // reorder or edit breaks verification (fail-closed gate above).
-const canonical = (v) => JSON.stringify(v, Object.keys(v).sort());
+const canonical = (v) => Array.isArray(v)
+  ? '[' + v.map(canonical).join(',') + ']'
+  : v && typeof v === 'object'
+    ? '{' + Object.keys(v).sort()
+        .map((k) => JSON.stringify(k) + ':' + canonical(v[k])).join(',') + '}'
+    : JSON.stringify(v);
 export function makeReceipt(prevHash, event) {
   const body = { prevHash: prevHash ?? '0'.repeat(64), ...event };
   const hash = createHash('sha256').update(canonical(body)).digest('hex');
