@@ -40,7 +40,10 @@ node scripts/testnet3.mjs --handshake-rounds=2 --soak-epochs=3
   to a NAT-announced endpoint hits a dropping gateway (no port
   forwarding) and must fail.
 - Soak: 72 epochs (1 simulated hour each: handshake + 2 direct +
-  1 relay, fresh sockets) run back-to-back. This measures per-epoch
+  1 relay, fresh sockets) run back-to-back, with faults injected
+  during it (stranger probes, node-c SIGKILL/restart at epoch 24,
+  admitted canary peer revoked at epoch 48) against explicit canary
+  criteria — see `docs/canary-72h.md`. This measures per-epoch
   success under reconnect churn — including the unauthenticated rate
   tier throttling handshake floods (capacity 16, refill 5/s per
   identity) — not 72 h of wall-clock ageing.
@@ -84,7 +87,8 @@ official-mode breaks that construction-only tests could not see:
 | Direct delivery | 180/180, latency median 9 ms, p95 19 ms |
 | Relay a→c via b | 30/30 received, 30/30 encrypted, median 4 ms |
 | NAT clients | join 2/2, outbound dial 4/4, inbound direct 0/2, relay d→e 30/30 encrypted |
-| Soak 72 epochs | dial 72/72, direct 144, relay 72, wall 28.0 s (≈9,271× acceleration) |
+| Soak 72 epochs | dial 72/72, direct 144, relay 72, wall 27.8 s (≈9,333× acceleration) |
+| Canary criteria (during soak) | control plane 108/108, churn@24 recovered 244 ms, revocation@48 post-dials 0/2, stranger probes 0/12 admitted, direct/relay 66.7%/33.3% |
 | Stranger (valid cert, untrusted+revoked) | admitted 0/3 |
 | Revocation of node-c | post-revoke dials 0/3, trust-manifest seq 2 validated |
 | NAT fallback chain | direct 0/2, decision relay-fallback (no hole punch attempted), relay 35/35 encrypted |

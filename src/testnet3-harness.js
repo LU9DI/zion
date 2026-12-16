@@ -29,12 +29,14 @@ import { createPublicNetworkNode, validatePublicNetworkProfile }
   from './public-network-profile.js';
 import { decideDeliveryPath, simulateSybilEclipse,
   summarizeAvailability } from './alpha-stress.js';
+import { evaluateCanaryCriteria } from './canary-criteria.js';
 
 const NODE_SCRIPT = join(dirname(fileURLToPath(import.meta.url)),
   '..', 'scripts', 'testnet3-node.mjs');
 // Distinct public /24s so the eclipse guard sees real subnet diversity.
 const PUBLIC_HOSTS = ['45.33.10.11', '91.198.5.11', '185.60.216.11'];
-const NAMES = ['node-a', 'node-b-relay', 'node-c', 'nat-d', 'nat-e'];
+const NAMES = ['node-a', 'node-b-relay', 'node-c', 'nat-d', 'nat-e',
+  'canary-peer'];
 
 export const testnet3Genesis = () => ({
   schemaVersion: 1, networkName: 'Zion testnet3 local', protocolMajor: 1,
@@ -233,21 +235,26 @@ export async function runTestnet3Harness({
     createNodeIdentity()];
   const natIdentities = [createNodeIdentity(), createNodeIdentity()];
   const stranger = createNodeIdentity();
+  // Admitted canary peer: proves revocation DURING the soak (admitted
+  // before, revoked mid-soak, honest epochs unaffected).
+  const canaryIdentity = createNodeIdentity();
   const dir = mkdtempSync(join(tmpdir(), 'zion-testnet3-'));
   const children = [];
   const natChildren = [];
   let natBlocker = null;
+  let canaryChild = null;
   try {
     const tls = ephemeralMaterial(dir,
       [...identities.map(i => i.nodeId),
-       ...natIdentities.map(i => i.nodeId), stranger.nodeId]);
+       ...natIdentities.map(i => i.nodeId), stranger.nodeId,
+       canaryIdentity.nodeId]);
     const guard = () => ({ async checkHealthy() {}, assertHealthy() {} });
     // Per-node signed governance: each node trusts the other two; the
     // relay registrant allowlist lives on node-b, relay use on a/c.
     const trustFor = (i, sequence = 1, extra = {}) => createTrustManifest({
       operatorIdentity: operator, sequence, networkId,
       trustedPeerIds: [...identities.filter((_, j) => j !== i),
-        ...natIdentities].map(x => x.nodeId),
+        ...natIdentities, canaryIdentity].map(x => x.nodeId),
       relayNodeIds: i === 1
         ? [identities[0].nodeId, identities[2].nodeId,
            ...natIdentities.map(x => x.nodeId)]
@@ -309,6 +316,17 @@ export async function runTestnet3Harness({
         serveRelay: false, relayRegistrantIds: [],
       }));
     }
+    canaryChild = new Child({
+      name: NAMES[5],
+      identity: { nodeId: canaryIdentity.nodeId,
+        publicKeyPem: canaryIdentity.publicKeyPem,
+        privateKeyPem: canaryIdentity.privateKey.export(
+          { type: 'pkcs8', format: 'pem' }).toString() },
+      genesis, tlsOptions: tls[6],
+      trustedPeerIds: identities.map(x => x.nodeId),
+      revokedNodeIds: [stranger.nodeId],
+      serveRelay: false, relayRegistrantIds: [],
+    });
     const ready = await Promise.all(children.map(c => c.ready));
     const natReady = await Promise.all(natChildren.map(c => c.ready));
     const announcements = identities.map((identity, i) =>
@@ -389,14 +407,32 @@ export async function runTestnet3Harness({
         socket.destroy();
       } catch { /* refused at TLS/handshake: also not admitted */ }
     }
-    strangerTransport.close();
 
-    // 72h-equivalent accelerated soak: one epoch = one simulated hour
-    // with a handshake, direct delivery, and relay delivery; 72 epochs
-    // run back-to-back. This measures per-epoch success under churn of
-    // fresh sockets, not 72h of wall-clock ageing (leases/clocks real).
+    // Canary peer admitted before the soak (control-plane proof).
+    await canaryChild.ready;
+    const canaryJoin = await canaryChild.command(
+      { cmd: 'join', announcements: [announcements[0]] });
+    const canaryPreDial = await canaryChild.command(
+      { cmd: 'dial', announcement: announcements[0], rounds: 1 });
+
+    // 72h-equivalent accelerated soak (canary gate, docs/canary-72h.md):
+    // one epoch = one simulated hour (handshake + 2 direct + 1 relay,
+    // fresh sockets), epochs back-to-back. Unlike a quiet soak, faults
+    // are injected DURING it: stranger probes every 12 epochs, SIGKILL
+    // + restart of node-c at 1/3 (churn), revocation of the admitted
+    // canary peer at 2/3. Honest epochs must stay 100% throughout.
+    // This measures per-epoch success under churn, not 72h of
+    // wall-clock ageing (leases/clocks/certificates stay real-time).
     const soakStarted = Date.now();
     let soakDialOk = 0, soakDirectSent = 0, soakRelaySent = 0;
+    let soakEpochsOk = 0;
+    let soakStrangerAttempts = 0, soakStrangerAdmitted = 0;
+    let soakChurn = null, soakRevocation = null;
+    let directReceivedOffset = 0, relayReceivedOffset = 0;
+    const churnEpoch = Math.max(1, Math.floor(soakEpochs / 3));
+    const revokeEpoch = Math.max(churnEpoch + 1,
+      Math.floor(2 * soakEpochs / 3));
+    const probeEvery = Math.max(1, Math.floor(soakEpochs / 12));
     for (let epoch = 0; epoch < soakEpochs; epoch++) {
       const target = epoch % 2 === 0 ? 1 : 2;
       const dial = await children[0].command({ cmd: 'dial',
@@ -408,13 +444,66 @@ export async function runTestnet3Harness({
       const relay = await children[0].command({ cmd: 'relay-send',
         toNodeId: identities[2].nodeId, count: 1, payloadBytes });
       soakRelaySent += relay.sent;
+      if (dial.ok === 1 && direct.sent === 2 && relay.sent === 1) {
+        soakEpochsOk++;
+      }
+      if ((epoch + 1) % probeEvery === 0) {
+        soakStrangerAttempts++;
+        try {
+          const socket = await strangerTransport.connect(
+            '127.0.0.1', ready[0].port);
+          soakStrangerAdmitted +=
+            await strangerTransport.waitAuthenticated(socket,
+              { timeoutMs: 1000 }) ? 1 : 0;
+          socket.destroy();
+        } catch { /* refused: not admitted */ }
+      }
+      if (epoch + 1 === churnEpoch) {
+        const before = await children[2].command({ cmd: 'stats' });
+        directReceivedOffset += before.direct.received;
+        relayReceivedOffset += before.relayed.received;
+        const churnAt = Date.now();
+        children[2].kill();
+        await children[2].exited;
+        const dead = await children[0].command({ cmd: 'dial',
+          announcement: announcements[2], rounds: 1 });
+        children[2] = new Child(childConfigs[2]);
+        const ready2 = await children[2].ready;
+        announcements[2] = createPeerAnnouncement(
+          { identity: identities[2], host: '127.0.0.1',
+            port: ready2.port });
+        const rejoin = await children[2].command({ cmd: 'join',
+          announcements: [announcements[0], announcements[1]] });
+        const redial = await children[0].command({ cmd: 'dial',
+          announcement: announcements[2], rounds: 1 });
+        await children[2].command({ cmd: 'relay-register',
+          announcement: announcements[1] });
+        soakChurn = { epoch: epoch + 1, deadDialOk: dead.ok,
+          rejoinOk: rejoin.ok, redialOk: redial.ok,
+          reconnectMs: Date.now() - churnAt,
+          recovered: dead.ok === 0 && rejoin.ok === true &&
+            redial.ok === 1 };
+      }
+      if (epoch + 1 === revokeEpoch) {
+        await children[0].command({ cmd: 'revoke',
+          nodeId: canaryIdentity.nodeId });
+        const post = await canaryChild.command({ cmd: 'dial',
+          announcement: announcements[0], rounds: 2 });
+        soakRevocation = { epoch: epoch + 1,
+          preRevokeDialOk: canaryPreDial.ok,
+          postRevokeDialAttempts: post.attempts,
+          postRevokeDialOk: post.ok,
+          effective: canaryPreDial.ok === 1 && post.ok === 0 };
+      }
     }
+    strangerTransport.close();
     await waitFor(async () => {
       const s = await Promise.all(children.map(c =>
         c.command({ cmd: 'stats' })));
       return s.reduce((n, x) => n + x.direct.received, 0) ===
-          directReceived + soakDirectSent &&
-        s[2].relayed.received === relayMessages + soakRelaySent;
+          directReceived + soakDirectSent - directReceivedOffset &&
+        s[2].relayed.received ===
+          relayMessages + soakRelaySent - relayReceivedOffset;
     }, 10_000, 'soak');
     const soakWallMs = Date.now() - soakStarted;
 
@@ -537,7 +626,7 @@ export async function runTestnet3Harness({
     const killManifest = createTrustManifest({
       operatorIdentity: operator, sequence: 3, networkId,
       trustedPeerIds: [operator.nodeId], relayNodeIds: [],
-      revokedNodeIds: [stranger.nodeId,
+      revokedNodeIds: [stranger.nodeId, canaryIdentity.nodeId,
         ...identities.slice(1).map(x => x.nodeId),
         ...natIdentities.map(x => x.nodeId)] });
     const publicNode = createPublicNetworkNode(profileOptions(0));
@@ -552,7 +641,8 @@ export async function runTestnet3Harness({
     publicNode.transport.close();
     await children[0].command({ cmd: 'kill-switch',
       nodeIds: [...identities.slice(1).map(x => x.nodeId),
-        ...natIdentities.map(x => x.nodeId)] });
+        ...natIdentities.map(x => x.nodeId),
+        canaryIdentity.nodeId] });
     const postKillDial = await children[1].command({ cmd: 'dial',
       announcement: announcements[0], rounds: 2 });
 
@@ -566,14 +656,31 @@ export async function runTestnet3Harness({
         natOutbound.reduce((n, r) => n + r.ok, 0) + cRedial.ok +
         directDuringRelayLoss.ok,
       reconnectionsMs: [churnReconnectMs, relayReconnectMs],
-      authAttempts: handshakeAttempts + strangerAttempts,
+      authAttempts: handshakeAttempts + strangerAttempts +
+        soakStrangerAttempts,
       authSuccesses: handshakeOk,
-      authRefusals: strangerAttempts - strangerAdmitted });
+      authRefusals: strangerAttempts - strangerAdmitted +
+        soakStrangerAttempts - soakStrangerAdmitted });
+
+    const controlPlaneAttempts = 3 + handshakeAttempts + 2 +
+      soakEpochs + 1;
+    const controlPlaneOk = joinResults.filter(r => r.ok).length +
+      handshakeOk + registrations.filter(r => r.ok).length +
+      soakDialOk + canaryPreDial.ok;
+    const canary = evaluateCanaryCriteria({
+      controlPlaneAttempts, controlPlaneOk,
+      soakEpochs, soakEpochsOk,
+      reconnectionsMs: [soakChurn?.reconnectMs, churnReconnectMs,
+        relayReconnectMs].filter(v => Number.isFinite(v)),
+      unauthenticatedAdmitted: strangerAdmitted + soakStrangerAdmitted,
+      churnRecoveredDuringSoak: soakChurn?.recovered === true,
+      revocationEffectiveDuringSoak: soakRevocation?.effective === true,
+    });
 
     const report = {
       milestone: 'testnet3-local-3-public+2-nat',
       nodes: 3, natClients: 2,
-      processes: children.length + natChildren.length,
+      processes: children.length + natChildren.length + 1,
       publicProfileValidated: profiles.length,
       bootstrapSubnetsPerNode: profiles.map(p => p.bootstrapSubnetCount),
       trustSequences: profiles.map(p => p.trustSequence),
@@ -594,7 +701,20 @@ export async function runTestnet3Harness({
         dialOk: soakDialOk, directSent: soakDirectSent,
         relaySent: soakRelaySent, wallMs: soakWallMs,
         accelerationFactor: Math.round(soakEpochs * 3_600_000 /
-          Math.max(1, soakWallMs)) },
+          Math.max(1, soakWallMs)),
+        epochsOk: soakEpochsOk,
+        directShare: soakDirectSent /
+          Math.max(1, soakDirectSent + soakRelaySent),
+        relayShare: soakRelaySent /
+          Math.max(1, soakDirectSent + soakRelaySent),
+        strangerProbes: { attempts: soakStrangerAttempts,
+          admitted: soakStrangerAdmitted },
+        churnDuringSoak: soakChurn,
+        revocationDuringSoak: soakRevocation },
+      canary72h: { ...canary,
+        controlPlane: { attempts: controlPlaneAttempts,
+          ok: controlPlaneOk },
+        canaryPeerJoinOk: canaryJoin.ok },
       nat: { clients: 2,
         joinOk: natJoin.filter(r => r.ok).length,
         outboundDialOk: natOutbound.reduce((n, r) => n + r.ok, 0),
@@ -696,7 +816,9 @@ export async function runTestnet3Harness({
         postKillDial.ok === 0,
       availabilityAll: availability.availability === 1 &&
         availability.authUnaccounted === 0 &&
-        availability.authRefusals === strangerAttempts,
+        availability.authRefusals ===
+          strangerAttempts + soakStrangerAttempts,
+      canary72h: canary.pass === true,
       rhoStress: providerCorrelation[3].pAllProvidersDown >
           providerCorrelation[0].pAllProvidersDown &&
         providerCorrelation[3].empiricalRho >
@@ -705,7 +827,7 @@ export async function runTestnet3Harness({
     report.ok = Object.values(report.gates).every(Boolean);
     return report;
   } finally {
-    for (const c of [...children, ...natChildren]) c.kill();
+    for (const c of [...children, ...natChildren, canaryChild]) c?.kill();
     natBlocker?.close();
     rmSync(dir, { recursive: true, force: true });
   }
