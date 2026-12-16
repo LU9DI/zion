@@ -32,7 +32,7 @@ jobs:
             const p = context.payload;
             const wr = p.workflow_run || null;
             const sha = wr?.head_sha || p.pull_request?.head?.sha || p.after || p.head_commit?.id || context.sha;
-            const branch = wr?.head_branch || p.pull_request?.head?.ref || context.ref.replace(/^refs\\/heads\\//, '');
+            const branch = wr?.head_branch || p.pull_request?.head?.ref || (context.ref.startsWith('refs/heads/') ? context.ref.slice(11) : context.ref);
             const eventType = context.eventName === 'workflow_run' ? 'ci_completed' : context.eventName === 'pull_request' ? 'pull_request_' + p.action : 'push';
             const workflowName = wr?.name || null;
             const conclusion = wr?.conclusion || null;
