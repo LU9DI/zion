@@ -56,13 +56,14 @@ function fixture(t) {
   const g = genesis();
   const manifest = createBootstrapManifest({ operatorIdentity: operator,
     networkId: calculateNetworkId(g).slice('zion:'.length),
+    sequence: 1,
     announcements: [createPeerAnnouncement(
       { identity: seed, host: '8.8.8.8', port: 4747 })] });
   const base = { identity, host: '8.8.4.4', port: 4747,
     protocolGenesis: g, integrityGuard: guard(),
     tlsOptions: material(dir, identity.nodeId),
     trustedPeerIds: [seed.nodeId], bootstrapManifest: manifest,
-    pinnedOperatorNodeId: operator.nodeId };
+    pinnedOperatorNodeId: operator.nodeId, bootstrapMinSequence: 1 };
   return { base, identity, operator, seed, dir };
 }
 
@@ -105,6 +106,8 @@ test('every downgrade is refused at construction', { skip: !openssl }, t => {
     [{ pinnedOperatorNodeId: undefined }, /pinnedOperatorNodeId/],
     [{ pinnedOperatorNodeId: seed.nodeId }, /operator-not-pinned/],
     [{ bootstrapManifest: null }, /bootstrapManifest is required/],
+    [{ bootstrapMinSequence: undefined }, /bootstrapMinSequence/],
+    [{ bootstrapMinSequence: 2 }, /manifest-rollback/],
     [{ allowGossip: true }, /unknown option/],
     [{ allowRelay: true }, /relayNodeIds must be non-empty/],
     [{ allowRelay: true, relayNodeIds: [operator.nodeId] }, /subset of trustedPeerIds/],
@@ -126,6 +129,7 @@ test('unbound cert, wrong-network manifest, untrusted seed fail closed', { skip:
   const stranger = createNodeIdentity();
   const manifest = createBootstrapManifest({ operatorIdentity: operator,
     networkId: calculateNetworkId(base.protocolGenesis).slice(5),
+    sequence: 1,
     announcements: [createPeerAnnouncement(
       { identity: stranger, host: '8.8.8.8', port: 4747 })] });
   assert.throws(() => validatePublicNetworkProfile(
@@ -160,4 +164,57 @@ test('default loopback/dev transport is unchanged', () => {
   assert.equal(transport.networkMode, 'legacy');
   assert.equal(transport.requireTlsIdentityBinding, false);
   assert.equal(transport.tlsOptions, null);
+});
+
+test('revocation seeds + subnet tier are construction-time, not post-listen', { skip: !openssl }, t => {
+  const { base, identity, operator, seed } = fixture(t);
+  const stranger = createNodeIdentity();
+  // Forced subnet tier by default; disabling it is a downgrade.
+  const { transport, profile } = createPublicNetworkNode(
+    { ...base, revokedNodeIds: [stranger.nodeId],
+      tlsRevokedFingerprints: ['AB'.repeat(32)] });
+  assert.equal(profile.subnetRateLimit, 'forced-default');
+  assert.deepEqual(profile.revokedNodeIds, [stranger.nodeId]);
+  assert.equal(typeof transport.subnetRateLimiter.allow, 'function');
+  assert.equal(transport.revokedNodeIds.has(stranger.nodeId), true);
+  assert.equal(transport.tlsRevokedFingerprints.size, 1);
+  for (const [patch, pattern] of [
+    [{ subnetRateLimiter: null }, /subnetRateLimiter downgrade/],
+    [{ subnetRateLimiter: false }, /subnetRateLimiter downgrade/],
+    [{ revokedNodeIds: [identity.nodeId] }, /own nodeId/],
+    [{ revokedNodeIds: [seed.nodeId] }, /bootstrap seed is revoked/],
+    [{ revokedNodeIds: [operator.nodeId] }, /pinnedOperatorNodeId is revoked/],
+    [{ revokedNodeIds: ['nope'] }, /revokedNodeIds must be an array/],
+    [{ tlsRevokedFingerprints: ['nope'] }, /SHA-256 fingerprints/],
+    [{ tlsRevokedFingerprints: ['ab'.repeat(32), 'AB'.repeat(32)] }, /duplicates/],
+  ]) {
+    assert.throws(() => validatePublicNetworkProfile({ ...base, ...patch }),
+      pattern, JSON.stringify(Object.keys(patch)));
+  }
+  // Operator-supplied subnet limiter replaces the default budget.
+  const custom = { allow: () => true };
+  const supplied = createPublicNetworkNode(
+    { ...base, subnetRateLimiter: custom });
+  assert.equal(supplied.profile.subnetRateLimit, 'operator-supplied');
+  assert.equal(supplied.transport.subnetRateLimiter, custom);
+});
+
+test('eclipse guard: multi-seed single-subnet manifest refused, diverse reported', { skip: !openssl }, t => {
+  const { base, operator, seed } = fixture(t);
+  const seed2 = createNodeIdentity();
+  const mkManifest = host2 => createBootstrapManifest({
+    operatorIdentity: operator, sequence: 1,
+    networkId: calculateNetworkId(base.protocolGenesis).slice(5),
+    announcements: [
+      createPeerAnnouncement({ identity: seed, host: '8.8.8.8', port: 4747 }),
+      createPeerAnnouncement({ identity: seed2, host: host2, port: 4747 }),
+    ] });
+  const opts = host2 => ({ ...base,
+    trustedPeerIds: [seed.nodeId, seed2.nodeId],
+    bootstrapManifest: mkManifest(host2) });
+  assert.throws(() => validatePublicNetworkProfile(opts('8.8.8.9')),
+    /single-subnet-bootstrap/);
+  const profile = validatePublicNetworkProfile(opts('9.9.9.9'));
+  assert.equal(profile.bootstrapSubnetCount, 2);
+  assert.equal(profile.bootstrapSequence, 1);
 });

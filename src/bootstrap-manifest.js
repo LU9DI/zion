@@ -12,6 +12,13 @@
 // a seed to an identity that did not sign it. This does not make the
 // listed peers reachable: NAT limits in bootstrap-join.js still apply,
 // and loopback tests prove nothing about the public internet.
+//
+// Anti-rollback: an optional signed monotonic `sequence` lets a caller
+// pin the highest sequence it has accepted (`minSequence`); an older,
+// still-unexpired manifest (e.g. reintroducing a removed seed) is then
+// refused as 'manifest-rollback'. Without a pin, previous behavior is
+// unchanged. The pin itself is operator state (persist it like the
+// operator pin); this module only enforces it fail-closed.
 import { createHash, createPublicKey, sign, verify } from 'node:crypto';
 import { classifyHost, verifyPeerAnnouncement } from './peer-discovery.js';
 
@@ -40,7 +47,8 @@ const exact = (o, keys) => !!o && typeof o === 'object' && !Array.isArray(o) &&
 
 export function createBootstrapManifest({ operatorIdentity, networkId,
   announcements, issuedAt = Date.now(), ttlMs = 24 * 3_600_000,
-  allowPrivateAddresses = false, revokedNodeIds = null } = {}) {
+  allowPrivateAddresses = false, revokedNodeIds = null,
+  sequence = null } = {}) {
   const revoked = seedSet(revokedNodeIds);
   if (revoked === false) throw new TypeError('Invalid revokedNodeIds seed');
   if (revoked?.has(operatorIdentity?.nodeId)) {
@@ -58,6 +66,10 @@ export function createBootstrapManifest({ operatorIdentity, networkId,
       announcements.length > MAX_BOOTSTRAP) {
     throw new RangeError(`announcements must hold 1..${MAX_BOOTSTRAP} entries`);
   }
+  if (sequence !== null &&
+      (!Number.isSafeInteger(sequence) || sequence < 0)) {
+    throw new TypeError('sequence must be a non-negative safe integer');
+  }
   if (!Number.isSafeInteger(issuedAt) || issuedAt < 0 ||
       !Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > MAX_TTL_MS) {
     throw new RangeError('Invalid manifest lifetime');
@@ -74,6 +86,7 @@ export function createBootstrapManifest({ operatorIdentity, networkId,
     operatorNodeId: operatorIdentity.nodeId,
     operatorPublicKeyPem: operatorIdentity.publicKeyPem,
     networkId, issuedAt, expiresAt: issuedAt + ttlMs,
+    ...(sequence !== null ? { sequence } : {}),
     announcements: announcements.map(a => ({ ...a })) };
   return Object.freeze({ ...payload,
     signature: sign(null, Buffer.from(canonical(payload)),
@@ -88,13 +101,20 @@ export function createBootstrapManifest({ operatorIdentity, networkId,
  */
 export function verifyBootstrapManifest(manifest, { pinnedOperatorNodeId,
   networkId, now = Date.now(), allowPrivateAddresses = false,
-  requireSubnetDiversity = false, revokedNodeIds = null } = {}) {
+  requireSubnetDiversity = false, revokedNodeIds = null,
+  minSequence = null } = {}) {
   const fail = reason => Object.freeze({ ok: false, reason });
   const revoked = seedSet(revokedNodeIds);
   if (revoked === false) return fail('invalid-revocation-seed');
   if (!/^[a-f0-9]{64}$/.test(pinnedOperatorNodeId ?? '') ||
       !/^[a-f0-9]{64}$/.test(networkId ?? '')) return fail('invalid-pin');
-  if (!exact(manifest, FIELDS) || manifest.schemaVersion !== 1 ||
+  if (minSequence !== null &&
+      (!Number.isSafeInteger(minSequence) || minSequence < 0)) {
+    return fail('invalid-min-sequence');
+  }
+  const fields = manifest && typeof manifest === 'object' &&
+    Object.hasOwn(manifest, 'sequence') ? [...FIELDS, 'sequence'] : FIELDS;
+  if (!exact(manifest, fields) || manifest.schemaVersion !== 1 ||
       manifest.protocol !== 'zion-bootstrap-manifest-v1' ||
       !Array.isArray(manifest.announcements) ||
       manifest.announcements.length < 1 ||
@@ -105,6 +125,18 @@ export function verifyBootstrapManifest(manifest, { pinnedOperatorNodeId,
   // Tombstone wins over the pin: a seeded operator verifies nothing.
   if (revoked?.has(manifest.operatorNodeId)) return fail('operator-revoked');
   if (manifest.networkId !== networkId) return fail('wrong-network');
+  // Anti-rollback pin: a sequenced manifest below the pin, or an
+  // unsequenced manifest presented against any pin, is a rollback.
+  // Sequence validity itself is inside the signed payload checked below.
+  if (minSequence !== null &&
+      (!Number.isSafeInteger(manifest.sequence) ||
+       manifest.sequence < minSequence)) {
+    return fail('manifest-rollback');
+  }
+  if (Object.hasOwn(manifest, 'sequence') &&
+      (!Number.isSafeInteger(manifest.sequence) || manifest.sequence < 0)) {
+    return fail('invalid-manifest');
+  }
   if (!Number.isSafeInteger(now) || !Number.isSafeInteger(manifest.issuedAt) ||
       !Number.isSafeInteger(manifest.expiresAt) ||
       manifest.issuedAt > now + MAX_SKEW_MS || manifest.expiresAt <= now ||
@@ -147,5 +179,6 @@ export function verifyBootstrapManifest(manifest, { pinnedOperatorNodeId,
   if (!ok) return fail('invalid-signature');
   return Object.freeze({ ok: true,
     announcements: Object.freeze(survivors.map(a => Object.freeze({ ...a }))),
-    subnetCount: subnets.size, expiresAt: manifest.expiresAt });
+    subnetCount: subnets.size, expiresAt: manifest.expiresAt,
+    sequence: Object.hasOwn(manifest, 'sequence') ? manifest.sequence : null });
 }

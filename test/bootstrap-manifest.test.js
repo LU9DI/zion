@@ -89,3 +89,31 @@ test('joinFromManifest E2E loopback: valid manifest joins, expired manifest dial
   assert.equal(refused.reason, 'expired-or-time-invalid');
   assert.equal(nodeD.book.size, 0, 'expired manifest must not seed or dial');
 });
+
+test('signed sequence: anti-rollback pin refuses older/unsequenced manifests', () => {
+  const operator = createNodeIdentity();
+  const seed = createNodeIdentity();
+  const networkId = 'a'.repeat(64);
+  const mk = sequence => createBootstrapManifest({
+    operatorIdentity: operator, networkId, sequence,
+    announcements: [createPeerAnnouncement(
+      { identity: seed, host: '8.8.8.8', port: 4747 })] });
+  const pin = { pinnedOperatorNodeId: operator.nodeId, networkId };
+  const v2 = mk(2); const v1 = mk(1); const unsequenced = mk(null);
+  assert.equal(verifyBootstrapManifest(v2, pin).sequence, 2);
+  assert.equal(verifyBootstrapManifest(unsequenced, pin).sequence, null);
+  // Still-valid older manifest against the accepted pin = rollback.
+  assert.equal(verifyBootstrapManifest(v1,
+    { ...pin, minSequence: 2 }).reason, 'manifest-rollback');
+  assert.equal(verifyBootstrapManifest(unsequenced,
+    { ...pin, minSequence: 0 }).reason, 'manifest-rollback');
+  assert.equal(verifyBootstrapManifest(v2,
+    { ...pin, minSequence: 2 }).ok, true);
+  // Sequence is inside the signature: inflating it forges nothing.
+  assert.equal(verifyBootstrapManifest({ ...v1, sequence: 99 },
+    { ...pin, minSequence: 2 }).reason, 'invalid-signature');
+  assert.equal(verifyBootstrapManifest(v2,
+    { ...pin, minSequence: -1 }).reason, 'invalid-min-sequence');
+  assert.throws(() => mk(-1), /sequence/);
+  assert.throws(() => mk(1.5), /sequence/);
+});

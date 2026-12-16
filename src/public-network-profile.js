@@ -18,14 +18,16 @@ import { verifyBootstrapManifest } from './bootstrap-manifest.js';
 import { classifyHost } from './peer-discovery.js';
 import { calculateNetworkId, validateGenesisDocument }
   from './protocol-genesis.js';
-import { assessTlsMaterial, inspectCertificate } from './tls-identity.js';
+import { assessTlsMaterial, inspectCertificate, normalizeTlsFingerprint } from './tls-identity.js';
+import { PeerRateLimiter } from './peer-security.js';
 
 const ID = /^[a-f0-9]{64}$/;
 const KNOWN = ['identity', 'host', 'port', 'protocolGenesis',
   'integrityGuard', 'tlsOptions', 'trustedPeerIds', 'bootstrapManifest',
   'pinnedOperatorNodeId', 'allowRelay', 'relayNodeIds',
   'allowPeerDiscovery', 'networkMode', 'requireTlsIdentityBinding',
-  'onMessage', 'maxConnections', 'now'];
+  'onMessage', 'maxConnections', 'now', 'revokedNodeIds',
+  'tlsRevokedFingerprints', 'subnetRateLimiter', 'bootstrapMinSequence'];
 const fail = msg => { throw new TypeError(`public-network profile: ${msg}`); };
 
 function idList(value, label, { required = true } = {}) {
@@ -83,7 +85,8 @@ export function validatePublicNetworkProfile(options = {}) {
   const { identity, host, port, protocolGenesis, integrityGuard,
     tlsOptions, trustedPeerIds, bootstrapManifest, pinnedOperatorNodeId,
     allowRelay = false, relayNodeIds, allowPeerDiscovery = false,
-    networkMode, requireTlsIdentityBinding, now } = options;
+    networkMode, requireTlsIdentityBinding, now, revokedNodeIds,
+    tlsRevokedFingerprints, subnetRateLimiter, bootstrapMinSequence } = options;
   if (networkMode !== undefined && networkMode !== 'official') {
     fail('networkMode downgrade refused: public network is official-only');
   }
@@ -122,6 +125,36 @@ export function validatePublicNetworkProfile(options = {}) {
   if (trusted.includes(identity.nodeId)) {
     fail('trustedPeerIds must not contain the own nodeId');
   }
+  // Revocation seeds are construction-time, not a post-listen step: a
+  // revoked identity/certificate must never get a window where the node
+  // is already listening but revokePeer/revokeTlsCertificate was not yet
+  // called. Tombstones win over the allowlist (transport semantics).
+  const revoked = idList(revokedNodeIds, 'revokedNodeIds', { required: false });
+  if (revoked.includes(identity.nodeId)) {
+    fail('revokedNodeIds must not contain the own nodeId');
+  }
+  let revokedFingerprints = Object.freeze([]);
+  if (tlsRevokedFingerprints !== undefined) {
+    if (!Array.isArray(tlsRevokedFingerprints) ||
+        tlsRevokedFingerprints.length > 1024) {
+      fail('tlsRevokedFingerprints must be an array of at most 1024 fingerprints');
+    }
+    const normalized = tlsRevokedFingerprints.map(normalizeTlsFingerprint);
+    if (normalized.some(fp => !fp)) {
+      fail('tlsRevokedFingerprints entries must be SHA-256 fingerprints');
+    }
+    if (new Set(normalized).size !== normalized.length) {
+      fail('tlsRevokedFingerprints has duplicates');
+    }
+    revokedFingerprints = Object.freeze(normalized);
+  }
+  // Subnet rate tier is forced on a public node: per-peer budgets reset
+  // under identity rotation from one /24 or /64. An operator limiter may
+  // replace the default budget; disabling it is a downgrade.
+  if (subnetRateLimiter !== undefined &&
+      typeof subnetRateLimiter?.allow !== 'function') {
+    fail('subnetRateLimiter downgrade refused: subnet rate limit is mandatory');
+  }
   const assessed = tlsMaterial(tlsOptions, identity, nowMs);
   // Bootstrap: manifest pinned to the operator and bound to this genesis
   // (manifest networkId is the bare hex of the genesis network id), every
@@ -131,13 +164,26 @@ export function validatePublicNetworkProfile(options = {}) {
     fail('pinnedOperatorNodeId (bootstrap manifest pin) is required');
   }
   if (!bootstrapManifest) fail('bootstrapManifest is required');
+  // Anti-rollback pin is mandatory on a public node: without it an older
+  // still-unexpired signed manifest could reintroduce a removed seed.
+  if (!Number.isSafeInteger(bootstrapMinSequence) ||
+      bootstrapMinSequence < 0) {
+    fail('bootstrapMinSequence (anti-rollback pin) is required');
+  }
   const networkId = calculateNetworkId(genesis);
   const verified = verifyBootstrapManifest(bootstrapManifest, {
     pinnedOperatorNodeId, networkId: networkId.slice('zion:'.length),
-    now: nowMs, allowPrivateAddresses: false });
+    now: nowMs, allowPrivateAddresses: false,
+    // Eclipse guard: a multi-seed list confined to one subnet is refused;
+    // a single seed stays allowed but is reported via subnetCount.
+    requireSubnetDiversity: true, minSequence: bootstrapMinSequence });
   if (!verified.ok) fail(`bootstrap manifest refused: ${verified.reason}`);
+  if (revoked.includes(pinnedOperatorNodeId)) {
+    fail('pinnedOperatorNodeId is revoked');
+  }
   for (const ann of verified.announcements) {
     if (ann.nodeId === identity.nodeId) fail('bootstrap seed is the own node');
+    if (revoked.includes(ann.nodeId)) fail('bootstrap seed is revoked');
     if (!trusted.includes(ann.nodeId)) {
       fail('bootstrap seed nodeId is not in trustedPeerIds');
     }
@@ -160,6 +206,10 @@ export function validatePublicNetworkProfile(options = {}) {
     allowRelay, allowPeerDiscovery,
     bootstrapAnnouncements: verified.announcements,
     bootstrapExpiresAt: verified.expiresAt,
+    bootstrapSequence: verified.sequence,
+    bootstrapSubnetCount: verified.subnetCount,
+    revokedNodeIds: revoked, tlsRevokedFingerprints: revokedFingerprints,
+    subnetRateLimit: subnetRateLimiter ? 'operator-supplied' : 'forced-default',
     tlsFingerprint256: assessed.fingerprint256,
     tlsStatus: assessed.status,
   });
@@ -181,6 +231,10 @@ export function createPublicNetworkNode(options = {}) {
       cert: options.tlsOptions.cert, ca: options.tlsOptions.ca },
     requireTlsIdentityBinding: true,
     trustedPeerIds: [...profile.trustedPeerIds],
+    revokedNodeIds: [...profile.revokedNodeIds],
+    tlsRevokedFingerprints: [...profile.tlsRevokedFingerprints],
+    subnetRateLimiter: options.subnetRateLimiter ??
+      new PeerRateLimiter({ capacity: 512, refillPerSecond: 250 }),
     allowRelay: profile.allowRelay,
     allowPeerDiscovery: profile.allowPeerDiscovery,
     ...(options.onMessage ? { onMessage: options.onMessage } : {}),
