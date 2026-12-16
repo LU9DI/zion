@@ -83,6 +83,14 @@ tests):
   existing `classifyHost` subnet; an unidentifiable source address
   fails closed. Identity/socket rotation inside one subnet therefore
   shares one budget instead of resetting per-peer/per-socket tiers.
+- A per-subnet pre-handshake cap (`maxUnauthenticatedPerSubnet` in
+  `PeerTransport`, opt-in/default-off there) is forced on by the
+  profile (default 8, downgrade refused): at most that many inbound
+  sockets per /24|/64 may be pending TLS handshake or attached
+  without a verified identity/handshake ACK. The frame-tier limiter
+  above only runs after a frame arrives, so without this cap one
+  subnet could fill `maxConnections` with stalled TLS handshakes
+  and starve honest peers. Outbound dials never count.
 - Falsifiable coverage in `test/public-network-abuse.test.js`: revoked
   trusted identity refused at genesis handshake (with admitted
   control), untrusted identity and forged frame refused, fresh

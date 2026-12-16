@@ -59,14 +59,24 @@ IANA não-globais (discard, NAT64, Teredo, benchmarking, ORCHID,
 SRv6) são recusados no plano e no perfil.
 Manifestos vivem ≤ 1 h (vida do anúncio dentro do bootstrap; o plano
 recusa anúncio que expira antes do TTL do manifesto): re-planejar
-com `--sequence=N+1` antes de expirar e reiniciar os nós com os arquivos
-novos — os pins `trustMinSequence`/`bootstrapMinSequence` do config
-impedem rollback para o plano anterior. Expiração sem sucessor falha
+com `--sequence=N+1` antes de expirar. O trust manifest aplica a
+quente, sem restart: substituir `trust-manifest.json` no host e
+enviar `SIGHUP` ao processo (`rig.applyTrustManifest` verifica
+operador pinado/rede/expiração/sequence estritamente maior e recusa
+inteiro mantendo o anterior; revogações derrubam sessões vivas e
+tombam book/relay). Bootstrap novo ainda exige restart com os
+arquivos novos — os pins `trustMinSequence`/`bootstrapMinSequence`
+do config impedem rollback para o plano anterior; persistir o maior
+sequence aplicado como pin seguinte. Expiração sem sucessor falha
 fechado (admissão/relay recusados), nunca degrada para aberto.
-Revogar um nó = novo plano sem ele (ou com revogação no trust
-manifest) + restart; hot-apply existe no perfil
-(`applyTrustManifest`), mas o rig-node ainda não o expõe — limitação
-declarada, é o próximo slice se o restart incomodar.
+Revogar um nó = trust manifest novo com ele em `revokedNodeIds`
+(fora de trusted/relay) + `SIGHUP`. Kill-switch = manifesto com
+`trustedPeerIds=[operador]`, `relayNodeIds=[]` e todos os pares
+revogados + `SIGHUP`: sessões caem, registro relay é recusado e
+nenhum dial novo é admitido, sem restart. Pré-handshake: no máximo
+8 sockets não-autenticados por /24|/64 (perfil força
+`maxUnauthenticatedPerSubnet`), para uma subnet não encher os slots
+de conexão com handshakes TLS parados antes de qualquer frame.
 Rotação: certificado TLS novo da CA para o mesmo `zion:node:<nodeId>`
 + restart do host (fingerprint revogado entra no trust manifest do
 plano seguinte); identidade do nó nova = nodeId novo = anúncio novo
