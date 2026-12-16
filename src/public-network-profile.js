@@ -208,12 +208,43 @@ export function validatePublicNetworkProfile(options = {}) {
 
 /**
  * Construct (but do not listen) a PeerTransport with every public-network
- * safeguard forced. Returns { transport, profile, relayAuthorizeRegistration }.
+ * safeguard forced. Returns { transport, profile, relayAuthorizeRegistration,
+ * applyTrustManifest, trustManifestState }.
  * Listening, dialing the bootstrap seeds, and serving relay remain explicit
  * caller steps; nothing here opens a socket.
+ *
+ * Hot-apply: applyTrustManifest(manifest) swaps the governing trust
+ * manifest on the live transport, no restart. The candidate is fully
+ * verified first (pinned operator, this network, unexpired, sequence
+ * strictly greater than the currently applied one -- an equal sequence
+ * is a replay, an older one a rollback); any refusal returns
+ * { ok: false, reason, sequence } and leaves the previous manifest
+ * governing untouched. On success, synchronously and with no await
+ * between steps: new revocations tombstone peers/certificates and
+ * destroy their live sessions, the trusted allowlist is replaced
+ * (removed peers' sessions are torn down, added peers may handshake
+ * at once), and the relay allowlist is replaced. Revocations are
+ * one-way in-process: a later manifest dropping a revocation does not
+ * re-admit that peer/certificate (lifting one is a restart with the
+ * newer manifest, still sequence-pinned). A manifest trusting or
+ * revoking the own nodeId, revoking the own certificate, or carrying
+ * relay ids while relay is disabled is refused whole, previous
+ * manifest kept. Bootstrap seeds are not re-checked: revoking or
+ * untrusting a seed applies like any peer (refusing would keep a
+ * revoked seed admitted). When the applied manifest expires with no
+ * successor, admission fails closed: handshakes, frames, sends and
+ * relay registration are refused (a quiet socket is fenced on its
+ * next frame/send, not proactively destroyed); applying a valid
+ * higher-sequence manifest then recovers without restart. Persist
+ * trustManifestState().sequence across restarts as trustMinSequence,
+ * or a restart could roll back to the construction-time pin.
  */
 export function createPublicNetworkNode(options = {}) {
   const profile = validatePublicNetworkProfile(options);
+  const nowFn = options.now ?? (() => Date.now());
+  const state = { sequence: profile.trustSequence,
+    expiresAt: profile.trustExpiresAt,
+    relaySet: new Set(profile.relayNodeIds) };
   const transport = new PeerTransport({
     identity: options.identity, host: profile.host, port: profile.port,
     protocolGenesis: options.protocolGenesis, networkMode: 'official',
@@ -222,6 +253,9 @@ export function createPublicNetworkNode(options = {}) {
       cert: options.tlsOptions.cert, ca: options.tlsOptions.ca },
     requireTlsIdentityBinding: true,
     trustedPeerIds: [...profile.trustedPeerIds],
+    // Expiry fence: once the applied manifest expires, no peer is
+    // admitted (handshake/frame/send) until a successor is applied.
+    authorizePeer: () => nowFn() < state.expiresAt,
     revokedNodeIds: [...profile.revokedNodeIds],
     tlsRevokedFingerprints: [...profile.tlsRevokedFingerprints],
     subnetRateLimiter: options.subnetRateLimiter ??
@@ -233,10 +267,66 @@ export function createPublicNetworkNode(options = {}) {
       ? { maxConnections: options.maxConnections } : {}),
     ...(options.now ? { now: options.now } : {}),
   });
-  const relaySet = new Set(profile.relayNodeIds);
   const relayAuthorizeRegistration = profile.allowRelay
-    ? nodeId => relaySet.has(nodeId) : null;
-  return Object.freeze({ transport, profile, relayAuthorizeRegistration });
+    ? nodeId => nowFn() < state.expiresAt && state.relaySet.has(nodeId)
+    : null;
+  const trustManifestState = () => Object.freeze({
+    sequence: state.sequence, expiresAt: state.expiresAt,
+    expired: !(nowFn() < state.expiresAt),
+    trustedPeerIds: Object.freeze([...transport.trustedPeerIds].sort()),
+    relayNodeIds: Object.freeze([...state.relaySet].sort()),
+    revokedNodeIds: Object.freeze([...transport.revokedNodeIds].sort()),
+    tlsRevokedFingerprints: Object.freeze(
+      [...transport.tlsRevokedFingerprints].sort()) });
+  const applyTrustManifest = manifest => {
+    const refuse = reason => Object.freeze(
+      { ok: false, reason, sequence: state.sequence });
+    if (state.sequence >= Number.MAX_SAFE_INTEGER) {
+      return refuse('sequence-exhausted');
+    }
+    const verified = verifyTrustManifest(manifest, {
+      pinnedOperatorNodeId: profile.pinnedOperatorNodeId,
+      networkId: profile.networkId.slice('zion:'.length),
+      now: nowFn(), minSequence: state.sequence + 1 });
+    if (!verified.ok) return refuse(verified.reason);
+    if (verified.trustedPeerIds.includes(profile.nodeId)) {
+      return refuse('own-node-trusted');
+    }
+    if (verified.revokedNodeIds.includes(profile.nodeId)) {
+      return refuse('own-node-revoked');
+    }
+    if (verified.tlsRevokedFingerprints.includes(
+        normalizeTlsFingerprint(profile.tlsFingerprint256))) {
+      return refuse('own-certificate-revoked');
+    }
+    if (!profile.allowRelay && verified.relayNodeIds.length > 0) {
+      return refuse('relay-not-enabled');
+    }
+    // Everything the transport could refuse is pre-validated above
+    // (non-empty allowlist, verified ids/fingerprints), so the swap
+    // below cannot half-apply. Revocations first: a peer both revoked
+    // and untrusted is tombstoned, not merely delisted.
+    let destroyedSessions = 0;
+    for (const nodeId of verified.revokedNodeIds) {
+      if (!transport.revokedNodeIds.has(nodeId)) {
+        destroyedSessions += transport.revokePeer(nodeId).destroyed;
+      }
+    }
+    for (const fingerprint of verified.tlsRevokedFingerprints) {
+      if (!transport.tlsRevokedFingerprints.has(fingerprint)) {
+        destroyedSessions +=
+          transport.revokeTlsCertificate(fingerprint).destroyed;
+      }
+    }
+    transport.updateTrustedPeerIds([...verified.trustedPeerIds]);
+    state.relaySet = new Set(verified.relayNodeIds);
+    state.sequence = verified.sequence;
+    state.expiresAt = verified.expiresAt;
+    return Object.freeze({ ok: true, destroyedSessions,
+      ...trustManifestState() });
+  };
+  return Object.freeze({ transport, profile, relayAuthorizeRegistration,
+    applyTrustManifest, trustManifestState });
 }
 
 /**

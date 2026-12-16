@@ -147,3 +147,38 @@ took `trustedPeerIds`, `relayNodeIds`, `revokedNodeIds` and
   a newer manifest fails closed at expiry. Coverage:
   `test/trust-manifest.test.js` (tamper/rollback/expiry/wrong
   pin/network, ungoverned lists) and the profile downgrade table.
+
+## Hot-apply (live trust manifest swap, no restart)
+
+Before this slice a successor manifest meant reconstructing the node,
+so an urgent revocation waited for a restart. `createPublicNetworkNode`
+now also returns `applyTrustManifest(manifest)` and
+`trustManifestState()`:
+
+- The candidate is fully verified before anything mutates (pinned
+  operator, this network, unexpired, sequence strictly greater than
+  the applied one; equal is replay, older is rollback). Any refusal
+  returns `{ ok: false, reason, sequence }` and the previous manifest
+  keeps governing untouched. Manifests trusting/revoking the own
+  nodeId, revoking the own certificate, or carrying relay ids while
+  relay is disabled are refused whole.
+- On success, synchronously: new revocations tombstone peers and
+  certificate fingerprints and destroy their live sessions, the
+  trusted allowlist is replaced (removed peers' sessions torn down,
+  added peers may handshake at once), and the relay allowlist behind
+  `relayAuthorizeRegistration` is replaced. Bootstrap seeds are not
+  re-checked — revoking/untrusting a seed applies like any peer.
+- Revocations are one-way in-process: a later manifest dropping one
+  does not re-admit that peer/certificate; lifting a revocation is a
+  restart with the newer manifest, still sequence-pinned.
+- If the applied manifest expires with no successor, admission fails
+  closed (handshakes, frames, sends, relay registration refused; a
+  quiet socket is fenced on its next frame/send, not proactively
+  destroyed). Applying a valid higher-sequence manifest then recovers
+  without restart. Persist `trustManifestState().sequence` across
+  restarts as `trustMinSequence`, or a restart rolls back to the
+  construction-time pin.
+- Coverage: `test/trust-manifest-hot-apply.test.js` (session drop on
+  revocation/removal, relay swap, refusal table keeping prior state,
+  expiry fence + recovery). Distribution is still file/config the
+  operator ships; this is not gossip, CRL/OCSP, or a public default.
