@@ -15,6 +15,7 @@
 import { PeerTransport } from './peer-transport.js';
 import { createRelayEndpoint } from './peer-relay.js';
 import { verifyBootstrapManifest } from './bootstrap-manifest.js';
+import { verifyTrustManifest } from './trust-manifest.js';
 import { classifyHost } from './peer-discovery.js';
 import { calculateNetworkId, validateGenesisDocument }
   from './protocol-genesis.js';
@@ -22,25 +23,17 @@ import { assessTlsMaterial, inspectCertificate, normalizeTlsFingerprint } from '
 import { PeerRateLimiter } from './peer-security.js';
 
 const ID = /^[a-f0-9]{64}$/;
+// Raw trustedPeerIds/relayNodeIds/revokedNodeIds/tlsRevokedFingerprints
+// options are deliberately absent: those lists only arrive inside the
+// signed, expiring, sequence-pinned trust manifest, so passing them
+// raw is an unknown-option downgrade.
 const KNOWN = ['identity', 'host', 'port', 'protocolGenesis',
-  'integrityGuard', 'tlsOptions', 'trustedPeerIds', 'bootstrapManifest',
-  'pinnedOperatorNodeId', 'allowRelay', 'relayNodeIds',
+  'integrityGuard', 'tlsOptions', 'trustManifest', 'trustMinSequence',
+  'bootstrapManifest', 'pinnedOperatorNodeId', 'allowRelay',
   'allowPeerDiscovery', 'networkMode', 'requireTlsIdentityBinding',
-  'onMessage', 'maxConnections', 'now', 'revokedNodeIds',
-  'tlsRevokedFingerprints', 'subnetRateLimiter', 'bootstrapMinSequence'];
+  'onMessage', 'maxConnections', 'now', 'subnetRateLimiter',
+  'bootstrapMinSequence'];
 const fail = msg => { throw new TypeError(`public-network profile: ${msg}`); };
-
-function idList(value, label, { required = true } = {}) {
-  if (value === undefined && !required) return Object.freeze([]);
-  if (value === undefined) fail(`${label} must be non-empty`);
-  if (!Array.isArray(value) || value.length > 4096 ||
-      value.some(id => typeof id !== 'string' || !ID.test(id))) {
-    fail(`${label} must be an array of at most 4096 SHA-256 node ids`);
-  }
-  if (required && value.length === 0) fail(`${label} must be non-empty`);
-  if (new Set(value).size !== value.length) fail(`${label} has duplicates`);
-  return Object.freeze([...value]);
-}
 
 function tlsMaterial(tlsOptions, identity, nowMs) {
   if (!tlsOptions || typeof tlsOptions !== 'object' ||
@@ -83,10 +76,10 @@ export function validatePublicNetworkProfile(options = {}) {
     fail('unknown option (downgrade surface is not accepted)');
   }
   const { identity, host, port, protocolGenesis, integrityGuard,
-    tlsOptions, trustedPeerIds, bootstrapManifest, pinnedOperatorNodeId,
-    allowRelay = false, relayNodeIds, allowPeerDiscovery = false,
-    networkMode, requireTlsIdentityBinding, now, revokedNodeIds,
-    tlsRevokedFingerprints, subnetRateLimiter, bootstrapMinSequence } = options;
+    tlsOptions, trustManifest, trustMinSequence, bootstrapManifest,
+    pinnedOperatorNodeId, allowRelay = false, allowPeerDiscovery = false,
+    networkMode, requireTlsIdentityBinding, now, subnetRateLimiter,
+    bootstrapMinSequence } = options;
   if (networkMode !== undefined && networkMode !== 'official') {
     fail('networkMode downgrade refused: public network is official-only');
   }
@@ -121,32 +114,31 @@ export function validatePublicNetworkProfile(options = {}) {
       typeof integrityGuard.assertHealthy !== 'function') {
     fail('a verified integrityGuard is required (official network)');
   }
-  const trusted = idList(trustedPeerIds, 'trustedPeerIds');
+  // Trust governance: allowlist, relay list and revocations arrive
+  // only inside the operator-signed trust manifest (pinned operator,
+  // bound to this genesis, TTL-bounded, sequence anti-rollback pin
+  // mandatory), never as raw unsigned options. Revocation seeds are
+  // thus construction-time, not a post-listen step.
+  if (!ID.test(pinnedOperatorNodeId ?? '')) {
+    fail('pinnedOperatorNodeId (operator pin) is required');
+  }
+  if (!trustManifest) fail('trustManifest is required');
+  if (!Number.isSafeInteger(trustMinSequence) || trustMinSequence < 0) {
+    fail('trustMinSequence (anti-rollback pin) is required');
+  }
+  const networkId = calculateNetworkId(genesis);
+  const trust = verifyTrustManifest(trustManifest, {
+    pinnedOperatorNodeId, networkId: networkId.slice('zion:'.length),
+    now: nowMs, minSequence: trustMinSequence });
+  if (!trust.ok) fail(`trust manifest refused: ${trust.reason}`);
+  const trusted = trust.trustedPeerIds;
+  const revoked = trust.revokedNodeIds;
+  const revokedFingerprints = trust.tlsRevokedFingerprints;
   if (trusted.includes(identity.nodeId)) {
     fail('trustedPeerIds must not contain the own nodeId');
   }
-  // Revocation seeds are construction-time, not a post-listen step: a
-  // revoked identity/certificate must never get a window where the node
-  // is already listening but revokePeer/revokeTlsCertificate was not yet
-  // called. Tombstones win over the allowlist (transport semantics).
-  const revoked = idList(revokedNodeIds, 'revokedNodeIds', { required: false });
   if (revoked.includes(identity.nodeId)) {
     fail('revokedNodeIds must not contain the own nodeId');
-  }
-  let revokedFingerprints = Object.freeze([]);
-  if (tlsRevokedFingerprints !== undefined) {
-    if (!Array.isArray(tlsRevokedFingerprints) ||
-        tlsRevokedFingerprints.length > 1024) {
-      fail('tlsRevokedFingerprints must be an array of at most 1024 fingerprints');
-    }
-    const normalized = tlsRevokedFingerprints.map(normalizeTlsFingerprint);
-    if (normalized.some(fp => !fp)) {
-      fail('tlsRevokedFingerprints entries must be SHA-256 fingerprints');
-    }
-    if (new Set(normalized).size !== normalized.length) {
-      fail('tlsRevokedFingerprints has duplicates');
-    }
-    revokedFingerprints = Object.freeze(normalized);
   }
   // Subnet rate tier is forced on a public node: per-peer budgets reset
   // under identity rotation from one /24 or /64. An operator limiter may
@@ -156,13 +148,13 @@ export function validatePublicNetworkProfile(options = {}) {
     fail('subnetRateLimiter downgrade refused: subnet rate limit is mandatory');
   }
   const assessed = tlsMaterial(tlsOptions, identity, nowMs);
+  if (revokedFingerprints.includes(normalizeTlsFingerprint(assessed.fingerprint256))) {
+    fail('own TLS certificate is revoked in the trust manifest');
+  }
   // Bootstrap: manifest pinned to the operator and bound to this genesis
   // (manifest networkId is the bare hex of the genesis network id), every
   // seed public-addressed and already in the trusted allowlist, so a seed
   // the transport would refuse can never be dialed first.
-  if (!ID.test(pinnedOperatorNodeId ?? '')) {
-    fail('pinnedOperatorNodeId (bootstrap manifest pin) is required');
-  }
   if (!bootstrapManifest) fail('bootstrapManifest is required');
   // Anti-rollback pin is mandatory on a public node: without it an older
   // still-unexpired signed manifest could reintroduce a removed seed.
@@ -170,7 +162,6 @@ export function validatePublicNetworkProfile(options = {}) {
       bootstrapMinSequence < 0) {
     fail('bootstrapMinSequence (anti-rollback pin) is required');
   }
-  const networkId = calculateNetworkId(genesis);
   const verified = verifyBootstrapManifest(bootstrapManifest, {
     pinnedOperatorNodeId, networkId: networkId.slice('zion:'.length),
     now: nowMs, allowPrivateAddresses: false,
@@ -190,13 +181,12 @@ export function validatePublicNetworkProfile(options = {}) {
   }
   // Relay stays a separate opt-in; when on, only allowlisted nodeIds may
   // register (enforced by the authorizer/endpoint factories below).
-  const relayIds = idList(relayNodeIds, 'relayNodeIds',
-    { required: allowRelay });
-  if (!allowRelay && relayIds.length > 0) {
-    fail('relayNodeIds given while allowRelay is false');
+  const relayIds = trust.relayNodeIds;
+  if (allowRelay && relayIds.length === 0) {
+    fail('relayNodeIds must be non-empty in the trust manifest when allowRelay is true');
   }
-  if (relayIds.some(id => !trusted.includes(id))) {
-    fail('relayNodeIds must be a subset of trustedPeerIds');
+  if (!allowRelay && relayIds.length > 0) {
+    fail('relayNodeIds given in trust manifest while allowRelay is false');
   }
   return Object.freeze({
     profile: 'public-network', networkMode: 'official',
@@ -209,6 +199,7 @@ export function validatePublicNetworkProfile(options = {}) {
     bootstrapSequence: verified.sequence,
     bootstrapSubnetCount: verified.subnetCount,
     revokedNodeIds: revoked, tlsRevokedFingerprints: revokedFingerprints,
+    trustSequence: trust.sequence, trustExpiresAt: trust.expiresAt,
     subnetRateLimit: subnetRateLimiter ? 'operator-supplied' : 'forced-default',
     tlsFingerprint256: assessed.fingerprint256,
     tlsStatus: assessed.status,
