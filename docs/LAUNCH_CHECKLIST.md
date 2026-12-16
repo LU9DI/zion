@@ -41,7 +41,9 @@ gates booking before slot accounting and purges revoked peers on
 next use; `revokePeer` tombstones manually
 (`docs/discovery-admission-authorizer.md`); `RelayBook` mirrors it
 via `authorizeRelay`/`revokeRelay`
-(`docs/relay-discovery-authorizer.md`). That is the
+(`docs/relay-discovery-authorizer.md`), and selection/failover/
+registration re-check it before dialing
+(`docs/relay-selection-authorizer.md`). That is the
 discovery mechanism only -- no public bootstrap list or NAT traversal.
 Bootstrap join is now wired to the transport (`src/bootstrap-join.js`,
 `test/bootstrap-join.test.js`): a fresh node joins via operator seeds,

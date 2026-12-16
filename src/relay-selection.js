@@ -17,6 +17,19 @@ import { createHash, randomBytes } from 'node:crypto';
 import { classifyHost } from './peer-discovery.js';
 
 const NODE_ID = /^[a-f0-9]{64}$/;
+// Optional authorizeRelay(nodeId): synchronous voucher admission
+// (docs/relay-selection-authorizer.md). Exact true admits; false,
+// non-true (incl. Promise) or throw fail closed.
+const admitted = (authorizeRelay, nodeId) => {
+  if (!authorizeRelay) return true;
+  try { return authorizeRelay(nodeId) === true; } catch { return false; }
+};
+const checkAuthorizer = v => {
+  if (v !== null && v !== undefined && typeof v !== 'function') {
+    throw new TypeError('authorizeRelay must be a function');
+  }
+  return v ?? null;
+};
 const boundedInt = (v, name, lo, hi) => {
   if (!Number.isSafeInteger(v) || v < lo || v > hi) {
     throw new RangeError(`${name} must be an integer in [${lo}, ${hi}]`);
@@ -96,7 +109,8 @@ export function createRelayHealth(options = {}) {
  */
 export function selectRelays(candidates, options = {}) {
   const known = ['selfNodeId', 'health', 'now', 'allowPrivateAddresses',
-    'limit', 'maxPerSubnet', 'maxPerIntroducer', 'minDistinctSubnets', 'seed'];
+    'limit', 'maxPerSubnet', 'maxPerIntroducer', 'minDistinctSubnets', 'seed',
+    'authorizeRelay'];
   if (!Array.isArray(candidates) || candidates.length > 4096 ||
       !options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) {
@@ -115,6 +129,7 @@ export function selectRelays(candidates, options = {}) {
     'maxPerIntroducer', 1, 64);
   const minDistinctSubnets = boundedInt(options.minDistinctSubnets ?? 2,
     'minDistinctSubnets', 1, 64);
+  const authorizeRelay = checkAuthorizer(options.authorizeRelay);
   const seed = options.seed ?? randomBytes(16).toString('hex');
   if (typeof seed !== 'string' || seed.length < 8 || seed.length > 256) {
     throw new TypeError('Invalid relay selection seed');
@@ -132,6 +147,10 @@ export function selectRelays(candidates, options = {}) {
       continue;
     }
     if (nodeId === selfNodeId) { rejected.push({ nodeId, reason: 'self' }); continue; }
+    // Before expiry/host/cap accounting: not-admitted consumes no slot.
+    if (!admitted(authorizeRelay, nodeId)) {
+      rejected.push({ nodeId, reason: 'not-admitted' }); continue;
+    }
     if (ann.expiresAt <= now) { rejected.push({ nodeId, reason: 'expired' }); continue; }
     const addr = classifyHost(ann.host);
     if (!addr) { rejected.push({ nodeId, reason: 'host-not-ip-literal' }); continue; }
@@ -199,17 +218,24 @@ export function selectRelays(candidates, options = {}) {
  * retries a relay within one call and never exceeds maxAttempts.
  */
 export async function relayFailover(selection, { attempt, health = null,
-    maxAttempts, now = () => Date.now() } = {}) {
+    maxAttempts, authorizeRelay: authorizeOption = null,
+    now = () => Date.now() } = {}) {
+  const authorizeRelay = checkAuthorizer(authorizeOption);
   if (!selection || !Array.isArray(selection.selected) ||
       typeof attempt !== 'function' || typeof now !== 'function' ||
       (health !== null && typeof health?.record !== 'function')) {
     throw new TypeError('Invalid relay failover input');
   }
-  const cap = boundedInt(maxAttempts ?? selection.selected.length,
+  const cap = boundedInt(maxAttempts ?? Math.max(1, selection.selected.length),
     'maxAttempts', 1, 64);
   const attempts = [];
   for (const candidate of selection.selected.slice(0, cap)) {
     const nodeId = candidate.announcement.nodeId;
+    // Re-check at attempt time: revocation after selection stops the dial.
+    if (!admitted(authorizeRelay, nodeId)) {
+      attempts.push(Object.freeze({ nodeId, ok: false, reason: 'not-admitted' }));
+      continue;
+    }
     const started = now();
     let result;
     try { result = await attempt(candidate); }

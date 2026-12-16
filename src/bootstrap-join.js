@@ -609,12 +609,14 @@ export function createBootstrapNode(options = {}) {
    */
   async function registerWithRelayPool(candidates, options = {}) {
     if (!relay) throw new TypeError('relayOptions are required to use a relay');
-    const { timeoutMs = 5_000, keepalive, maxAttempts, ...selectionOptions } = options;
+    const { timeoutMs = 5_000, keepalive, maxAttempts, authorizeRelay,
+      ...selectionOptions } = options;
     const selection = selectRelays(candidates, {
       selfNodeId: identity.nodeId, health: relayHealth,
       allowPrivateAddresses: book.allowPrivateAddresses,
-      ...selectionOptions });
+      authorizeRelay, ...selectionOptions });
     return relayFailover(selection, { health: relayHealth, maxAttempts,
+      authorizeRelay,
       attempt: ({ announcement }) =>
         registerWithRelay(announcement, { timeoutMs, keepalive }) });
   }
@@ -633,6 +635,19 @@ export function createBootstrapNode(options = {}) {
 
   async function registerWithRelay(announcement, options = {}) {
     if (!relay) throw new TypeError('relayOptions are required to use a relay');
+    // Optional authorizeRelay gate before any dial (exact-true,
+    // fail-closed; docs/relay-selection-authorizer.md).
+    if (options.authorizeRelay !== undefined &&
+        options.authorizeRelay !== null) {
+      if (typeof options.authorizeRelay !== 'function') {
+        throw new TypeError('authorizeRelay must be a function');
+      }
+      let ok = false;
+      try { ok = options.authorizeRelay(announcement?.nodeId) === true; }
+      catch { ok = false; }
+      if (!ok) return Object.freeze({ ok: false, reason: 'not-admitted',
+        reachability: classifyReachability(announcement) });
+    }
     const dialed = await dialPeer(announcement,
       { timeoutMs: options.timeoutMs ?? 5_000 });
     if (!dialed.ok) return Object.freeze({ ok: false, reason: dialed.reason,
