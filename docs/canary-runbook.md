@@ -88,3 +88,28 @@ Exact 3 hosts/providers/regions + budget cap, CA/root-key custody,
 genesis/governance, announcement-TTL policy, public-as-default. A pass is evidence for a closed-alpha decision, not public default;
 merge of this prep requires Zion validation + CodeQL green on the
 final head (no merge on a red validate, even if early/infra).
+
+## Operator pass/fail criteria (72h external, relay-first)
+
+Preflight pack and host/CA/governance checklist live in
+`docs/alpha-operator-pack.md`; local accelerated equivalent and
+thresholds in `docs/canary-72h.md` — not duplicated here. This run
+passes only if every gate below holds on recorded metrics
+(`--evaluate`, fail-closed; missing metric = fail):
+
+| Criterion | Pass |
+|---|---|
+| Control-plane availability (join/handshake/relay register) | >= 0.99 |
+| Hourly probe success | >= 0.99 |
+| Relay-first NAT delivery share | >= 0.99 |
+| Unauthenticated admitted | = 0 |
+| Reconnect (kill -> authenticated relay delivery) | < 15s |
+| H24 chaos: revocation effective + non-relay shutdown auto-repair | yes, <= 60s |
+| H48 chaos: relay kill -9 fail-closed + auto-repair | yes, <= 60s |
+| Hash-chained receipts | valid chain, >= 3 |
+| H72 kill-switch | dials/registrations refused everywhere |
+
+Any unauthenticated admission or accepted manifest rollback aborts
+the run immediately (kill-switch first). A pass is evidence for a
+closed-alpha decision only; direct NAT remains a later isolated
+slice, never claimed from this run.
