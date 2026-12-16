@@ -109,12 +109,12 @@ export class PeerBook {
   #stats = { accepted: 0, rejected: {} };
   constructor(options = {}) {
     const known = ['maxPeers', 'maxPerSubnet', 'maxPerIntroducer',
-      'allowPrivateAddresses', 'selfNodeId', 'now', 'authorizePeer'];
+      'allowPrivateAddresses', 'selfNodeId', 'now', 'authorizePeer', 'revokedNodeIds'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
         Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown peer book option');
     const { maxPeers = 256, maxPerSubnet = 4, maxPerIntroducer = 32,
       allowPrivateAddresses = false, selfNodeId = null, now = () => Date.now(),
-      authorizePeer = null } = options;
+      authorizePeer = null, revokedNodeIds = null } = options;
     for (const [v, name] of [[maxPeers, 'maxPeers'], [maxPerSubnet, 'maxPerSubnet'], [maxPerIntroducer, 'maxPerIntroducer']]) {
       if (!Number.isSafeInteger(v) || v < 1 || v > 100_000) throw new RangeError(`Invalid ${name}`);
     }
@@ -127,12 +127,21 @@ export class PeerBook {
     // slot/cap accounting, and a peer that stops being admitted is purged
     // on next use, so revocation never waits for announcement expiry.
     // Absent = previous behavior. See docs/discovery-admission-authorizer.md.
+    // Optional revokedNodeIds seed/live Set (docs/ingress-tombstone-seeds.md).
+    if (revokedNodeIds !== null && (!(revokedNodeIds instanceof Set || Array.isArray(revokedNodeIds)) ||
+        revokedNodeIds.size > 4096 || revokedNodeIds.length > 4096 ||
+        [...revokedNodeIds].some(id => !/^[a-f0-9]{64}$/.test(id ?? '')))) {
+      throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 SHA-256 node IDs');
+    }
+    this.#revoked = revokedNodeIds instanceof Set ? revokedNodeIds
+      : new Set(revokedNodeIds ?? []);
     Object.assign(this, { maxPeers, maxPerSubnet, maxPerIntroducer, allowPrivateAddresses, selfNodeId, now, authorizePeer });
   }
   get size() { this.#prune(); return this.#peers.size; }
   get stats() { return Object.freeze({ accepted: this.#stats.accepted,
     rejected: Object.freeze({ ...this.#stats.rejected }) }); }
   #admitted(nodeId) {
+    if (this.#revoked.has(nodeId)) return false; // tombstone wins
     if (!this.authorizePeer) return true;
     try { return this.authorizePeer(nodeId) === true; } catch { return false; }
   }

@@ -26,12 +26,12 @@ function validatePeer(peer) {
  */
 export class P2PBootstrapCoordinator {
   constructor(options = {}) {
-    const known = ['bootstrapPeers', 'dialPeer', 'disconnectPeer', 'minConnected', 'maxConcurrent', 'timeoutMs', 'authorizePeer'];
+    const known = ['bootstrapPeers', 'dialPeer', 'disconnectPeer', 'minConnected', 'maxConcurrent', 'timeoutMs', 'authorizePeer', 'revokedNodeIds'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
         Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown bootstrap coordinator option');
     const {
       bootstrapPeers, dialPeer, disconnectPeer = async () => {},
-      minConnected = 2, maxConcurrent = 4, timeoutMs = 8_000, authorizePeer = null,
+      minConnected = 2, maxConcurrent = 4, timeoutMs = 8_000, authorizePeer = null, revokedNodeIds = null,
     } = options;
     if (!Array.isArray(bootstrapPeers) || bootstrapPeers.length < 2 || bootstrapPeers.length > MAX_BOOTSTRAP_PEERS ||
         typeof dialPeer !== 'function' || typeof disconnectPeer !== 'function' ||
@@ -58,7 +58,16 @@ export class P2PBootstrapCoordinator {
     // (docs/bootstrap-coordinator-authorizer.md). Absent authorizer and
     // no revocation = previous behavior.
     this.authorizePeer = authorizePeer;
-    this.revoked = new Set();
+    // Optional revokedNodeIds seed/live Set (docs/ingress-tombstone-seeds.md):
+    // seeded peers are never dialed, tombstone wins over authorizePeer.
+    if (revokedNodeIds !== null && (!(revokedNodeIds instanceof Set || Array.isArray(revokedNodeIds)) ||
+        revokedNodeIds.size > 4096 || revokedNodeIds.length > 4096 ||
+        [...revokedNodeIds].some(id => typeof id !== 'string' || id.length < 1 ||
+          id.length > PEER_ID_MAX || /[\r\n\0]/.test(id)))) {
+      throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 peer IDs');
+    }
+    this.revoked = revokedNodeIds instanceof Set ? revokedNodeIds
+      : new Set(revokedNodeIds ?? []);
     this.state = 'stopped';
     this.connected = new Map();
     this.startController = null;

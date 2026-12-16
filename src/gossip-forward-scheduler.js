@@ -1,7 +1,7 @@
 const HASH = /^[a-f0-9]{64}$/;
 const KNOWN = ['bytesPerSecond', 'burstBytes', 'perOriginBytesPerSecond',
   'perSenderBytesPerSecond', 'perPeerBytesPerSecond', 'maxQueuedJobs',
-  'maxQueuedPerOrigin', 'maxQueueMs', 'now', 'authorizePeer'];
+  'maxQueuedPerOrigin', 'maxQueueMs', 'now', 'authorizePeer', 'revokedNodeIds'];
 const MAX_TRACKED_KEYS = 4096;
 
 /**
@@ -57,7 +57,15 @@ export class GossipForwardScheduler {
       throw new TypeError('authorizePeer must be a function');
     }
     this.authorizePeer = options.authorizePeer ?? null;
-    this.revokedPeers = new Set();
+    // Optional revokedNodeIds seed/live Set (docs/ingress-tombstone-seeds.md):
+    // tombstones win over authorizePeer; absent = previous behavior.
+    const seed = options.revokedNodeIds ?? null;
+    if (seed !== null && (!(seed instanceof Set || Array.isArray(seed)) ||
+        seed.size > MAX_TRACKED_KEYS || seed.length > MAX_TRACKED_KEYS ||
+        [...seed].some(id => typeof id !== 'string' || !HASH.test(id)))) {
+      throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 SHA-256 node IDs');
+    }
+    this.revokedPeers = seed instanceof Set ? seed : new Set(seed ?? []);
     this.now = options.now ?? (() => Date.now());
     // Burst scales with each bucket's rate share of the global burst.
     const burstFor = r => this.bytesPerSecond === 0 ? 0
