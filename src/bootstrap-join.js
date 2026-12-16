@@ -169,6 +169,22 @@ export function createBootstrapNode(options = {}) {
     onMessage: async (message, socket) => {
       if (relay && await relay.handle(message, socket)) return;
       const { payload, nodeId } = message;
+      // Inbound peer admission (docs/peer-inbound-authorizer.md): a
+      // not-admitted or tombstoned peer gets no PONG, no exchange
+      // answer, no announce/NAT-probe service and no onMessage --
+      // dropped silently. Relay frames above keep their own gates.
+      // Solicited replies to dials we initiated (e.g. PONG on the
+      // relay-registration path, gated by authorizeRelay, not peer
+      // admission) are not inbound service: exact pending key +
+      // socket + expected identity, else the gate applies.
+      const solicited = [[pendingPing, payload.nonce],
+        [pendingExchange, payload.requestId],
+        [pendingRelayDiscovery, payload.requestId],
+        [pendingNatProbe, payload.requestId]].some(([map, key]) => {
+          const p = typeof key === 'string' ? map.get(key) : null;
+          return p && p.socket === socket && p.expectedNodeId === nodeId;
+        });
+      if (!solicited && !book.admits(nodeId)) return;
       switch (payload.type) {
         case 'PING':
           transport.send(socket, { type: 'PONG', nonce: payload.nonce });
@@ -533,13 +549,14 @@ export function createBootstrapNode(options = {}) {
   // explicit null = disabled for this call (relay registration path,
   // gated by authorizeRelay instead). Exact true admits, else closed.
   const peerAdmitted = (authorizePeer, nodeId) => {
-    const gate = authorizePeer === undefined ? book.authorizePeer
-      : authorizePeer;
-    if (gate === null || gate === undefined) return true;
-    if (typeof gate !== 'function') {
+    if (authorizePeer === undefined) return book.admits(nodeId);
+    if (authorizePeer === null) return true; // relay path, own gate
+    if (typeof authorizePeer !== 'function') {
       throw new TypeError('authorizePeer must be a function');
     }
-    try { return gate(nodeId) === true; } catch { return false; }
+    // Operator tombstone wins over a per-call authorizer.
+    if (book.isRevoked(nodeId)) return false;
+    try { return authorizePeer(nodeId) === true; } catch { return false; }
   };
 
   async function dialPeer(announcement,

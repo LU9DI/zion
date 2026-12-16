@@ -143,6 +143,18 @@ export class PeerBook {
           !this.#admitted(id)) this.#peers.delete(id);
     }
   }
+  /** Operator tombstone check (revokePeer), authorizer-independent. */
+  isRevoked(nodeId) { return this.#revoked.has(nodeId); }
+  /**
+   * Full admission verdict for a peer identity: tombstone wins, then
+   * the optional authorizePeer (exact true, fail-closed). No authorizer
+   * and no tombstone = admitted (previous behavior). Used for inbound
+   * frames and outbound dials alike (docs/peer-inbound-authorizer.md).
+   */
+  admits(nodeId) {
+    return /^[a-f0-9]{64}$/.test(nodeId ?? '') &&
+      !this.#revoked.has(nodeId) && this.#admitted(nodeId);
+  }
   /** Purge a peer now and refuse its future announcements ('revoked'). */
   revokePeer(nodeId) {
     if (!/^[a-f0-9]{64}$/.test(nodeId ?? '')) throw new TypeError('Invalid nodeId');
