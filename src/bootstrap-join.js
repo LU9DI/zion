@@ -677,6 +677,8 @@ export function createBootstrapNode(options = {}) {
     dialDiscovered, registerWithRelay, registerWithRelayPool,
     registerWithDiscoveredRelays, setSelfRelayAnnouncement, openPeerChannel,
     relayStats: () => relay?.stats() ?? null,
+    revokeRelayRegistration: nodeId =>
+      relay?.revokeRegistration(nodeId) ?? false,
     listen: () => transport.listen(),
     close: () => transport.close() });
 }

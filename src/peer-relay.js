@@ -242,21 +242,34 @@ function openRelayPayload(identity, keypair, verified) {
  * default 16x sender): many in-budget senders cannot flood one
  * destination or the relay's aggregate egress. Budgets survive
  * re-registration/reconnect/lease expiry inside their minute window
- * (bounded map, pruned on registration).
+ * (bounded map, pruned on registration). Optional
+ * authorizeRegistration(nodeId) (sync/async, exact true admits, throw
+ * or non-true refuses 'not-admitted' before any slot/budget is
+ * allocated; a refused renewal drops the live registration) lets the
+ * operator enforce voucher admission, e.g.
+ * id => admissionController.isAdmitted(id). Absent = previous
+ * behavior. revokeRegistration(nodeId) drops a live registration
+ * immediately. See docs/relay-registration-admission.md.
  */
 export function createRelayEndpoint(options = {}) {
   const known = ['identity', 'sendFrame', 'serve', 'onRelayMessage',
     'requireE2E', 'maxRegistrations', 'leaseMs', 'maxEnvelopeBytes',
     'maxMessagesPerMinute', 'maxBytesPerMinute',
     'maxInboundMessagesPerMinute', 'maxInboundBytesPerMinute',
-    'maxGlobalMessagesPerMinute', 'maxGlobalBytesPerMinute', 'now'];
+    'maxGlobalMessagesPerMinute', 'maxGlobalBytesPerMinute',
+    'authorizeRegistration', 'now'];
   if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) {
     throw new TypeError('Unknown relay endpoint option');
   }
   const { identity, sendFrame, serve = false, requireE2E = false,
+    authorizeRegistration = null,
     onRelayMessage = async () => {}, now = () => Date.now() } = options;
-  if (typeof requireE2E !== 'boolean') throw new TypeError('Invalid relay endpoint options');
+  if (typeof requireE2E !== 'boolean' ||
+      (authorizeRegistration !== null &&
+        typeof authorizeRegistration !== 'function')) {
+    throw new TypeError('Invalid relay endpoint options');
+  }
   if (!identity?.privateKey || !NODE_ID.test(identity.nodeId ?? '')) {
     throw new TypeError('A node identity is required');
   }
@@ -308,7 +321,7 @@ export function createRelayEndpoint(options = {}) {
   const serverReplay = new ReplayGuard();
   const clientReplay = new ReplayGuard();
   const stats = { registered: 0, forwarded: 0, delivered: 0, refused: 0,
-    keyQueries: 0, encryptedDelivered: 0, rateLimited: 0 };
+    keyQueries: 0, encryptedDelivered: 0, rateLimited: 0, notAdmitted: 0 };
   // Recipient session keys by recipientKeyId, kept until advertisement
   // expiry so a sender with a just-rotated cached key still delivers;
   // pruned on use, never persisted.
@@ -342,13 +355,27 @@ export function createRelayEndpoint(options = {}) {
     });
 
   // --- server side -----------------------------------------------------
-  function handleRegister(nodeId, payload, socket) {
+  async function handleRegister(nodeId, payload, socket) {
     const reply = (ok, extra = {}) => {
       try { sendFrame(socket, { type: 'RELAY_REGISTERED',
         requestId: payload.requestId, ok, ...extra }); } catch { /* dead socket */ }
     };
     if (!REQUEST_ID.test(payload.requestId ?? '')) return;
     if (nodeId === identity.nodeId) { stats.refused++; return reply(false, { reason: 'self-registration' }); }
+    if (authorizeRegistration) {
+      let admitted = false;
+      try { admitted = await authorizeRegistration(nodeId) === true; }
+      catch { admitted = false; }
+      if (!admitted) {
+        // Fail-closed before slot/budget allocation, so refused Sybil
+        // identities cannot fill the registry; a refused renewal also
+        // drops the live registration instead of serving to lease end.
+        registry.delete(nodeId);
+        stats.refused++; stats.notAdmitted++;
+        return reply(false, { reason: 'not-admitted' });
+      }
+      if (socket.destroyed) return;
+    }
     pruneRegistry(); pruneBudgets();
     const existing = registry.get(nodeId);
     if (!existing && registry.size >= maxRegistrations) {
@@ -471,7 +498,7 @@ export function createRelayEndpoint(options = {}) {
     const { payload, nodeId } = message;
     switch (payload.type) {
       case 'RELAY_REGISTER':
-        if (serve) handleRegister(nodeId, payload, socket);
+        if (serve) await handleRegister(nodeId, payload, socket);
         return true;
       case 'RELAY_SEND':
         if (serve) handleSend(nodeId, payload, socket);
@@ -634,6 +661,7 @@ export function createRelayEndpoint(options = {}) {
   }
 
   return Object.freeze({ handle, register,
+    revokeRegistration: nodeId => registry.delete(nodeId),
     stats: () => Object.freeze({ ...stats,
       registrations: (pruneRegistry(), registry.size),
       sessions: sessions.size }) });

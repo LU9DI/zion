@@ -50,7 +50,10 @@ destination-bound envelopes via an operator-chosen reachable relay
 (registration cap, per-sender bandwidth budget, lease/renewal, no
 store-and-forward, replay/forgery refused; per-destination inbound
 and global egress caps plus budgets that survive re-registration/
-reconnect in-window, `docs/relay-anti-flood-caps.md`). Sends are E2E-sealed by
+reconnect in-window, `docs/relay-anti-flood-caps.md`; optional
+`authorizeRegistration` gate enforces operator/voucher admission
+before slot allocation, with immediate revocation,
+`docs/relay-registration-admission.md`). Sends are E2E-sealed by
 default (per-session X25519 + ML-KEM-768 hybrid when supported,
 signed key advertisement the relay cannot substitute, bucket
 padding, fail-closed) and relay selection/failover is diversity-capped
