@@ -4,6 +4,17 @@ import { signPeerMessage, verifyPeerMessage } from './peer-security.js';
 const SHA256_HEX = /^[a-f0-9]{64}$/;
 const REQUEST_ID = /^[a-f0-9]{32}$/;
 
+// Optional tombstone seed (docs/replication-receipt-tombstone-seeds.md):
+// array snapshot or live Set of node ids, at most 4096 entries.
+// Absent/null = previous behavior. A malformed seed is fail-closed.
+export function readNodeTombstoneSeed(seed) {
+  if (seed === null || seed === undefined) return null;
+  const entries = seed instanceof Set ? [...seed] : seed;
+  if (!Array.isArray(entries) || entries.length > 4096 ||
+      entries.some(e => typeof e !== 'string' || !SHA256_HEX.test(e))) return undefined;
+  return seed instanceof Set ? seed : new Set(entries);
+}
+
 const STORE_REQUEST_KEYS = new Set(['type', 'requestId', 'chunkId', 'bytes', 'targetNodeId', 'createdAt', 'expiresAt']);
 
 /** Validate the complete request commitment at the storage boundary, not just its envelope shape. */
@@ -54,8 +65,12 @@ export function createStoreReceipt(identity, request, { storedBytes, now = Date.
  * This proves that the target identity signed a matching acknowledgement; it does not
  * prove that the peer still retains the bytes or will remain available.
  */
-export function verifyStoreReceipt(message, request) {
+export function verifyStoreReceipt(message, request, options = {}) {
   const fail = reason => ({ ok: false, reason });
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Reflect.ownKeys(options).some(k => !['now', 'revokedNodeIds'].includes(k))) return fail('invalid-verification-options');
+  const revokedNodeIds = readNodeTombstoneSeed(options.revokedNodeIds ?? null);
+  if (revokedNodeIds === undefined) return fail('invalid-verification-options');
   const envelopeKeys = ['version', 'nodeId', 'timestamp', 'nonce', 'payload', 'publicKeyPem', 'signature'];
   if (!message || typeof message !== 'object' || Array.isArray(message) ||
       Reflect.ownKeys(message).length !== envelopeKeys.length || Reflect.ownKeys(message).some(key => !envelopeKeys.includes(key))) {
@@ -66,6 +81,8 @@ export function verifyStoreReceipt(message, request) {
   if (!Number.isSafeInteger(message.timestamp) || message.timestamp < 0) return fail('invalid-receipt-timestamp');
   const checked = verifyPeerMessage(message, { now: message.timestamp, maxClockSkewMs: 0 });
   if (!checked.ok) return checked;
+  // Tombstone wins over a valid signature from a revoked node.
+  if (revokedNodeIds?.has(checked.nodeId)) return fail('node-revoked');
   const payload = checked.payload;
   const keys = ['type', 'requestId', 'chunkId', 'storedBytes', 'storedAt'];
   if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
@@ -92,16 +109,25 @@ export function verifyStoreReceipt(message, request) {
  */
 export class ReplicaReceiptTracker {
   constructor(options = {}) {
-    const known = ['now', 'maxPending', 'maxReceiptsPerChunk', 'maxClockSkewMs', 'maxTrackedChunks'];
+    const known = ['now', 'maxPending', 'maxReceiptsPerChunk', 'maxClockSkewMs', 'maxTrackedChunks', 'revokedNodeIds'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown receipt tracker option');
-    const { now = () => Date.now(), maxPending = 10_000, maxReceiptsPerChunk = 100, maxClockSkewMs = 120_000, maxTrackedChunks = 100_000 } = options;
+    const { now = () => Date.now(), maxPending = 10_000, maxReceiptsPerChunk = 100, maxClockSkewMs = 120_000, maxTrackedChunks = 100_000, revokedNodeIds = null } = options;
+    this.revokedNodeIds = readNodeTombstoneSeed(revokedNodeIds);
+    if (this.revokedNodeIds === undefined) throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 node ids');
     if (typeof now !== 'function' || !Number.isSafeInteger(maxPending) || maxPending < 1 || maxPending > 1_000_000 || !Number.isSafeInteger(maxReceiptsPerChunk) || maxReceiptsPerChunk < 1 || maxReceiptsPerChunk > 10_000 || !Number.isSafeInteger(maxClockSkewMs) || maxClockSkewMs < 0 || maxClockSkewMs > 24 * 60 * 60_000 || !Number.isSafeInteger(maxTrackedChunks) || maxTrackedChunks < 1 || maxTrackedChunks > 1_000_000) throw new RangeError('Invalid receipt tracker limits');
     this.now = now; this.maxPending = maxPending; this.maxReceiptsPerChunk = maxReceiptsPerChunk; this.maxClockSkewMs = maxClockSkewMs; this.maxTrackedChunks = maxTrackedChunks;
     this.pending = new Map(); this.receipts = new Map();
   }
 
+  // Re-read (and re-validate) the seed on every use so a live Set can
+  // revoke/unrevoke at runtime; a seed turned malformed fails closed.
+  #revoked() { return readNodeTombstoneSeed(this.revokedNodeIds); }
+
   register(request) {
+    const revoked = this.#revoked();
+    if (revoked === undefined) throw new TypeError('revokedNodeIds seed is malformed');
+    if (revoked?.has(request?.targetNodeId)) throw new Error('node-revoked');
     const now = this.now();
     const requestCheck = validateStoreRequest(request, { now, maxTtlMs: 10 * 60_000, expectedBytes: request?.bytes });
     if (!requestCheck.ok) throw new TypeError(`Invalid or expired store request: ${requestCheck.reason}`);
@@ -126,6 +152,11 @@ export class ReplicaReceiptTracker {
         Reflect.ownKeys(p).length !== receiptKeys.length || Reflect.ownKeys(p).some(key => !receiptKeys.includes(key)) ||
         p.type !== 'STORE_RECEIPT' || !REQUEST_ID.test(p.requestId ?? '') || !SHA256_HEX.test(p.chunkId ?? '') ||
         !Number.isSafeInteger(p.storedBytes) || p.storedBytes < 33 || !Number.isSafeInteger(p.storedAt)) return { ok: false, reason: 'invalid-receipt' };
+    const revoked = this.#revoked();
+    if (revoked === undefined) return { ok: false, reason: 'invalid-revocation-seed' };
+    // Tombstone wins over a valid signature; the pending request is kept
+    // so lifting the seed within its window can still accept the receipt.
+    if (revoked?.has(checked.nodeId)) return { ok: false, reason: 'node-revoked' };
     const request = this.pending.get(p.requestId);
     if (!request) return { ok: false, reason: 'unknown-or-consumed-request' };
     if (request.expiresAt < now) { this.pending.delete(p.requestId); return { ok: false, reason: 'expired-request' }; }
@@ -142,8 +173,16 @@ export class ReplicaReceiptTracker {
     return { ok: true, receipt };
   }
 
-  confirmedNodeIds(chunkId) { if (!SHA256_HEX.test(chunkId ?? '')) return Object.freeze([]); return Object.freeze((this.receipts.get(chunkId) ?? []).map(r => r.nodeId)); }
-  confirmedCount(chunkId) { if (!SHA256_HEX.test(chunkId ?? '')) return 0; return (this.receipts.get(chunkId) ?? []).length; }
+  // Receipts from nodes tombstoned after acceptance stop counting toward
+  // replication while the seed lists them; entries are kept, so lifting
+  // the seed restores them. A malformed live seed counts nothing.
+  confirmedNodeIds(chunkId) {
+    if (!SHA256_HEX.test(chunkId ?? '')) return Object.freeze([]);
+    const revoked = this.#revoked();
+    if (revoked === undefined) return Object.freeze([]);
+    return Object.freeze((this.receipts.get(chunkId) ?? []).filter(r => !revoked?.has(r.nodeId)).map(r => r.nodeId));
+  }
+  confirmedCount(chunkId) { return this.confirmedNodeIds(chunkId).length; }
   isFullyReplicated(chunkId, desiredReplicas = 3) {
     if (!SHA256_HEX.test(chunkId ?? '') || !Number.isSafeInteger(desiredReplicas) || desiredReplicas < 1) throw new TypeError('Invalid replication query');
     return this.confirmedCount(chunkId) >= desiredReplicas;
