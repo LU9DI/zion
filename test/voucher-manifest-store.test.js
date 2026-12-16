@@ -60,7 +60,7 @@ test('M1: manifest survives restart; restarted instance recovers and probes', as
   const placed = await adm.place({ leaseId: fleet[0].lease.leaseId, data });
   assert.equal(placed.ok, true, JSON.stringify(placed));
   const state = readState(storeDir);
-  assert.equal(state.version, 6);
+  assert.equal(state.version, 7);
   assert.equal(state.manifests[placed.manifestId].shards.length, 20);
   assert.equal(state.manifests[placed.manifestId].ownerNodeId, fleet[0].peer.nodeId);
 
@@ -173,7 +173,7 @@ test('M5: v2 store migrates to current schema on write with empty manifests', as
   assert.equal(adm.leaseOf(old.nodeId).usedBytes, 5);
   redeem(adm, issuer, createNodeIdentity(), 'new');
   const migrated = readState(storeDir);
-  assert.equal(migrated.version, 6);
+  assert.equal(migrated.version, 7);
   assert.deepEqual(migrated.manifests, {});
   assert.equal(migrated.leases['a'.repeat(64)].usedBytes, 5);
 });

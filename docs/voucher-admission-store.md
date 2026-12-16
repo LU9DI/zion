@@ -218,3 +218,17 @@ survives restart; a busy/unavailable store rejects without changing
 the revoked set. Semantics and criteria V1–V6:
 `docs/VOUCHER_STORE_ADMISSION.md`. Not claimed: revocation
 distribution/gossip between hosts, or any peer-triggered revocation.
+
+## Persistent issuer revocation (schema v7)
+
+Schema v7 persists `revokedIssuers` (operator-revoked issuer nodeIds;
+v1–v6 files read with none and migrate on write; duplicate/invalid
+entries fail closed byte-unchanged). `revokeIssuer` /
+`reinstateIssuer` commit in one locked transaction against fresh
+on-disk state, and redemption/renewal re-checks the set inside the
+same transaction that would burn the nullifier, so a revocation by
+one process binds every process sharing the store and survives
+restart; a busy/unavailable store rejects without changing the set.
+Existing leases are untouched. Semantics and criteria I1–I3:
+`docs/VOUCHER_STORE_ADMISSION.md`. Not claimed: revocation
+distribution/gossip between hosts, or any peer-triggered revocation.

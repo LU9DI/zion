@@ -105,6 +105,24 @@ issuer allowlist fails closed. Wire redemption is opt-in on both ends of
   without it, revocation is in-process only. Who gets revoked remains
   an operator decision; no revocation gossip/distribution is claimed.
 
+- **Issuer revocation** (operator-local, no wire message): the trust
+  window (`notAfter`) is scheduled in config; a compromised issuer key
+  needs incident response without a config edit/restart.
+  `revokeIssuer(nodeId)` / `reinstateIssuer(nodeId)` are local operator
+  calls; revoking an issuer that is not in the pinned allowlist rejects
+  `unknown-issuer` (typo protection, no mutation), while reinstating a
+  persisted revocation works even after the issuer leaves the config.
+  While revoked, every fresh redemption and renewal presenting that
+  issuer's voucher rejects `issuer-revoked` with the voucher unburned
+  (checked against fresh on-disk state inside the store transaction).
+  Existing leases minted by the issuer keep admission until expiry —
+  revocation stops new trust, it does not mass-evict subjects; the
+  operator revokes individual subjects for that — but they cannot
+  renew with the revoked issuer (renewal via another trusted issuer
+  still works). Reinstatement restores redemption of the same unburned
+  voucher. With `admissionStoreDir` the set persists transactionally
+  (schema v7); without it, in-process only. No distribution claimed.
+
 ## Pre-registered criteria and evidence
 
 `test/voucher-store-admission.test.js` (in-process model, injected/default
@@ -175,7 +193,7 @@ launch-readiness claim. Wire redemption is opt-in and genesis-handshake
 only; the lease receipt and lease renewal are opt-in (renewal consumes
 a fresh voucher; no free extension) (nullifier+lease issuance, quota
 accounting, manifests/shard placement records, and repair-attempt windows persist only with opt-in
-`admissionStoreDir`, same host, schema v6), no mTLS change (still not
+`admissionStoreDir`, same host, schema v7), no mTLS change (still not
 default), no relay or bootstrap change. Next blocker: the operator
 decision of who the initial issuers are and what policy they get (enforcement machinery
 exists; the governance choice does not).

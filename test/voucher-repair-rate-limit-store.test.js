@@ -126,11 +126,12 @@ test('R4: corrupt attempts fail closed byte-unchanged; v4 migrates to v5', async
   v4.version = 4;
   delete v4.repairAttempts;
   delete v4.revokedSubjects;
+  delete v4.revokedIssuers;
   writeFileSync(file, `${JSON.stringify(v4)}\n`);
   const migrated = admission(issuer, storeDir, clock, { transport: adm.transport });
   redeem(migrated, issuer, createNodeIdentity(), 'domain-new', clock);
   const after = readState(storeDir);
-  assert.equal(after.version, 6);
+  assert.equal(after.version, 7);
   assert.deepEqual(after.repairAttempts, {});
 });
 

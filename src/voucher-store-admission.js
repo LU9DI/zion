@@ -299,6 +299,7 @@ export class VoucherStoreAdmission {
     this.leaseBySubject = new Map(); // subjectNodeId -> leaseId (latest)
     this.manifests = new Map(); // manifestId -> manifest
     this.revokedSubjects = new Set(); // operator-revoked nodeIds
+    this.revokedIssuers = new Set(); // operator-revoked issuer nodeIds
     this.creditedSamples = new Set(); // manifestId:index:segment:nodeId
     this.repairAttempts = new Map(); // manifestId -> [timestamps]
     this.memory = new Map(); // nodeId -> Map key -> Buffer (default transport)
@@ -352,6 +353,56 @@ export class VoucherStoreAdmission {
   revokeSubject(subjectNodeId) { return this.#setRevoked(subjectNodeId, true); }
   reinstateSubject(subjectNodeId) { return this.#setRevoked(subjectNodeId, false); }
 
+  /**
+   * Operator-local issuer revocation (incident response for a
+   * compromised issuer key; no wire message, never peer-triggered):
+   * fresh redemption/renewal from the issuer rejects unburned, while
+   * leases it already minted keep admission until expiry — stopping
+   * new trust must not mass-evict subjects. Revoking an issuer outside
+   * the pinned allowlist rejects `unknown-issuer` (typo protection);
+   * reinstating a persisted revocation works even after the issuer
+   * leaves the config, so the set can always be cleaned up.
+   */
+  revokeIssuer(issuerNodeId) { return this.#setIssuerRevoked(issuerNodeId, true); }
+  reinstateIssuer(issuerNodeId) { return this.#setIssuerRevoked(issuerNodeId, false); }
+
+  #setIssuerRevoked(issuerNodeId, revoke) {
+    const reject = reason => Object.freeze({ ok: false, reason });
+    if (!this.enabled) return reject('disabled');
+    if (!ID.test(issuerNodeId ?? '')) return reject('invalid-issuer');
+    if (this.admissionStore) {
+      let outcome;
+      try {
+        outcome = this.admissionStore.transact(state => {
+          const has = state.revokedIssuers.includes(issuerNodeId);
+          if (revoke === has) {
+            return { commit: false, result: { reason: revoke ? 'already-revoked' : 'not-revoked', state } };
+          }
+          if (revoke && !this.issuers.has(issuerNodeId)) {
+            return { commit: false, result: { reason: 'unknown-issuer', state } };
+          }
+          state.revokedIssuers = revoke
+            ? [...state.revokedIssuers, issuerNodeId]
+            : state.revokedIssuers.filter(id => id !== issuerNodeId);
+          return { commit: true, result: { reason: null, state } };
+        });
+      } catch (e) {
+        return reject(e?.code === 'admission-store-busy'
+          ? 'admission-store-busy' : 'admission-store-unavailable');
+      }
+      this.#adoptState(outcome.state);
+      if (outcome.reason) return reject(outcome.reason);
+    } else {
+      if (revoke === this.revokedIssuers.has(issuerNodeId)) {
+        return reject(revoke ? 'already-revoked' : 'not-revoked');
+      }
+      if (revoke && !this.issuers.has(issuerNodeId)) return reject('unknown-issuer');
+      if (revoke) this.revokedIssuers.add(issuerNodeId);
+      else this.revokedIssuers.delete(issuerNodeId);
+    }
+    return Object.freeze({ ok: true, issuerNodeId, revoked: revoke });
+  }
+
   #setRevoked(subjectNodeId, revoke) {
     const reject = reason => Object.freeze({ ok: false, reason });
     if (!this.enabled) return reject('disabled');
@@ -399,6 +450,7 @@ export class VoucherStoreAdmission {
   #adoptState(state) {
     this.nullifiers = new Set(state.nullifiers);
     this.revokedSubjects = new Set(state.revokedSubjects ?? []);
+    this.revokedIssuers = new Set(state.revokedIssuers ?? []);
     this.creditedSamples = new Set(state.creditedSamples ?? []);
     // Disk is authoritative for manifests too; deep-copy so later local
     // mutation (repair) cannot alias the committed snapshot.
@@ -581,6 +633,9 @@ export class VoucherStoreAdmission {
           if (state.revokedSubjects.includes(v.subjectNodeId)) {
             return { commit: false, result: { reason: 'subject-revoked', state } };
           }
+          if (state.revokedIssuers.includes(v.issuerNodeId)) {
+            return { commit: false, result: { reason: 'issuer-revoked', state } };
+          }
           // Same semantics as #activeLease: only the subject's latest
           // lease counts, and only while unexpired.
           const latest = Object.values(state.leases)
@@ -612,6 +667,7 @@ export class VoucherStoreAdmission {
         lease: this.#leaseView(this.leases.get(outcome.leaseId)) });
     }
     if (this.revokedSubjects.has(v.subjectNodeId)) return reject('subject-revoked');
+    if (this.revokedIssuers.has(v.issuerNodeId)) return reject('issuer-revoked');
     const active = this.#activeLease(v.subjectNodeId, now);
     if (active && !renewLease) return reject('already-admitted');
     if (this.nullifiers.has(nullifier)) return reject('replay');
@@ -667,6 +723,7 @@ export class VoucherStoreAdmission {
       earnedQuotaBytes: Math.min(lease.quotaBytes, lease.creditedBytes),
       issuedAt: lease.issuedAt, expiresAt: lease.expiresAt, ttlMs: lease.ttlMs,
       revoked: this.revokedSubjects.has(lease.subjectNodeId),
+      issuerRevoked: lease.issuerNodeId != null && this.revokedIssuers.has(lease.issuerNodeId),
       shards: Object.freeze(lease.shards.map(s => Object.freeze({ ...s }))),
     });
   }
@@ -1121,6 +1178,7 @@ export class VoucherStoreAdmission {
     const repairAttempts = [...this.repairAttempts.entries()]
       .map(([id, attempts]) => [id, [...attempts]]).sort();
     return sha256(JSON.stringify({ nullifiers: [...this.nullifiers].sort(), leases, manifests,
-      repairAttempts, revokedSubjects: [...this.revokedSubjects].sort() }));
+      repairAttempts, revokedSubjects: [...this.revokedSubjects].sort(),
+      revokedIssuers: [...this.revokedIssuers].sort() }));
   }
 }

@@ -83,7 +83,7 @@ test('V1+V6: revoke ends admission; presentations unburned; reinstate restores, 
   assert.equal(off.stateDigest(), offBefore);
 });
 
-test('V2: revocation persists (schema v6), binds second instance, corrupt fails closed, v5 migrates', t => {
+test('V2: revocation persists (schema v7), binds second instance, corrupt fails closed, v5 migrates', t => {
   const dir = mkdtempSync(path.join(tmpdir(), 'zion-revoke-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const storeDir = path.join(dir, 'store');
@@ -94,7 +94,7 @@ test('V2: revocation persists (schema v6), binds second instance, corrupt fails 
   assert.equal(adm.revokeSubject(subject.nodeId).ok, true);
   const file = path.join(storeDir, 'admission.json');
   const state = JSON.parse(readFileSync(file, 'utf8'));
-  assert.equal(state.version, 6);
+  assert.equal(state.version, 7);
   assert.deepEqual(state.revokedSubjects, [subject.nodeId]);
 
   // Restart + second instance: revoked, fresh voucher unburned.
@@ -119,11 +119,12 @@ test('V2: revocation persists (schema v6), binds second instance, corrupt fails 
   const v5 = JSON.parse(readFileSync(file, 'utf8'));
   v5.version = 5;
   delete v5.revokedSubjects;
+  delete v5.revokedIssuers;
   writeFileSync(file, `${JSON.stringify(v5)}\n`);
   const migrated = admission([entry(issuer)], { admissionStoreDir: storeDir });
   assert.equal(migrated.isAdmitted(subject.nodeId), true);
   assert.equal(migrated.revokeSubject(subject.nodeId).ok, true);
-  assert.equal(JSON.parse(readFileSync(file, 'utf8')).version, 6);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).version, 7);
 });
 
 test('V3: revocation frees per-issuer capacity', () => {
