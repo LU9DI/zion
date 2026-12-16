@@ -39,7 +39,17 @@ const pack = validateAlphaOperatorPack({
   metricsGate: { minAvailability: 0.99, maxReconnectMs: 60_000,
     requireAuthRefusal: true },
   killSwitch: 'trust-manifest-operator-only',
+  deliveryPolicy: 'relay-first',
 });
+const relayFirstDecisions = [
+  { natClassification: 'inbound-verified', directReachable: true,
+    relayAvailable: true, policy: 'relay-first' },
+  { natClassification: 'inbound-verified', directReachable: true,
+    relayAvailable: true, policy: 'relay-first',
+    authenticatedViaRelay: true, directPromotionApproved: true },
+  { natClassification: 'inbound-verified', directReachable: true,
+    relayAvailable: false, policy: 'relay-first' },
+].map(input => ({ ...input, ...decideDeliveryPath(input) }));
 const gates = {
   sybilAllowlistZero: sybilEclipse[3].acceptedSybil === 0 &&
     sybilEclipse[3].honestRetained === 2,
@@ -52,10 +62,16 @@ const gates = {
     d => d.holePunchAttempted === false) &&
     fallbackDecisions[1].path === 'relay-fallback' &&
     fallbackDecisions[3].path === 'fail-closed',
+  relayFirstAlpha: relayFirstDecisions[0].path === 'relay' &&
+    relayFirstDecisions[1].path === 'direct' &&
+    relayFirstDecisions[1].stage === 'promoted' &&
+    relayFirstDecisions[2].path === 'fail-closed' &&
+    relayFirstDecisions.every(d => d.holePunchAttempted === false),
   operatorPackValid: pack.ok,
 };
 const report = { milestone: 'alpha-stress-local', sybilEclipse,
-  providerCorrelation, fallbackDecisions, operatorPack: pack, gates,
+  providerCorrelation, fallbackDecisions, relayFirstDecisions,
+  operatorPack: pack, gates,
   ok: Object.values(gates).every(Boolean) };
 console.log(JSON.stringify(report, null, 2));
 process.exit(report.ok ? 0 : 1);

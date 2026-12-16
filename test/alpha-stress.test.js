@@ -36,6 +36,40 @@ test('fallback: verified direct, NAT to relay, no relay fail-closed', () => {
     { natClassification: 'hole-punched-maybe' }), TypeError);
 });
 
+test('relay-first: relay initial, promotion gated, no silent direct', () => {
+  const base = { policy: 'relay-first', relayAvailable: true };
+  // Even inbound-verified + reachable starts on relay in the alpha.
+  const initial = decideDeliveryPath({ ...base,
+    natClassification: 'inbound-verified', directReachable: true });
+  assert.equal(initial.path, 'relay');
+  assert.equal(initial.stage, 'initial');
+  assert.equal(initial.holePunchAttempted, false);
+  // Promotion needs authenticated relay session AND operator approval
+  // AND verified endpoint; each missing leg keeps relay.
+  for (const extra of [{}, { authenticatedViaRelay: true },
+    { directPromotionApproved: true },
+    { authenticatedViaRelay: true, directPromotionApproved: true,
+      natClassification: 'outbound-only-relay-required' }]) {
+    assert.equal(decideDeliveryPath({ ...base,
+      natClassification: 'inbound-verified', directReachable: true,
+      ...extra }).path, 'relay', JSON.stringify(extra));
+  }
+  const promoted = decideDeliveryPath({ ...base,
+    natClassification: 'inbound-verified', directReachable: true,
+    authenticatedViaRelay: true, directPromotionApproved: true });
+  assert.equal(promoted.path, 'direct');
+  assert.equal(promoted.stage, 'promoted');
+  // No relay + no promotion: fail closed, never silent direct.
+  assert.equal(decideDeliveryPath({ policy: 'relay-first',
+    natClassification: 'inbound-verified', directReachable: true,
+    relayAvailable: false }).path, 'fail-closed');
+  // Default policy unchanged; unknown policy refused.
+  assert.equal(decideDeliveryPath({ natClassification: 'inbound-verified',
+    directReachable: true, relayAvailable: true }).path, 'direct');
+  assert.throws(() => decideDeliveryPath({ policy: 'punch-first' }),
+    TypeError);
+});
+
 test('sybil/eclipse: caps bound local floods, allowlist bounds all', () => {
   const rows = simulateSybilEclipse({ flood: 200 });
   assert.deepEqual(rows.map(r => r.acceptedSybil), [4, 32, 200, 0]);
@@ -76,6 +110,7 @@ const pack = () => ({
   metricsGate: { minAvailability: 0.99, maxReconnectMs: 60_000,
     requireAuthRefusal: true },
   killSwitch: 'trust-manifest-operator-only',
+  deliveryPolicy: 'relay-first',
 });
 
 test('operator pack: diverse 3 hosts pass, templates/correlation fail', () => {
@@ -94,6 +129,10 @@ test('operator pack: diverse 3 hosts pass, templates/correlation fail', () => {
   const noKill = pack();
   noKill.trustSequencePlan = { initial: 2, killSwitch: 2 };
   assert.equal(validateAlphaOperatorPack(noKill).ok, false);
+  const directFirst = pack();
+  directFirst.deliveryPolicy = 'direct-first';
+  assert.ok(validateAlphaOperatorPack(directFirst).problems
+    .some(p => p.startsWith('deliveryPolicy-must-be-relay-first')));
   const twoRelays = pack();
   twoRelays.hosts[0].role = 'bootstrap+relay';
   assert.equal(validateAlphaOperatorPack(twoRelays).ok, false);

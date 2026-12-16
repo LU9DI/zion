@@ -45,13 +45,22 @@ that is missing or downgraded; relay and peer discovery stay opt-in.
   are retained. A closed alpha therefore runs allowlist-first;
   opening discovery to untrusted identities re-opens the 200/200
   number and is a separate decision.
-- NAT: no hole punching is implemented and none is attempted.
-  `decideDeliveryPath` sends inbound-verified endpoints direct and
-  every other classification (outbound-only, endpoint-dependent
-  mapping, private-observed, probe-failed) to relay, or fail-closed
-  with no relay. The harness measures the chain: inbound direct to
+- NAT / relay-first: no hole punching is implemented and none is
+  attempted. The alpha pack requires `deliveryPolicy: 'relay-first'`
+  (the validator refuses `direct-first` for the alpha): relay is the
+  initial path for every peer, even inbound-verified -- first contact
+  never exposes or depends on a direct endpoint. Promotion to direct
+  is a later explicit step requiring all of an authenticated session
+  already established via relay, operator approval, a verified
+  reachable endpoint, and inbound-verified classification; missing
+  any leg stays on relay, and no relay + no promotion fails closed
+  instead of silently downgrading to direct. NAT/hole-punch work, if
+  ever approved, comes after the relay-first alpha proves out, not
+  before. (The default `direct-first` policy is unchanged outside
+  the alpha pack.) The harness measures the chain: inbound direct to
   a NAT endpoint 0/2, decision `relay-fallback`, relay delivery
-  35/35 encrypted.
+  35/35 encrypted; `npm run alpha:stress` gates the relay-first
+  decisions (initial relay / promoted direct / fail-closed).
 - Churn: SIGKILL of a public node and of the relay node, restart
   with the same identity, rejoin/re-register, direct and relay
   recovery; direct delivery continues while the relay is down.
@@ -96,6 +105,21 @@ that is missing or downgraded; relay and peer discovery stay opt-in.
 The 72h canary gate (accelerated local equivalent with churn,
 revocation, and stranger probes during the soak, plus the external
 72h plan and thresholds) is `docs/canary-72h.md`.
+
+## Checklist: hosts / CA / governance (Lucas decisions, no cost taken)
+
+- [ ] 3 hosts: providers, regions, public IPs, budget cap (pack
+  preflight refuses same-provider/region/subnet and placeholders).
+- [ ] CA/issuer for `zion:node:<nodeId>` certs + root-key custody,
+  rotation and revocation procedure.
+- [ ] Genesis, operator pin, bootstrap/relay allowlist, trust
+  sequence plan incl. kill-switch sequence, who may revoke.
+- [ ] Direct-promotion approval policy under relay-first (who/what
+  approves promotion off relay, per peer or per cohort).
+- [ ] Announcement-TTL policy for runs longer than 1 h (hourly
+  re-issue vs reviewed TTL change; see `docs/canary-72h.md`).
+- [ ] Whether public mode ever becomes default (separate decision;
+  alpha is opt-in, fail-closed, allowlist-first).
 
 Still open and not claimed here: real NAT/CGNAT and WAN behavior,
 hole punching, public bootstrap diversity beyond 3 hosts,
