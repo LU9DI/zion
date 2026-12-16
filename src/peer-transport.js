@@ -7,6 +7,7 @@ import { calculateNetworkId, validateGenesisDocument } from './protocol-genesis.
 import { validateProtocolOperation } from './protocol-operation-validator.js';
 import { assessTlsMaterial, normalizeTlsFingerprint, peerCertificateFingerprint, peerCertificateNodeId } from './tls-identity.js';
 import { createHandshakeRedemptionProof, createLeaseReceipt, validateLeaseReceipt } from './voucher-store-admission.js';
+import { classifyHost } from './peer-discovery.js';
 
 const MAX_FRAME_BYTES = 256 * 1024;
 const isLoopbackAddress = host => {
@@ -40,6 +41,13 @@ const RELAY_TYPES = ['RELAY_REGISTER', 'RELAY_REGISTERED', 'RELAY_SEND', 'RELAY_
 // see gossip-mesh.js. Reveals chunk/peer hashes to connected peers.
 const GOSSIP_TYPES = ['GOSSIP_EVENT'];
 
+/** Rate-limit bucket key for a peer address: IPv4 /24, IPv6 /64
+ * (IPv4-mapped IPv6 collapses to its IPv4 /24). Null for anything that
+ * is not an IP literal, so callers can fail closed. */
+export function subnetRateLimitKey(address) {
+  return classifyHost(address)?.subnet ?? null;
+}
+
 /**
  * Minimal authenticated newline-framed TCP transport.
  * Defaults to loopback; remote binding must be an explicit operator decision.
@@ -64,8 +72,13 @@ export class PeerTransport {
     // Tier 0: cheap per-socket budget checked BEFORE signature verification, so unsigned/forged floods cannot burn CPU.
     socketRateLimiter = new PeerRateLimiter({ capacity: 256, refillPerSecond: 200 }),
     // Global pre-verification budget caps CPU across rapid reconnects that obtain fresh socket IDs.
-    globalRateLimiter = new PeerRateLimiter({ capacity: 4096, refillPerSecond: 2000, maxPeers: 1 }), transferScheduler = null,
-    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, requireTlsIdentityBinding = false, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null, authorizePeer = null, revokedNodeIds = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'requireTlsIdentityBinding', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt', 'authorizePeer', 'revokedNodeIds'], 'peer transport');
+    globalRateLimiter = new PeerRateLimiter({ capacity: 4096, refillPerSecond: 2000, maxPeers: 1 }),
+    // Tier 0b (opt-in, default off): aggregate pre-verification budget per
+    // source subnet (/24 v4, /64 v6). Per-peer/per-socket tiers reset when
+    // an attacker rotates identities or sockets from one subnet; this tier
+    // does not. The public-network profile forces it on.
+    subnetRateLimiter = null, transferScheduler = null,
+    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, requireTlsIdentityBinding = false, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null, authorizePeer = null, revokedNodeIds = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'subnetRateLimiter', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'requireTlsIdentityBinding', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt', 'authorizePeer', 'revokedNodeIds'], 'peer transport');
     if (!identity?.privateKey || typeof identity.nodeId !== 'string') throw new TypeError('A node identity is required');
     if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid bind address');
     if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 256) throw new RangeError('Invalid transport limits');
@@ -73,6 +86,9 @@ export class PeerTransport {
     if (!Number.isSafeInteger(frameAssemblyTimeoutMs) || frameAssemblyTimeoutMs < 100 || frameAssemblyTimeoutMs > 60_000) throw new RangeError('Invalid frame assembly timeout');
     if (!Number.isSafeInteger(admissionRecheckIntervalMs) || admissionRecheckIntervalMs < 0 || admissionRecheckIntervalMs > 3_600_000) throw new RangeError('Invalid admission recheck interval');
     if (typeof onMessage !== 'function') throw new TypeError('onMessage must be a function');
+    if (subnetRateLimiter !== null && typeof subnetRateLimiter?.allow !== 'function') {
+      throw new TypeError('subnetRateLimiter must be null or a rate limiter with allow()');
+    }
     // Opt-in peer authorizer + tombstones (default off; docs/peer-transport-authorizer.md):
     // authorizePeer(nodeId) synchronous exact-true fail-closed; revokedNodeIds
     // (array snapshot or live Set) wins over authorizer/allowlist/controller.
@@ -190,7 +206,7 @@ export class PeerTransport {
     if (allowRelay) for (const type of RELAY_TYPES) this.allowedTypes.add(type);
     if (allowGossip) for (const type of GOSSIP_TYPES) this.allowedTypes.add(type);
     this.allowHaveWant = allowHaveWant; this.allowContentRevocation = allowContentRevocation; this.allowPeerDiscovery = allowPeerDiscovery; this.allowRelay = allowRelay; this.allowGossip = allowGossip; this.trustedPeerIds = trustedPeerIds === null ? null : new Set(trustedPeerIds); this.onMessage = onMessage;
-    this.replayGuard = replayGuard; this.rateLimiter = rateLimiter; this.unauthenticatedRateLimiter = unauthenticatedRateLimiter; this.socketRateLimiter = socketRateLimiter; this.globalRateLimiter = globalRateLimiter; this.transferScheduler = transferScheduler; this.now = now;
+    this.replayGuard = replayGuard; this.rateLimiter = rateLimiter; this.unauthenticatedRateLimiter = unauthenticatedRateLimiter; this.socketRateLimiter = socketRateLimiter; this.globalRateLimiter = globalRateLimiter; this.subnetRateLimiter = subnetRateLimiter; this.transferScheduler = transferScheduler; this.now = now;
     this.networkId = this.genesis ? calculateNetworkId(this.genesis) : null;
     this.connections = new Set(); this.inFlightMessages = new Set(); this.pendingConnections = 0; this.pendingOutboundSockets = new Set(); this.pendingOutboundSettlements = new Set(); this.serverSockets = new Set(); this.pendingInboundTlsSockets = new Set(); this.server = null; this.started = false; this.starting = false; this.closing = false; this.quarantined = false; this.closeOperations = 0; this.closeCompletion = null;
     this.removeQuarantineListener = this.networkMode === 'official' && typeof integrityGuard.addQuarantineListener === 'function'
@@ -654,11 +670,25 @@ export class PeerTransport {
     // Apply the cheap socket budget before parsing attacker-controlled JSON, checking integrity state,
     // deriving public keys, or verifying signatures. Frame length was already bounded by the parser.
     if (!(await this.#admitWithinRate(socket, this.socketRateLimiter, socket.__zionSession?.id ?? 'socket'))) { socket.destroy(); return; }
+    // Opt-in subnet tier, still before parsing/signature work: identity or
+    // socket rotation inside one /24 (v4) or /64 (v6) shares one budget.
+    // An unidentifiable source address fails closed when the tier is on.
+    let subnetKey = null;
+    if (this.subnetRateLimiter) {
+      subnetKey = subnetRateLimitKey(socket.remoteAddress);
+      if (!subnetKey) { socket.destroy(); return; }
+      if (!(await this.#admitWithinRate(socket, this.subnetRateLimiter, subnetKey))) { socket.destroy(); return; }
+      if (socket.destroyed) { this.subnetRateLimiter.refund?.(subnetKey); return; }
+    }
     // Per-socket budgets reset on reconnect; a shared global budget bounds aggregate signature work across churn.
     if (!(await this.#admitWithinRate(socket, this.globalRateLimiter, 'global'))) { socket.destroy(); return; }
     // The async admission continuation may lose a race with close/quarantine. Refund the
-    // global token too: cancelled frames never reached parsing or cryptographic work.
-    if (socket.destroyed) { this.globalRateLimiter.refund?.('global'); return; }
+    // global/subnet tokens too: cancelled frames never reached parsing or cryptographic work.
+    if (socket.destroyed) {
+      this.globalRateLimiter.refund?.('global');
+      if (subnetKey) this.subnetRateLimiter.refund?.(subnetKey);
+      return;
+    }
     if (this.networkMode === 'official') await this.integrityGuard.checkHealthy();
     // Integrity checks may yield while close() or quarantine destroys the socket.
     // Do not spend CPU parsing/verifying a frame whose connection is no longer live.
