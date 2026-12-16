@@ -43,7 +43,9 @@ fences inbound; own revoked cert refuses startup.
 ## Still open (launch checklist stays unchecked)
 
 Production issuance (who runs the CA, proof of nodeId possession at
-issuance), revocation distribution/freshness (CRL/OCSP or signed
-denylist gossip), automated renewal scheduling, and any non-loopback
+issuance), revocation distribution/freshness beyond the signed, TTL-bounded
+trust manifest the public profile now requires
+(`src/trust-manifest.js`; no CRL/OCSP or denylist gossip),
+automated renewal scheduling, and any non-loopback
 or multi-operator evidence. mTLS remains opt-in; making it default is
 an owner decision.

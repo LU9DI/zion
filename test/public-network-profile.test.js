@@ -8,6 +8,7 @@ import { PeerTransport } from '../src/peer-transport.js';
 import { createNodeIdentity } from '../src/peer-security.js';
 import { createPeerAnnouncement } from '../src/peer-discovery.js';
 import { createBootstrapManifest } from '../src/bootstrap-manifest.js';
+import { createTrustManifest } from '../src/trust-manifest.js';
 import { calculateNetworkId } from '../src/protocol-genesis.js';
 import { validatePublicNetworkProfile, createPublicNetworkNode,
   createPublicNetworkRelayEndpoint }
@@ -59,12 +60,17 @@ function fixture(t) {
     sequence: 1,
     announcements: [createPeerAnnouncement(
       { identity: seed, host: '8.8.8.8', port: 4747 })] });
+  const trustManifestFor = (overrides = {}) => createTrustManifest({
+    operatorIdentity: operator, sequence: 1,
+    networkId: calculateNetworkId(g).slice('zion:'.length),
+    trustedPeerIds: [seed.nodeId], ...overrides });
   const base = { identity, host: '8.8.4.4', port: 4747,
     protocolGenesis: g, integrityGuard: guard(),
     tlsOptions: material(dir, identity.nodeId),
-    trustedPeerIds: [seed.nodeId], bootstrapManifest: manifest,
+    trustManifest: trustManifestFor(), trustMinSequence: 1,
+    bootstrapManifest: manifest,
     pinnedOperatorNodeId: operator.nodeId, bootstrapMinSequence: 1 };
-  return { base, identity, operator, seed, dir };
+  return { base, identity, operator, seed, dir, trustManifestFor };
 }
 
 test('valid profile forces official+mTLS binding and constructs without listening', { skip: !openssl }, t => {
@@ -84,7 +90,7 @@ test('valid profile forces official+mTLS binding and constructs without listenin
 });
 
 test('every downgrade is refused at construction', { skip: !openssl }, t => {
-  const { base, identity, seed, operator } = fixture(t);
+  const { base, identity, seed, operator, trustManifestFor } = fixture(t);
   const bad = [
     [{ networkMode: 'legacy' }, /networkMode downgrade/],
     [{ requireTlsIdentityBinding: false }, /requireTlsIdentityBinding downgrade/],
@@ -95,9 +101,19 @@ test('every downgrade is refused at construction', { skip: !openssl }, t => {
     [{ tlsOptions: { ...base.tlsOptions, ca: undefined } }, /tlsOptions\.ca/],
     [{ tlsOptions: { ...base.tlsOptions, rejectUnauthorized: false } }, /may only carry/],
     [{ tlsOptions: { ...base.tlsOptions, checkServerIdentity: () => undefined } }, /may only carry/],
-    [{ trustedPeerIds: [] }, /trustedPeerIds must be non-empty/],
-    [{ trustedPeerIds: null }, /trustedPeerIds must be an array/],
-    [{ trustedPeerIds: [identity.nodeId, seed.nodeId] }, /own nodeId/],
+    [{ trustedPeerIds: [seed.nodeId] }, /unknown option/],
+    [{ relayNodeIds: [seed.nodeId] }, /unknown option/],
+    [{ revokedNodeIds: [] }, /unknown option/],
+    [{ trustManifest: null }, /trustManifest is required/],
+    [{ trustMinSequence: undefined }, /trustMinSequence/],
+    [{ trustMinSequence: 2 }, /trust manifest refused: manifest-rollback/],
+    [{ trustManifest: { ...base.trustManifest,
+        trustedPeerIds: [operator.nodeId] } }, /invalid-signature/],
+    [{ trustManifest: trustManifestFor(
+        { trustedPeerIds: [identity.nodeId, seed.nodeId] }) }, /own nodeId/],
+    [{ trustManifest: trustManifestFor(
+        { issuedAt: Date.now() - 2 * 3_600_000, ttlMs: 3_600_000 }) },
+      /trust manifest refused: expired-or-time-invalid/],
     [{ host: '127.0.0.1' }, /public address/],
     [{ host: '192.168.1.10' }, /public address/],
     [{ host: '0.0.0.0' }, /public address/],
@@ -110,8 +126,8 @@ test('every downgrade is refused at construction', { skip: !openssl }, t => {
     [{ bootstrapMinSequence: 2 }, /manifest-rollback/],
     [{ allowGossip: true }, /unknown option/],
     [{ allowRelay: true }, /relayNodeIds must be non-empty/],
-    [{ allowRelay: true, relayNodeIds: [operator.nodeId] }, /subset of trustedPeerIds/],
-    [{ relayNodeIds: [seed.nodeId] }, /allowRelay is false/],
+    [{ trustManifest: trustManifestFor({ relayNodeIds: [seed.nodeId] }) },
+      /allowRelay is false/],
   ];
   for (const [patch, pattern] of bad) {
     assert.throws(() => validatePublicNetworkProfile({ ...base, ...patch }),
@@ -139,8 +155,9 @@ test('unbound cert, wrong-network manifest, untrusted seed fail closed', { skip:
 });
 
 test('relay only for allowlisted nodeIds, E2E forced, overrides refused', { skip: !openssl }, t => {
-  const { base, seed, operator } = fixture(t);
-  const opts = { ...base, allowRelay: true, relayNodeIds: [seed.nodeId] };
+  const { base, seed, operator, trustManifestFor } = fixture(t);
+  const opts = { ...base, allowRelay: true,
+    trustManifest: trustManifestFor({ relayNodeIds: [seed.nodeId] }) };
   const { transport, relayAuthorizeRegistration } =
     createPublicNetworkNode(opts);
   assert.equal(transport.allowRelay, true);
@@ -167,12 +184,13 @@ test('default loopback/dev transport is unchanged', () => {
 });
 
 test('revocation seeds + subnet tier are construction-time, not post-listen', { skip: !openssl }, t => {
-  const { base, identity, operator, seed } = fixture(t);
+  const { base, identity, operator, seed, trustManifestFor } = fixture(t);
   const stranger = createNodeIdentity();
   // Forced subnet tier by default; disabling it is a downgrade.
   const { transport, profile } = createPublicNetworkNode(
-    { ...base, revokedNodeIds: [stranger.nodeId],
-      tlsRevokedFingerprints: ['AB'.repeat(32)] });
+    { ...base, trustManifest: trustManifestFor(
+      { revokedNodeIds: [stranger.nodeId],
+        tlsRevokedFingerprints: ['AB'.repeat(32)] }) });
   assert.equal(profile.subnetRateLimit, 'forced-default');
   assert.deepEqual(profile.revokedNodeIds, [stranger.nodeId]);
   assert.equal(typeof transport.subnetRateLimiter.allow, 'function');
@@ -181,12 +199,10 @@ test('revocation seeds + subnet tier are construction-time, not post-listen', { 
   for (const [patch, pattern] of [
     [{ subnetRateLimiter: null }, /subnetRateLimiter downgrade/],
     [{ subnetRateLimiter: false }, /subnetRateLimiter downgrade/],
-    [{ revokedNodeIds: [identity.nodeId] }, /own nodeId/],
-    [{ revokedNodeIds: [seed.nodeId] }, /bootstrap seed is revoked/],
-    [{ revokedNodeIds: [operator.nodeId] }, /pinnedOperatorNodeId is revoked/],
-    [{ revokedNodeIds: ['nope'] }, /revokedNodeIds must be an array/],
-    [{ tlsRevokedFingerprints: ['nope'] }, /SHA-256 fingerprints/],
-    [{ tlsRevokedFingerprints: ['ab'.repeat(32), 'AB'.repeat(32)] }, /duplicates/],
+    [{ trustManifest: trustManifestFor(
+        { revokedNodeIds: [identity.nodeId] }) }, /own nodeId/],
+    [{ trustManifest: trustManifestFor(
+        { revokedNodeIds: [seed.nodeId] }) }, /bootstrap seed is revoked/],
   ]) {
     assert.throws(() => validatePublicNetworkProfile({ ...base, ...patch }),
       pattern, JSON.stringify(Object.keys(patch)));
@@ -200,7 +216,7 @@ test('revocation seeds + subnet tier are construction-time, not post-listen', { 
 });
 
 test('eclipse guard: multi-seed single-subnet manifest refused, diverse reported', { skip: !openssl }, t => {
-  const { base, operator, seed } = fixture(t);
+  const { base, operator, seed, trustManifestFor } = fixture(t);
   const seed2 = createNodeIdentity();
   const mkManifest = host2 => createBootstrapManifest({
     operatorIdentity: operator, sequence: 1,
@@ -210,7 +226,8 @@ test('eclipse guard: multi-seed single-subnet manifest refused, diverse reported
       createPeerAnnouncement({ identity: seed2, host: host2, port: 4747 }),
     ] });
   const opts = host2 => ({ ...base,
-    trustedPeerIds: [seed.nodeId, seed2.nodeId],
+    trustManifest: trustManifestFor(
+      { trustedPeerIds: [seed.nodeId, seed2.nodeId] }),
     bootstrapManifest: mkManifest(host2) });
   assert.throws(() => validatePublicNetworkProfile(opts('8.8.8.9')),
     /single-subnet-bootstrap/);

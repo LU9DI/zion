@@ -119,3 +119,31 @@ so this slice closes the remaining manifest gaps:
   multi-seed manifest confined to one subnet is refused
   (`single-subnet-bootstrap`); a single seed remains allowed and is
   reported honestly via `bootstrapSubnetCount: 1`.
+
+## Signed trust manifest (allowlist/relay/revocation governance)
+
+Anchored in the inventory (`pesquisa/INVENTARIO-IDEIAS-2026-12-11.md`:
+mTLS certificate lifecycle incl. revocation) and the still-open
+`docs/mtls-lifecycle.md` item "revocation distribution/freshness
+(CRL/OCSP or signed denylist gossip)". Before this slice the profile
+took `trustedPeerIds`, `relayNodeIds`, `revokedNodeIds` and
+`tlsRevokedFingerprints` as raw, unsigned, non-expiring options.
+
+- `src/trust-manifest.js`: `createTrustManifest` /
+  `verifyTrustManifest` — one operator-signed document carrying all
+  four lists, bound to the genesis networkId, TTL at most 7 days,
+  mandatory monotonic `sequence`. Relay must be a trusted subset and
+  never revoked; the operator cannot revoke itself; fingerprints are
+  normalized and deduplicated. Verification re-validates every list.
+- The profile requires `trustManifest` + `trustMinSequence` (pin =
+  highest accepted sequence; older still-unexpired manifest refused
+  as rollback, so it cannot re-admit a removed peer or drop a
+  revocation) and refuses the four raw list options as unknown
+  options. Own nodeId trusted/revoked, revoked seed/operator, and an
+  own certificate fingerprint on the denylist are refused at
+  construction. Descriptor reports `trustSequence`/`trustExpiresAt`.
+- Distribution is still by file/config the operator ships; this is
+  not gossip, CRL/OCSP, CA issuance, or a public default. Withholding
+  a newer manifest fails closed at expiry. Coverage:
+  `test/trust-manifest.test.js` (tamper/rollback/expiry/wrong
+  pin/network, ungoverned lists) and the profile downgrade table.
