@@ -1,0 +1,163 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PeerTransport } from '../src/peer-transport.js';
+import { createNodeIdentity } from '../src/peer-security.js';
+import { createPeerAnnouncement } from '../src/peer-discovery.js';
+import { createBootstrapManifest } from '../src/bootstrap-manifest.js';
+import { calculateNetworkId } from '../src/protocol-genesis.js';
+import { validatePublicNetworkProfile, createPublicNetworkNode,
+  createPublicNetworkRelayEndpoint }
+  from '../src/public-network-profile.js';
+
+let openssl = false;
+try { execFileSync('openssl', ['version'], { stdio: 'ignore' }); openssl = true; } catch {}
+
+const genesis = () => ({
+  schemaVersion: 1, networkName: 'Zion public test', protocolMajor: 1,
+  genesisTime: 1800000000, serialization: 'canonical-json-v1',
+  crypto: { identity: 'Ed25519', signature: 'Ed25519', hash: 'SHA-256', aead: 'AES-256-GCM' },
+  contentAddress: { algorithm: 'SHA-256', encoding: 'lowercase-hex' },
+  erasureCoding: { algorithm: 'Reed-Solomon', dataShards: 10, parityShards: 20 },
+  limits: { maxFrameBytes: 262144, maxMessageBytes: 262144, maxTtlMs: 600000, maxHops: 16 },
+  replay: { maxClockSkewMs: 120000, nonceBytes: 32, retentionMs: 120000 },
+  rules: { gossipIsDiscoveryOnly: true, localResourceLimitsAreAuthoritative: true, breakingChangesRequireNewNetwork: true },
+});
+const guard = () => ({ async checkHealthy() {}, assertHealthy() {} });
+
+/** CA + leaf bound to nodeId (or unbound when nodeId is null). */
+function material(dir, nodeId) {
+  const run = a => execFileSync('openssl', a, { cwd: dir, stdio: 'ignore' });
+  run(['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'ca.key',
+    '-out', 'ca.crt', '-subj', '/CN=Zion Public Test CA', '-days', '30',
+    '-addext', 'basicConstraints=critical,CA:TRUE',
+    '-addext', 'keyUsage=critical,keyCertSign,cRLSign']);
+  run(['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'leaf.key',
+    '-out', 'leaf.csr', '-subj', '/CN=leaf']);
+  const san = ['DNS:localhost', ...(nodeId ? [`URI:zion:node:${nodeId}`] : [])].join(',');
+  writeFileSync(join(dir, 'leaf.ext'),
+    `basicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=${san}\n`);
+  run(['x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key',
+    '-CAcreateserial', '-out', 'leaf.crt', '-days', '30', '-sha256',
+    '-extfile', 'leaf.ext']);
+  const read = f => readFileSync(join(dir, f));
+  return { key: read('leaf.key'), cert: read('leaf.crt'), ca: read('ca.crt') };
+}
+
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'zion-pubnet-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const identity = createNodeIdentity();
+  const operator = createNodeIdentity();
+  const seed = createNodeIdentity();
+  const g = genesis();
+  const manifest = createBootstrapManifest({ operatorIdentity: operator,
+    networkId: calculateNetworkId(g).slice('zion:'.length),
+    announcements: [createPeerAnnouncement(
+      { identity: seed, host: '8.8.8.8', port: 4747 })] });
+  const base = { identity, host: '8.8.4.4', port: 4747,
+    protocolGenesis: g, integrityGuard: guard(),
+    tlsOptions: material(dir, identity.nodeId),
+    trustedPeerIds: [seed.nodeId], bootstrapManifest: manifest,
+    pinnedOperatorNodeId: operator.nodeId };
+  return { base, identity, operator, seed, dir };
+}
+
+test('valid profile forces official+mTLS binding and constructs without listening', { skip: !openssl }, t => {
+  const { base, seed } = fixture(t);
+  const profile = validatePublicNetworkProfile(base);
+  assert.equal(profile.networkMode, 'official');
+  assert.equal(profile.requireTlsIdentityBinding, true);
+  assert.equal(profile.bootstrapAnnouncements[0].nodeId, seed.nodeId);
+  assert.equal('key' in profile, false);
+  const { transport, relayAuthorizeRegistration } =
+    createPublicNetworkNode(base);
+  assert.equal(transport.networkMode, 'official');
+  assert.equal(transport.requireTlsIdentityBinding, true);
+  assert.equal(transport.allowRelay, false);
+  assert.equal(transport.server, null); // constructed, not listening
+  assert.equal(relayAuthorizeRegistration, null);
+});
+
+test('every downgrade is refused at construction', { skip: !openssl }, t => {
+  const { base, identity, seed, operator } = fixture(t);
+  const bad = [
+    [{ networkMode: 'legacy' }, /networkMode downgrade/],
+    [{ requireTlsIdentityBinding: false }, /requireTlsIdentityBinding downgrade/],
+    [{ protocolGenesis: null }, /protocolGenesis is required/],
+    [{ protocolGenesis: { schemaVersion: 1 } }, /invalid protocolGenesis/],
+    [{ integrityGuard: null }, /integrityGuard is required/],
+    [{ tlsOptions: null }, /tlsOptions .* is required/],
+    [{ tlsOptions: { ...base.tlsOptions, ca: undefined } }, /tlsOptions\.ca/],
+    [{ tlsOptions: { ...base.tlsOptions, rejectUnauthorized: false } }, /may only carry/],
+    [{ tlsOptions: { ...base.tlsOptions, checkServerIdentity: () => undefined } }, /may only carry/],
+    [{ trustedPeerIds: [] }, /trustedPeerIds must be non-empty/],
+    [{ trustedPeerIds: null }, /trustedPeerIds must be an array/],
+    [{ trustedPeerIds: [identity.nodeId, seed.nodeId] }, /own nodeId/],
+    [{ host: '127.0.0.1' }, /public address/],
+    [{ host: '192.168.1.10' }, /public address/],
+    [{ host: '0.0.0.0' }, /public address/],
+    [{ host: 'node.example.com' }, /public IP literal/],
+    [{ port: 0 }, /explicit public port/],
+    [{ pinnedOperatorNodeId: undefined }, /pinnedOperatorNodeId/],
+    [{ pinnedOperatorNodeId: seed.nodeId }, /operator-not-pinned/],
+    [{ bootstrapManifest: null }, /bootstrapManifest is required/],
+    [{ allowGossip: true }, /unknown option/],
+    [{ allowRelay: true }, /relayNodeIds must be non-empty/],
+    [{ allowRelay: true, relayNodeIds: [operator.nodeId] }, /subset of trustedPeerIds/],
+    [{ relayNodeIds: [seed.nodeId] }, /allowRelay is false/],
+  ];
+  for (const [patch, pattern] of bad) {
+    assert.throws(() => validatePublicNetworkProfile({ ...base, ...patch }),
+      pattern, JSON.stringify(Object.keys(patch)));
+  }
+});
+
+test('unbound cert, wrong-network manifest, untrusted seed fail closed', { skip: !openssl }, t => {
+  const { base, identity, operator, seed, dir } = fixture(t);
+  assert.throws(() => validatePublicNetworkProfile(
+    { ...base, tlsOptions: material(dir, null) }), /node-binding-mismatch/);
+  const otherGenesis = { ...genesis(), networkName: 'Other network' };
+  assert.throws(() => validatePublicNetworkProfile(
+    { ...base, protocolGenesis: otherGenesis }), /wrong-network/);
+  const stranger = createNodeIdentity();
+  const manifest = createBootstrapManifest({ operatorIdentity: operator,
+    networkId: calculateNetworkId(base.protocolGenesis).slice(5),
+    announcements: [createPeerAnnouncement(
+      { identity: stranger, host: '8.8.8.8', port: 4747 })] });
+  assert.throws(() => validatePublicNetworkProfile(
+    { ...base, bootstrapManifest: manifest }), /not in trustedPeerIds/);
+  assert.equal(identity.nodeId.length, 64);
+  assert.equal(seed.nodeId.length, 64);
+});
+
+test('relay only for allowlisted nodeIds, E2E forced, overrides refused', { skip: !openssl }, t => {
+  const { base, seed, operator } = fixture(t);
+  const opts = { ...base, allowRelay: true, relayNodeIds: [seed.nodeId] };
+  const { transport, relayAuthorizeRegistration } =
+    createPublicNetworkNode(opts);
+  assert.equal(transport.allowRelay, true);
+  assert.equal(relayAuthorizeRegistration(seed.nodeId), true);
+  assert.equal(relayAuthorizeRegistration(operator.nodeId), false);
+  const endpoint = createPublicNetworkRelayEndpoint(opts,
+    { sendFrame: async () => {}, serve: true });
+  assert.equal(typeof endpoint.handle, 'function');
+  assert.throws(() => createPublicNetworkRelayEndpoint(opts,
+    { sendFrame: async () => {}, requireE2E: false }), /requireE2E downgrade/);
+  assert.throws(() => createPublicNetworkRelayEndpoint(opts,
+    { sendFrame: async () => {}, authorizeRegistration: () => true }),
+    /override refused/);
+  assert.throws(() => createPublicNetworkRelayEndpoint(base,
+    { sendFrame: async () => {} }), /requires allowRelay/);
+});
+
+test('default loopback/dev transport is unchanged', () => {
+  const transport = new PeerTransport({ identity: createNodeIdentity() });
+  assert.equal(transport.host, '127.0.0.1');
+  assert.equal(transport.networkMode, 'legacy');
+  assert.equal(transport.requireTlsIdentityBinding, false);
+  assert.equal(transport.tlsOptions, null);
+});
