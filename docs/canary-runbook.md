@@ -58,7 +58,8 @@ any policy other than relay-first.
 - Receipts sem intervenção: every execute/probe appends a hash-chained
   JSONL receipt automatically (`--receipts` is required to execute;
   append refuses a broken chain). Verify anytime:
-  `--verify-receipts <run>.jsonl`. Gates require chain valid, ≥3
+  `--verify-receipts <run>.jsonl` (one receipts file per runId;
+  never reuse a file across runs). Gates require chain valid, ≥3
   receipts, and both repair times; missing/tampered receipt = fail.
   The script holds no keys and does no SSH/kill/manifest issuance —
   shutdown/repair are pre-authorized host service-manager actions,
