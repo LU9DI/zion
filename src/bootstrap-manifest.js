@@ -25,12 +25,27 @@ const canonical = v => Array.isArray(v) ? `[${v.map(canonical).join(',')}]`
   : v && typeof v === 'object'
     ? `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`
     : JSON.stringify(v);
+const ID = /^[a-f0-9]{64}$/;
+// Optional tombstone seed (docs/bootstrap-manifest-tombstone-seed.md):
+// array snapshot or live Set re-read per call, <=4096. Absent (null) =
+// previous behavior; malformed fails closed, never silently ignored.
+const seedSet = seed => {
+  if (seed === null) return null;
+  const ids = seed instanceof Set ? [...seed] : seed;
+  return Array.isArray(ids) && ids.length <= 4096 &&
+    ids.every(id => ID.test(id ?? '')) ? new Set(ids) : false;
+};
 const exact = (o, keys) => !!o && typeof o === 'object' && !Array.isArray(o) &&
   Reflect.ownKeys(o).length === keys.length && keys.every(k => Object.hasOwn(o, k));
 
 export function createBootstrapManifest({ operatorIdentity, networkId,
   announcements, issuedAt = Date.now(), ttlMs = 24 * 3_600_000,
-  allowPrivateAddresses = false } = {}) {
+  allowPrivateAddresses = false, revokedNodeIds = null } = {}) {
+  const revoked = seedSet(revokedNodeIds);
+  if (revoked === false) throw new TypeError('Invalid revokedNodeIds seed');
+  if (revoked?.has(operatorIdentity?.nodeId)) {
+    throw new TypeError('Operator is revoked');
+  }
   if (!operatorIdentity?.privateKey ||
       !/^[a-f0-9]{64}$/.test(operatorIdentity.nodeId ?? '') ||
       typeof operatorIdentity.publicKeyPem !== 'string') {
@@ -51,6 +66,7 @@ export function createBootstrapManifest({ operatorIdentity, networkId,
   for (const ann of announcements) {
     const v = verifyPeerAnnouncement(ann, { now: issuedAt, allowPrivateAddresses });
     if (!v.ok) throw new TypeError(`Invalid bootstrap announcement: ${v.reason}`);
+    if (revoked?.has(ann.nodeId)) throw new TypeError('Bootstrap seed is revoked');
     if (seen.has(ann.nodeId)) throw new TypeError('Duplicate bootstrap nodeId');
     seen.add(ann.nodeId);
   }
@@ -72,8 +88,10 @@ export function createBootstrapManifest({ operatorIdentity, networkId,
  */
 export function verifyBootstrapManifest(manifest, { pinnedOperatorNodeId,
   networkId, now = Date.now(), allowPrivateAddresses = false,
-  requireSubnetDiversity = false } = {}) {
+  requireSubnetDiversity = false, revokedNodeIds = null } = {}) {
   const fail = reason => Object.freeze({ ok: false, reason });
+  const revoked = seedSet(revokedNodeIds);
+  if (revoked === false) return fail('invalid-revocation-seed');
   if (!/^[a-f0-9]{64}$/.test(pinnedOperatorNodeId ?? '') ||
       !/^[a-f0-9]{64}$/.test(networkId ?? '')) return fail('invalid-pin');
   if (!exact(manifest, FIELDS) || manifest.schemaVersion !== 1 ||
@@ -84,6 +102,8 @@ export function verifyBootstrapManifest(manifest, { pinnedOperatorNodeId,
       typeof manifest.operatorPublicKeyPem !== 'string' ||
       manifest.operatorPublicKeyPem.length > 512) return fail('invalid-manifest');
   if (manifest.operatorNodeId !== pinnedOperatorNodeId) return fail('operator-not-pinned');
+  // Tombstone wins over the pin: a seeded operator verifies nothing.
+  if (revoked?.has(manifest.operatorNodeId)) return fail('operator-revoked');
   if (manifest.networkId !== networkId) return fail('wrong-network');
   if (!Number.isSafeInteger(now) || !Number.isSafeInteger(manifest.issuedAt) ||
       !Number.isSafeInteger(manifest.expiresAt) ||
@@ -99,14 +119,19 @@ export function verifyBootstrapManifest(manifest, { pinnedOperatorNodeId,
   const derived = createHash('sha256')
     .update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
   if (derived !== manifest.operatorNodeId) return fail('identity-mismatch');
-  const seen = new Set(); const subnets = new Set();
+  const seen = new Set(); const subnets = new Set(); const survivors = [];
   for (const ann of manifest.announcements) {
     const v = verifyPeerAnnouncement(ann, { now, allowPrivateAddresses });
     if (!v.ok) return fail(`announcement:${v.reason}`);
     if (seen.has(ann.nodeId)) return fail('duplicate-bootstrap-node');
     seen.add(ann.nodeId);
+    // Seeded seeds are dropped, never returned/dialed; the operator
+    // signature below still covers the full presented list.
+    if (revoked?.has(ann.nodeId)) continue;
+    survivors.push(ann);
     subnets.add(classifyHost(ann.host)?.subnet);
   }
+  if (survivors.length < 1) return fail('all-bootstrap-revoked');
   if (requireSubnetDiversity && manifest.announcements.length > 1 &&
       subnets.size < 2) return fail('single-subnet-bootstrap');
   const sig = typeof manifest.signature === 'string' &&
@@ -121,6 +146,6 @@ export function verifyBootstrapManifest(manifest, { pinnedOperatorNodeId,
   catch { ok = false; }
   if (!ok) return fail('invalid-signature');
   return Object.freeze({ ok: true,
-    announcements: Object.freeze(manifest.announcements.map(a => Object.freeze({ ...a }))),
+    announcements: Object.freeze(survivors.map(a => Object.freeze({ ...a }))),
     subnetCount: subnets.size, expiresAt: manifest.expiresAt });
 }

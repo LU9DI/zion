@@ -175,7 +175,7 @@ export function resolveOperatorKeyChain({ pinnedOperatorNodeId, networkId,
 export function verifyBootstrapManifestWithLifecycle(manifest, {
   pinnedOperatorNodeId, networkId, transitions = [], revocations = [],
   now = Date.now(), allowPrivateAddresses = false,
-  requireSubnetDiversity = false } = {}) {
+  requireSubnetDiversity = false, revokedNodeIds = null } = {}) {
   const chain = resolveOperatorKeyChain({ pinnedOperatorNodeId, networkId,
     transitions, revocations, now });
   if (!chain.ok) return chain;
@@ -193,7 +193,7 @@ export function verifyBootstrapManifestWithLifecycle(manifest, {
   }
   const v = verifyBootstrapManifest(manifest,
     { pinnedOperatorNodeId: manifest.operatorNodeId, networkId, now,
-      allowPrivateAddresses, requireSubnetDiversity });
+      allowPrivateAddresses, requireSubnetDiversity, revokedNodeIds });
   return v.ok ? Object.freeze({ ...v, operatorNodeId: manifest.operatorNodeId,
     currentOperatorNodeId: chain.currentNodeId }) : v;
 }

@@ -532,14 +532,21 @@ export function createBootstrapNode(options = {}) {
    */
   async function join(bootstrapAnnouncements,
       { want = 16, timeoutMs = 5_000, discoverRelays = relayBook !== null,
-        relayWant = 8, relayTimeoutMs = 1_000, authorizePeer } = {}) {
+        relayWant = 8, relayTimeoutMs = 1_000, authorizePeer,
+        revokedNodeIds = null } = {}) {
     checkTimeout(timeoutMs, 'timeoutMs');
     if (authorizePeer !== undefined && authorizePeer !== null &&
         typeof authorizePeer !== 'function') {
       throw new TypeError('authorizePeer must be a function');
     }
+    // Tombstone seed wins over authorizePeer; live Set re-read per
+    // admission so a mid-join revoke refuses later seeds. Malformed
+    // seed throws via checkRevoked (fail-closed, nothing dialed).
+    checkRevoked(revokedNodeIds);
     const joinAdmitted = nodeId =>
-      !book.isRevoked(nodeId) && peerAdmitted(authorizePeer, nodeId);
+      !book.isRevoked(nodeId) &&
+      !checkRevoked(revokedNodeIds)?.has(nodeId) &&
+      peerAdmitted(authorizePeer, nodeId);
     if (typeof discoverRelays !== 'boolean' ||
         (discoverRelays && !relayBook)) {
       throw new TypeError('discoverRelays requires relayDiscoveryOptions');
@@ -686,18 +693,20 @@ export function createBootstrapNode(options = {}) {
    */
   async function joinFromManifest(manifest, { pinnedOperatorNodeId,
       networkId, requireSubnetDiversity = false, operatorTransitions = [],
-      operatorRevocations = [], ...joinOptions } = {}) {
+      operatorRevocations = [], revokedNodeIds = null, ...joinOptions } = {}) {
     const v = verifyBootstrapManifestWithLifecycle(manifest,
       { pinnedOperatorNodeId, networkId, transitions: operatorTransitions,
         revocations: operatorRevocations, now: Date.now(),
         allowPrivateAddresses: book.allowPrivateAddresses,
-        requireSubnetDiversity });
+        requireSubnetDiversity, revokedNodeIds });
     if (!v.ok) {
       return Object.freeze({ ok: false, bootstrapNodeId: null, learned: 0,
         offered: 0, bookSize: book.size, reason: v.reason,
         failures: Object.freeze([]) });
     }
-    const joined = await join(v.announcements, joinOptions);
+    // Seed also reaches join() so a mid-join live-Set revoke still wins.
+    const joined = await join(v.announcements,
+      revokedNodeIds === null ? joinOptions : { ...joinOptions, revokedNodeIds });
     return Object.freeze({ ...joined, subnetCount: v.subnetCount,
       manifestExpiresAt: v.expiresAt, operatorNodeId: v.operatorNodeId });
   }
