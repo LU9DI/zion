@@ -1,6 +1,8 @@
 const HEX32 = /^[a-f0-9]{32}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
-const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT', 'CONTENT_REVOCATION', 'PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE', 'NAT_PROBE_REQUEST', 'NAT_PROBE_RESPONSE', 'GOSSIP_EVENT']);
+const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT', 'CONTENT_REVOCATION', 'PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE', 'NAT_PROBE_REQUEST', 'NAT_PROBE_RESPONSE', 'GOSSIP_EVENT',
+  'RELAY_REGISTER', 'RELAY_REGISTERED', 'RELAY_SEND', 'RELAY_DELIVER',
+  'RELAY_RESULT', 'RELAY_KEY_QUERY', 'RELAY_KEY']);
 
 function int(value, min, max) { return Number.isSafeInteger(value) && value >= min && value <= max; }
 function text(value, max = 256) { return typeof value === 'string' && value.length > 0 && value.length <= max; }
@@ -30,6 +32,66 @@ function validAnnouncement(a, now, limits) {
     typeof a.nonce === 'string' && /^[a-f0-9]{32,128}$/.test(a.nonce) &&
     text(a.signature, 128) && canonicalBase64(a.signature);
 }
+
+
+// Relay frames (shape only): envelope/E2E-key signatures, admission,
+// replay and budgets belong to peer-relay.js on the receiving node.
+// Without these cases official mode refused every relay frame as
+// unsupported-operation, so a public-profile relay could never serve.
+const RELAY_REASONS = new Set(['self-registration', 'not-admitted',
+  'relay-full', 'invalid-e2e-key', 'sender-not-registered',
+  'invalid-destination', 'not-registered', 'sender-mismatch', 'replay',
+  'rate-limited', 'destination-unreachable', 'e2e-key-unavailable',
+  'invalid-relayed-payload', 'bad-signature', 'expired', 'too-large',
+  'malformed', 'wrong-network']);
+function signedEnvelope(e, now, limits) {
+  return exactKeys(e, ['version', 'nodeId', 'timestamp', 'nonce',
+      'payload', 'publicKeyPem', 'signature']) &&
+    e.version === 1 && HEX64.test(e.nodeId ?? '') &&
+    int(e.timestamp, 0, now + limits.maxClockSkewMs) &&
+    typeof e.nonce === 'string' && /^[a-f0-9]{32,128}$/.test(e.nonce) &&
+    !!e.payload && typeof e.payload === 'object' &&
+    !Array.isArray(e.payload) &&
+    text(e.publicKeyPem, 512) && text(e.signature, 128) &&
+    canonicalBase64(e.signature);
+}
+function validE2EKeyAdvertisement(e, now, limits) {
+  if (!signedEnvelope(e, now, limits)) return false;
+  const p = e.payload;
+  const keys = p.mlKemPublicKeyPem === undefined
+    ? ['type', 'expiresAt', 'x25519PublicKeyPem']
+    : ['type', 'expiresAt', 'x25519PublicKeyPem', 'mlKemPublicKeyPem'];
+  return exactKeys(p, keys) && p.type === 'RELAY_E2E_KEY' &&
+    int(p.expiresAt, now + 1, now + 3600000) &&
+    text(p.x25519PublicKeyPem, 512) &&
+    (p.mlKemPublicKeyPem === undefined ||
+      text(p.mlKemPublicKeyPem, 4096));
+}
+function validRelayEnvelope(e, now, limits) {
+  if (!signedEnvelope(e, now, limits)) return false;
+  const p = e.payload;
+  if (p.type === 'RELAYED') {
+    return exactKeys(p, ['type', 'toNodeId', 'payload']) &&
+      HEX64.test(p.toNodeId ?? '') &&
+      !!p.payload && typeof p.payload === 'object' &&
+      !Array.isArray(p.payload) && text(p.payload.type, 64);
+  }
+  if (p.type !== 'RELAYED_E2E') return false;
+  const hybrid = p.suite === 'x25519+ml-kem-768';
+  const keys = ['type', 'toNodeId', 'suite', 'recipientKeyId',
+    'ephemeralPublicKeyPem', 'salt', 'nonce', 'ciphertext', 'tag',
+    ...(hybrid ? ['kemCiphertext'] : [])];
+  const b64 = (v, max) => text(v, max) && canonicalBase64(v);
+  return exactKeys(p, keys) && HEX64.test(p.toNodeId ?? '') &&
+    (p.suite === 'x25519' || hybrid) &&
+    HEX64.test(p.recipientKeyId ?? '') &&
+    text(p.ephemeralPublicKeyPem, 512) &&
+    b64(p.salt, 64) && b64(p.nonce, 32) && b64(p.tag, 32) &&
+    b64(p.ciphertext, Math.ceil(limits.maxMessageBytes * 4 / 3)) &&
+    (!hybrid || b64(p.kemCiphertext, 2048));
+}
+const relayReason = r => r === undefined || RELAY_REASONS.has(r) ||
+  (typeof r === 'string' && /^[a-z0-9-]{1,64}$/.test(r));
 
 /** Protocol-level shape checks. Domain handlers must still verify authorization, state and persistence. */
 export function validateProtocolOperation(payload, { genesis, now = Date.now() } = {}) {
@@ -181,6 +243,57 @@ export function validateProtocolOperation(payload, { genesis, now = Date.now() }
         canonicalBase64(e.originSignature)
         ? { ok: true } : fail('invalid-gossip-event');
     }
+    case 'RELAY_REGISTER':
+      return (exactKeys(payload, ['type', 'requestId']) ||
+          exactKeys(payload, ['type', 'requestId', 'e2eKey'])) &&
+        HEX32.test(payload.requestId ?? '') &&
+        (payload.e2eKey === undefined ||
+          validE2EKeyAdvertisement(payload.e2eKey, now, limits))
+        ? { ok: true } : fail('invalid-relay-register');
+    case 'RELAY_REGISTERED':
+      return (exactKeys(payload, ['type', 'requestId', 'ok', 'leaseMs', 'expiresAt']) ||
+          exactKeys(payload, ['type', 'requestId', 'ok', 'reason'])) &&
+        HEX32.test(payload.requestId ?? '') &&
+        typeof payload.ok === 'boolean' &&
+        (payload.ok
+          ? int(payload.leaseMs, 100, 600000) &&
+            int(payload.expiresAt, now, now + 600000)
+          : relayReason(payload.reason))
+        ? { ok: true } : fail('invalid-relay-registered');
+    case 'RELAY_SEND':
+      return exactKeys(payload, ['type', 'requestId', 'toNodeId', 'envelope']) &&
+        HEX32.test(payload.requestId ?? '') &&
+        HEX64.test(payload.toNodeId ?? '') &&
+        validRelayEnvelope(payload.envelope, now, limits) &&
+        payload.envelope.payload.toNodeId === payload.toNodeId
+        ? { ok: true } : fail('invalid-relay-send');
+    case 'RELAY_DELIVER':
+      return exactKeys(payload, ['type', 'envelope']) &&
+        validRelayEnvelope(payload.envelope, now, limits)
+        ? { ok: true } : fail('invalid-relay-deliver');
+    case 'RELAY_RESULT':
+      return (exactKeys(payload, ['type', 'requestId', 'ok']) ||
+          exactKeys(payload, ['type', 'requestId', 'ok', 'reason'])) &&
+        HEX32.test(payload.requestId ?? '') &&
+        typeof payload.ok === 'boolean' && relayReason(payload.reason)
+        ? { ok: true } : fail('invalid-relay-result');
+    case 'RELAY_KEY_QUERY':
+      return exactKeys(payload, ['type', 'requestId', 'toNodeId']) &&
+        HEX32.test(payload.requestId ?? '') &&
+        HEX64.test(payload.toNodeId ?? '')
+        ? { ok: true } : fail('invalid-relay-key-query');
+    case 'RELAY_KEY':
+      return (exactKeys(payload,
+            ['type', 'requestId', 'ok', 'toNodeId', 'e2eKey']) ||
+          exactKeys(payload, ['type', 'requestId', 'ok', 'reason'])) &&
+        HEX32.test(payload.requestId ?? '') &&
+        typeof payload.ok === 'boolean' &&
+        (payload.ok
+          ? HEX64.test(payload.toNodeId ?? '') &&
+            validE2EKeyAdvertisement(payload.e2eKey, now, limits) &&
+            payload.e2eKey.nodeId === payload.toNodeId
+          : relayReason(payload.reason))
+        ? { ok: true } : fail('invalid-relay-key');
     default: return fail('unsupported-operation');
   }
 }

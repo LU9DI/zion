@@ -156,6 +156,15 @@ and revocation enforcement; live 31-holder loopback E2E in
 `test/erasure-wire.test.js` places 20, loses 10, reconstructs, repairs,
 and fails closed after revocation on 11 holders). Loopback only -- not a
 public-network durability claim.
+Testnet3 harness landed (`docs/testnet3-harness.md`,
+`npm run testnet3`): public profile validated for 3 nodes, then
+3 public + 2 NAT processes live on loopback with join/handshake/
+direct/relay/NAT/revocation measured, 72 accelerated soak epochs,
+and provider-correlation (rho)/eclipse stress numbers. It exposed
+and fixed two official-mode breaks (dial before genesis handshake
+authentication; relay frames refused by the official validator).
+Loopback/simulated NAT only -- no public deployment, CA, host, or
+operator is defined; those remain owner decisions below.
 Threat model: `docs/THREAT_MODEL.md`; vulnerability disclosure:
 `SECURITY.md`. Crypto uses standard libraries only (Node/OpenSSL
 Ed25519, AES-256-GCM, X25519/ML-KEM) -- no home-grown primitives.
