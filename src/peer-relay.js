@@ -247,9 +247,13 @@ function openRelayPayload(identity, keypair, verified) {
  * or non-true refuses 'not-admitted' before any slot/budget is
  * allocated; a refused renewal drops the live registration) lets the
  * operator enforce voucher admission, e.g.
- * id => admissionController.isAdmitted(id). Absent = previous
- * behavior. revokeRegistration(nodeId) drops a live registration
- * immediately. See docs/relay-registration-admission.md.
+ * id => admissionController.isAdmitted(id); admission is re-checked
+ * on every send/key-query, so revoking a subject stops its live
+ * registration at once. Absent = previous behavior.
+ * revokeRegistration(nodeId) drops a live registration immediately
+ * and wins over a pending authorizer decision. See
+ * docs/relay-registration-admission.md and
+ * docs/relay-admission-recheck.md.
  */
 export function createRelayEndpoint(options = {}) {
   const known = ['identity', 'sendFrame', 'serve', 'onRelayMessage',
@@ -316,6 +320,14 @@ export function createRelayEndpoint(options = {}) {
   };
 
   const registry = new Map(); // nodeId -> {socket, e2eKey, expiresAt, budget}
+  // Operator revocations, by epoch: a revoke issued while an async
+  // authorizer decision for that nodeId is pending must win over a
+  // late `true`. Operator-driven only, so growth is operator-bounded.
+  const revocationEpoch = new Map(); // nodeId -> count
+  const admittedNow = async nodeId => {
+    try { return await authorizeRegistration(nodeId) === true; }
+    catch { return false; }
+  };
   const sessions = new Set(); // client sessions this node holds
   const pending = new Map(); // requestId -> {resolve, socket, expectedNodeId, timer}
   const serverReplay = new ReplayGuard();
@@ -363,9 +375,9 @@ export function createRelayEndpoint(options = {}) {
     if (!REQUEST_ID.test(payload.requestId ?? '')) return;
     if (nodeId === identity.nodeId) { stats.refused++; return reply(false, { reason: 'self-registration' }); }
     if (authorizeRegistration) {
-      let admitted = false;
-      try { admitted = await authorizeRegistration(nodeId) === true; }
-      catch { admitted = false; }
+      const epoch = revocationEpoch.get(nodeId) ?? 0;
+      const admitted = await admittedNow(nodeId) &&
+        (revocationEpoch.get(nodeId) ?? 0) === epoch;
       if (!admitted) {
         // Fail-closed before slot/budget allocation, so refused Sybil
         // identities cannot fill the registry; a refused renewal also
@@ -407,7 +419,7 @@ export function createRelayEndpoint(options = {}) {
     reply(true, { leaseMs, expiresAt: entry.expiresAt });
   }
 
-  function handleSend(nodeId, payload, socket) {
+  async function handleSend(nodeId, payload, socket) {
     const reply = (ok, reason) => {
       try { sendFrame(socket, { type: 'RELAY_RESULT',
         requestId: payload.requestId, ok, ...(reason ? { reason } : {}) }); }
@@ -420,8 +432,31 @@ export function createRelayEndpoint(options = {}) {
     if (!NODE_ID.test(payload.toNodeId ?? '') || payload.toNodeId === nodeId) {
       return refuse('invalid-destination');
     }
-    const dest = live(payload.toNodeId);
+    let dest = live(payload.toNodeId);
     if (!dest) return refuse('not-registered');
+    if (authorizeRegistration) {
+      // Admission is re-checked per send, not only at registration:
+      // revoking a subject in the authorizer stops its live
+      // registration at once, without waiting for renewal or a manual
+      // revokeRegistration. Checked before verification/replay/budget
+      // so a refused send charges nothing. See
+      // docs/relay-admission-recheck.md.
+      if (!await admittedNow(nodeId)) {
+        registry.delete(nodeId);
+        stats.notAdmitted++; return refuse('not-admitted');
+      }
+      if (!await admittedNow(payload.toNodeId)) {
+        registry.delete(payload.toNodeId);
+        stats.notAdmitted++; return refuse('not-registered');
+      }
+      // Entries may have been displaced/revoked during the awaits:
+      // never forward on a stale registration.
+      if (live(nodeId)?.socket !== socket) {
+        return refuse('sender-not-registered');
+      }
+      dest = live(payload.toNodeId);
+      if (!dest) return refuse('not-registered');
+    }
     const v = verifyRelayEnvelope(payload.envelope,
       { toNodeId: payload.toNodeId, maxEnvelopeBytes, now: now() });
     if (!v.ok) return refuse(v.reason);
@@ -445,7 +480,7 @@ export function createRelayEndpoint(options = {}) {
     reply(true);
   }
 
-  function handleKeyQuery(nodeId, payload, socket) {
+  async function handleKeyQuery(nodeId, payload, socket) {
     const reply = (ok, extra = {}) => {
       try { sendFrame(socket, { type: 'RELAY_KEY',
         requestId: payload.requestId, ok, ...extra }); } catch { /* dead socket */ }
@@ -455,6 +490,14 @@ export function createRelayEndpoint(options = {}) {
     if (!sender || sender.socket !== socket) {
       stats.refused++; return reply(false, { reason: 'sender-not-registered' });
     }
+    if (authorizeRegistration && !await admittedNow(nodeId)) {
+      registry.delete(nodeId);
+      stats.refused++; stats.notAdmitted++;
+      return reply(false, { reason: 'not-admitted' });
+    }
+    if (live(nodeId)?.socket !== socket) {
+      stats.refused++; return reply(false, { reason: 'sender-not-registered' });
+    }
     // Own bounded budget (same cap, separate counter): key lookup must
     // not be a free enumeration channel, nor eat the send budget.
     if (over(sender.budget.key, maxMessagesPerMinute, Infinity, 0)) {
@@ -462,7 +505,16 @@ export function createRelayEndpoint(options = {}) {
       return reply(false, { reason: 'rate-limited' });
     }
     sender.budget.key.count++; stats.keyQueries++;
-    const dest = NODE_ID.test(payload.toNodeId ?? '') ? live(payload.toNodeId) : null;
+    let dest = NODE_ID.test(payload.toNodeId ?? '') ? live(payload.toNodeId) : null;
+    if (!dest) return reply(false, { reason: 'not-registered' });
+    if (authorizeRegistration && !await admittedNow(payload.toNodeId)) {
+      // A revoked destination's key is not served and its registration
+      // is dropped, same as on the send path.
+      registry.delete(payload.toNodeId);
+      stats.notAdmitted++;
+      return reply(false, { reason: 'not-registered' });
+    }
+    dest = live(payload.toNodeId);
     if (!dest) return reply(false, { reason: 'not-registered' });
     if (!dest.e2eKey) return reply(false, { reason: 'e2e-key-unavailable' });
     reply(true, { toNodeId: payload.toNodeId, e2eKey: dest.e2eKey });
@@ -501,7 +553,7 @@ export function createRelayEndpoint(options = {}) {
         if (serve) await handleRegister(nodeId, payload, socket);
         return true;
       case 'RELAY_SEND':
-        if (serve) handleSend(nodeId, payload, socket);
+        if (serve) await handleSend(nodeId, payload, socket);
         return true;
       case 'RELAY_REGISTERED':
         settle(payload.requestId, socket, nodeId,
@@ -515,7 +567,7 @@ export function createRelayEndpoint(options = {}) {
             : { ok: false, reason: payload.reason ?? 'relay-refused' });
         return true;
       case 'RELAY_KEY_QUERY':
-        if (serve) handleKeyQuery(nodeId, payload, socket);
+        if (serve) await handleKeyQuery(nodeId, payload, socket);
         return true;
       case 'RELAY_KEY':
         settle(payload.requestId, socket, nodeId,
@@ -661,7 +713,10 @@ export function createRelayEndpoint(options = {}) {
   }
 
   return Object.freeze({ handle, register,
-    revokeRegistration: nodeId => registry.delete(nodeId),
+    revokeRegistration: nodeId => {
+      revocationEpoch.set(nodeId, (revocationEpoch.get(nodeId) ?? 0) + 1);
+      return registry.delete(nodeId);
+    },
     stats: () => Object.freeze({ ...stats,
       registrations: (pruneRegistry(), registry.size),
       sessions: sessions.size }) });
