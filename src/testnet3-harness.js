@@ -535,3 +535,7 @@ export async function runTestnet3Harness({
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+// Internal reuse for the rig bench (src/rig-bench.js): same ephemeral
+// material and loopback child processes, no new trust surface.
+export { Child as Testnet3Child, ephemeralMaterial, PUBLIC_HOSTS, NAMES };
