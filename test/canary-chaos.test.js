@@ -46,6 +46,11 @@ test('gates: full pass, fail-closed on missing/unauthenticated/slow reconnect', 
   assert.equal(evaluateCanaryGates({}).pass, false);
   assert.equal(evaluateCanaryGates({ ...good, unauthenticatedAdmitted: 1 }).pass, false);
   assert.equal(evaluateCanaryGates({ ...good, reconnectMs: 61_000 }).pass, false);
+  // Regression: Lucas criterion is reconnect < 15s, strict boundary;
+  // shutdown auto-repair keeps its own <=60s budget (not conflated).
+  assert.equal(evaluateCanaryGates({ ...good, reconnectMs: 14_999 }).pass, true);
+  assert.equal(evaluateCanaryGates({ ...good, reconnectMs: 15_000 }).pass, false);
+  assert.equal(evaluateCanaryGates({ ...good, h24RepairMs: 60_000, h48RepairMs: 60_000 }).pass, true);
   assert.equal(evaluateCanaryGates({ ...good, relayDelivered: 30 }).pass, false);
   assert.equal(evaluateCanaryGates({ ...good, h24RepairMs: 61_000 }).pass, false);
   assert.equal(evaluateCanaryGates({ ...good, h48RepairMs: undefined }).pass, false);

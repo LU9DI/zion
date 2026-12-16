@@ -13,7 +13,8 @@ import { pathToFileURL } from 'node:url';
 export const CANARY_EXTERNAL_THRESHOLDS = Object.freeze({
   minControlPlaneAvailability: 0.99,
   minHourlyProbeSuccess: 0.99,
-  maxReconnectMs: 60_000,
+  maxReconnectMs: 15_000, // strict: reconnect < 15s (Lucas criterion)
+  maxRepairMs: 60_000, // unattended shutdown auto-repair budget H24/H48
   maxUnauthenticatedAdmitted: 0,
   minRelayDeliveryShare: 0.99, // relay-first: NAT delivery via relay
 });
@@ -101,17 +102,17 @@ export function evaluateCanaryGates(m, t = CANARY_EXTERNAL_THRESHOLDS) {
   const relay = ratio(m?.relayDelivered, m?.relayAttempted);
   checks.controlPlane = control !== null && control >= t.minControlPlaneAvailability;
   checks.hourlyProbe = probe !== null && probe >= t.minHourlyProbeSuccess;
-  checks.reconnect = Number.isFinite(m?.reconnectMs) && m.reconnectMs <= t.maxReconnectMs;
+  checks.reconnect = Number.isFinite(m?.reconnectMs) && m.reconnectMs < t.maxReconnectMs;
   checks.unauthenticated = m?.unauthenticatedAdmitted === t.maxUnauthenticatedAdmitted;
   checks.relayFirstDelivery = relay !== null && relay >= t.minRelayDeliveryShare;
   checks.revocationDrill = m?.revocationEffective === true;
   checks.churnDrill = m?.churnRecovered === true;
   // Unattended evidence: both shutdown drills auto-repaired within the
-  // reconnect budget and the hash-chained receipt log verifies intact.
+  // repair budget and the hash-chained receipt log verifies intact.
   checks.h24ShutdownRepair = Number.isFinite(m?.h24RepairMs) &&
-    m.h24RepairMs <= t.maxReconnectMs;
+    m.h24RepairMs <= t.maxRepairMs;
   checks.h48ShutdownRepair = Number.isFinite(m?.h48RepairMs) &&
-    m.h48RepairMs <= t.maxReconnectMs;
+    m.h48RepairMs <= t.maxRepairMs;
   checks.receiptsChain = m?.receiptsChainValid === true &&
     Number.isInteger(m?.receiptsCount) && m.receiptsCount >= 3;
   return { pass: Object.values(checks).every(Boolean), checks,

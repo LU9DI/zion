@@ -54,7 +54,7 @@ any policy other than relay-first.
   kill -9 the relay node: NAT traffic fails closed while down (no
   silent direct), auto-repair restart same identity + relay
   re-register, record kill→authenticated relay delivery
-  (`reconnectMs`, `h48RepairMs` ≤60s).
+  (`reconnectMs` <15s, `h48RepairMs` ≤60s).
 - Receipts sem intervenção: every execute/probe appends a hash-chained
   JSONL receipt automatically (`--receipts` is required to execute;
   append refuses a broken chain). Verify anytime:
@@ -71,7 +71,7 @@ any policy other than relay-first.
 
 ## Gates (fail-closed, `evaluateCanaryGates`)
 
-Control-plane availability ≥0.99, hourly probe ≥0.99, reconnect ≤60s,
+Control-plane availability ≥0.99, hourly probe ≥0.99, reconnect <15s (strict),
 unauthenticated admitted = 0, relay-first NAT delivery ≥0.99,
 revocation and churn drills effective, H24+H48 shutdown auto-repair
 ≤60s each, receipt chain valid (≥3). Missing metric = fail.
