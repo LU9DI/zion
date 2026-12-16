@@ -17,18 +17,38 @@ const ID = /^[a-f0-9]{64}$/;
 const round = v => Math.round(v * 1e6) / 1e6;
 
 /**
- * Delivery-path decision for one peer. Direct is chosen only on a
- * verified reachable endpoint; every NAT classification short of
- * inbound-verified (outbound-only, endpoint-dependent mapping,
- * private-observed, probe-failed) uses relay, and with no relay the
- * decision is fail-closed. Hole punching is never attempted: it is
- * not implemented, and pretending otherwise would misroute traffic.
+ * Delivery-path decision for one peer.
+ *
+ * Default policy `direct-first` (unchanged): direct is chosen only on
+ * a verified reachable endpoint; every NAT classification short of
+ * inbound-verified uses relay, and with no relay the decision is
+ * fail-closed.
+ *
+ * Alpha policy `relay-first`: relay is the initial path for every
+ * peer, even an inbound-verified one -- first contact never exposes
+ * or depends on a direct endpoint, and no NAT/hole-punch attempt is
+ * made to get one. Promotion to direct is a later, explicit step and
+ * requires ALL of: an authenticated session already established via
+ * relay, operator approval of direct promotion, a verified reachable
+ * endpoint, and an inbound-verified (or unclassified public)
+ * endpoint. Missing any one keeps traffic on relay; with no relay
+ * and no promotion the decision fails closed instead of silently
+ * downgrading to direct. Hole punching is never attempted in either
+ * policy: it is not implemented, and pretending otherwise would
+ * misroute traffic.
  */
 export function decideDeliveryPath({ natClassification = null,
-  directReachable = false, relayAvailable = false } = {}) {
+  directReachable = false, relayAvailable = false,
+  policy = 'direct-first', authenticatedViaRelay = false,
+  directPromotionApproved = false } = {}) {
   if (typeof directReachable !== 'boolean' ||
-      typeof relayAvailable !== 'boolean') {
-    throw new TypeError('directReachable/relayAvailable must be boolean');
+      typeof relayAvailable !== 'boolean' ||
+      typeof authenticatedViaRelay !== 'boolean' ||
+      typeof directPromotionApproved !== 'boolean') {
+    throw new TypeError('path inputs must be boolean');
+  }
+  if (!['direct-first', 'relay-first'].includes(policy)) {
+    throw new TypeError(`unknown delivery policy: ${policy}`);
   }
   const known = [null, 'inbound-verified', 'outbound-only-relay-required',
     'endpoint-dependent-mapping-relay-required', 'private-observed',
@@ -36,8 +56,24 @@ export function decideDeliveryPath({ natClassification = null,
   if (!known.includes(natClassification)) {
     throw new TypeError(`unknown natClassification: ${natClassification}`);
   }
-  const decide = (path, reason) => Object.freeze(
-    { path, reason, holePunchAttempted: false });
+  const decide = (path, reason, stage = 'initial') => Object.freeze(
+    { path, reason, policy, stage, holePunchAttempted: false });
+  if (policy === 'relay-first') {
+    const promotable = authenticatedViaRelay &&
+      directPromotionApproved && directReachable &&
+      (natClassification === null ||
+        natClassification === 'inbound-verified');
+    if (promotable) {
+      return decide('direct',
+        'relay-first-promoted-after-authenticated-relay-session',
+        'promoted');
+    }
+    if (relayAvailable) {
+      return decide('relay', 'relay-first-initial-path');
+    }
+    return decide('fail-closed',
+      'relay-first-no-relay-no-silent-direct');
+  }
   if (directReachable &&
       (natClassification === null ||
         natClassification === 'inbound-verified')) {
@@ -153,7 +189,7 @@ export function summarizeAvailability({ attempts = 0, successes = 0,
 }
 
 const PACK_KEYS = ['operatorNodeId', 'hosts', 'trustSequencePlan',
-  'metricsGate', 'killSwitch'];
+  'metricsGate', 'killSwitch', 'deliveryPolicy'];
 const HOST_KEYS = ['name', 'provider', 'region', 'host', 'port', 'role'];
 const exactKeys = (o, keys) => !!o && typeof o === 'object' &&
   !Array.isArray(o) && Reflect.ownKeys(o).length === keys.length &&
@@ -232,10 +268,16 @@ export function validateAlphaOperatorPack(pack) {
   if (pack.killSwitch !== 'trust-manifest-operator-only') {
     problems.push('killSwitch-must-be-trust-manifest-operator-only');
   }
+  // Closed alpha starts relay-first; direct promotion is a later
+  // operator decision (decideDeliveryPath), never the initial path.
+  if (pack.deliveryPolicy !== 'relay-first') {
+    problems.push('deliveryPolicy-must-be-relay-first-for-alpha');
+  }
   return Object.freeze({ ok: problems.length === 0,
     problems: Object.freeze(problems),
     hosts: hosts.length, relayHosts: relays,
     distinctProviders: seen.provider.size,
     distinctRegions: seen.region.size,
-    distinctSubnets: seen.subnet.size });
+    distinctSubnets: seen.subnet.size,
+    deliveryPolicy: pack.deliveryPolicy ?? null });
 }
