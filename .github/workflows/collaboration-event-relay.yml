@@ -93,23 +93,19 @@ jobs:
               await github.rest.issues.createComment({ ...repo, issue_number, body });
               return 'published';
             }
-            let targets = [...new Set(prNumbers)].map(number => ({ number, kind: 'pull_request' }));
-            if (!targets.length) {
-              const title = '[COLLAB] Event inbox — Muse / GPT';
-              const issues = await github.paginate(github.rest.issues.listForRepo, { ...repo, state: 'open', per_page: 100 });
-              let inbox = issues.find(i => !i.pull_request && i.title === title);
-              if (!inbox) {
-                const created = await github.rest.issues.create({
-                  ...repo,
-                  title,
-                  body: 'Automated event inbox for development and CI. Muse should poll new comments, verify each remote SHA and report findings. This inbox does not trigger ChatGPT by itself.'
-                });
-                inbox = created.data;
-              }
-              targets = [{ number: inbox.number, kind: 'event_inbox' }];
+            const title = '[COLLAB] Event inbox — Muse / GPT';
+            const issues = await github.paginate(github.rest.issues.listForRepo, { ...repo, state: 'open', per_page: 100 });
+            let inbox = issues.find(i => !i.pull_request && i.title === title);
+            if (!inbox) {
+              const created = await github.rest.issues.create({
+                ...repo,
+                title,
+                body: 'Automated event inbox for development and CI. Muse should poll new comments, verify each remote SHA and report findings. This inbox does not trigger ChatGPT by itself.'
+              });
+              inbox = created.data;
             }
-            const outcomes = [];
-            for (const t of targets) outcomes.push({ target: t.kind + '#' + t.number, result: await publish(t.number) });
+            const outcome = await publish(inbox.number);
+            const outcomes = [{ target: 'event_inbox#' + inbox.number, result: outcome }];
             core.info(JSON.stringify({ event, outcomes }, null, 2));
       - name: Preserve event artifact
         uses: actions/upload-artifact@v4
