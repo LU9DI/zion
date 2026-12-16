@@ -70,8 +70,11 @@ Baseline (definitions from 2026-12-11, recorded 2026-12-15): voucher
 admission, distributed state, distributed restoration; Reed-Solomon
 and discovery are evolutions of that baseline, not replacements.
 Next steps (recorded, not done): full chaos test (kill/revoke/
-rebuild across processes), mTLS 3-node flow with production-like cert
-lifecycle, NAT/public bootstrap. Parser fuzzing beyond the seeded
+rebuild across processes), NAT/public bootstrap. mTLS 3-node flow with
+opt-in rotation/revocation landed loopback-only
+(`docs/mtls-lifecycle.md`, `test/mtls-3node-lifecycle.test.js`);
+production issuance and revocation distribution remain open below and
+mTLS is still not the default. Parser fuzzing beyond the seeded
 mutation harness landed for the raw wire path (loopback, legacy
 transport; `docs/parser-fuzz-wire.md`, `test/parser-fuzz-wire.test.js`):
 garbage/truncated/bit-flipped/oversized frames never dispatch and the

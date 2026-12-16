@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { signPeerFrame, verifyPeerMessage, ReplayGuard, PeerRateLimiter } from './peer-security.js';
 import { calculateNetworkId, validateGenesisDocument } from './protocol-genesis.js';
 import { validateProtocolOperation } from './protocol-operation-validator.js';
-import { assessTlsMaterial, peerCertificateNodeId } from './tls-identity.js';
+import { assessTlsMaterial, normalizeTlsFingerprint, peerCertificateFingerprint, peerCertificateNodeId } from './tls-identity.js';
 import { createHandshakeRedemptionProof, createLeaseReceipt, validateLeaseReceipt } from './voucher-store-admission.js';
 
 const MAX_FRAME_BYTES = 256 * 1024;
@@ -65,7 +65,7 @@ export class PeerTransport {
     socketRateLimiter = new PeerRateLimiter({ capacity: 256, refillPerSecond: 200 }),
     // Global pre-verification budget caps CPU across rapid reconnects that obtain fresh socket IDs.
     globalRateLimiter = new PeerRateLimiter({ capacity: 4096, refillPerSecond: 2000, maxPeers: 1 }), transferScheduler = null,
-    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, requireTlsIdentityBinding = false, storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'requireTlsIdentityBinding', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt'], 'peer transport');
+    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, requireTlsIdentityBinding = false, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'requireTlsIdentityBinding', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt'], 'peer transport');
     if (!identity?.privateKey || typeof identity.nodeId !== 'string') throw new TypeError('A node identity is required');
     if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid bind address');
     if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 256) throw new RangeError('Invalid transport limits');
@@ -98,6 +98,28 @@ export class PeerTransport {
         throw new Error(`TLS material unusable for identity binding: ${assessed.problems.join(', ')}`);
       }
       this.tlsLifecycle = assessed;
+    }
+    // Opt-in certificate revocation (default empty = previous behavior):
+    // operator-supplied SHA-256 fingerprints of CA-issued certs that must
+    // no longer speak, even though the CA chain still validates. This is
+    // a local denylist, not CRL/OCSP distribution.
+    if (!Array.isArray(tlsRevokedFingerprints) || tlsRevokedFingerprints.length > 1024) {
+      throw new TypeError('tlsRevokedFingerprints must be an array of at most 1024 fingerprints');
+    }
+    this.tlsRevokedFingerprints = new Set(tlsRevokedFingerprints.map(fp => {
+      const normalized = normalizeTlsFingerprint(fp);
+      if (!normalized) throw new TypeError('tlsRevokedFingerprints entries must be SHA-256 fingerprints');
+      return normalized;
+    }));
+    if (this.tlsRevokedFingerprints.size && !this.tlsOptions) {
+      throw new Error('tlsRevokedFingerprints requires mutual TLS options');
+    }
+    if (this.tlsRevokedFingerprints.size) {
+      const own = normalizeTlsFingerprint(
+        assessTlsMaterial(this.tlsOptions, { now: now() }).fingerprint256);
+      if (own && this.tlsRevokedFingerprints.has(own)) {
+        throw new Error('Own TLS certificate is revoked');
+      }
     }
     this.tlsHandshakeTimeoutMs = tlsHandshakeTimeoutMs;
     this.frameAssemblyTimeoutMs = frameAssemblyTimeoutMs;
@@ -317,6 +339,72 @@ export class PeerTransport {
     return Object.freeze([...this.trustedPeerIds]);
   }
 
+  // Fail closed only when the operator opted into a denylist: with a
+  // non-empty list an unidentifiable peer certificate is refused too.
+  #tlsPeerRevoked(socket) {
+    if (!this.tlsRevokedFingerprints.size) return false;
+    const fp = peerCertificateFingerprint(socket);
+    return !fp || this.tlsRevokedFingerprints.has(fp);
+  }
+
+  /**
+   * Revoke one peer certificate by SHA-256 fingerprint at runtime
+   * (opt-in lifecycle; docs/mtls-lifecycle.md). Live sessions presenting
+   * it are destroyed immediately; future inbound/outbound handshakes
+   * with it are refused. Other certificates for the same nodeId (e.g.
+   * after rotation) are unaffected. Idempotent.
+   */
+  revokeTlsCertificate(fingerprint) {
+    if (!this.tlsOptions) throw new Error('Certificate revocation requires mutual TLS options');
+    const normalized = normalizeTlsFingerprint(fingerprint);
+    if (!normalized) throw new TypeError('fingerprint must be a SHA-256 fingerprint');
+    this.tlsRevokedFingerprints.add(normalized);
+    let destroyed = 0;
+    for (const socket of [...this.connections]) {
+      const fp = socket.__zionSession?.tlsFingerprint
+        ?? peerCertificateFingerprint(socket);
+      if (fp === normalized) { socket.destroy(); destroyed++; }
+    }
+    return Object.freeze({ fingerprint: normalized, destroyed });
+  }
+
+  /**
+   * Rotate own mTLS material without restart (opt-in lifecycle).
+   * New material is assessed first (validity window, key match, and
+   * nodeId binding when required; revoked fingerprints refused); on
+   * any problem this throws and the previous material stays in use.
+   * Applies to new inbound handshakes (server secure context) and new
+   * outbound dials; established sessions are not torn down -- revoke
+   * the old fingerprint explicitly if it must stop speaking at once.
+   */
+  rotateTlsMaterial(tlsOptions) {
+    if (!this.tlsOptions) throw new Error('TLS rotation requires mutual TLS options');
+    const hasMaterial = value => Buffer.isBuffer(value) ? value.length > 0
+      : typeof value === 'string' ? value.trim().length > 0
+        : Array.isArray(value) ? value.length > 0 && value.every(item => hasMaterial(item)) : false;
+    if (!tlsOptions || !hasMaterial(tlsOptions.key) ||
+        !hasMaterial(tlsOptions.cert) || !hasMaterial(tlsOptions.ca)) {
+      throw new TypeError('tlsOptions must provide key, cert, and CA material for mutual TLS');
+    }
+    const assessed = assessTlsMaterial(tlsOptions, {
+      expectedNodeId: this.requireTlsIdentityBinding ? this.identity.nodeId : null,
+      now: this.now() });
+    if (assessed.action === 'rotate-now') {
+      throw new Error(`TLS material unusable for rotation: ${assessed.problems.join(', ')}`);
+    }
+    const fp = normalizeTlsFingerprint(assessed.fingerprint256);
+    if (fp && this.tlsRevokedFingerprints.has(fp)) {
+      throw new Error('TLS material unusable for rotation: own-certificate-revoked');
+    }
+    if (this.server && typeof this.server.setSecureContext === 'function') {
+      this.server.setSecureContext({ ...tlsOptions, requestCert: true,
+        rejectUnauthorized: true, minVersion: 'TLSv1.2' });
+    }
+    this.tlsOptions = tlsOptions;
+    this.tlsLifecycle = assessed;
+    return assessed;
+  }
+
   #accept(socket) {
     // A connection event can race with shutdown; never register a new inbound
     // socket once close() has begun, even if the server accepted it just before close.
@@ -325,12 +413,14 @@ export class PeerTransport {
     // accepts must honor those reservations too, or mixed inbound/outbound traffic
     // can temporarily exceed the configured total connection budget.
     if (this.connections.size + this.pendingConnections >= this.maxConnections) { socket.destroy(); return; }
+    if (this.#tlsPeerRevoked(socket)) { socket.destroy(); return; }
     this.#attach(socket);
   }
 
   #attach(socket) {
     this.connections.add(socket);
     const session = { id: randomBytes(16).toString('hex'), localNonce: randomBytes(32).toString('hex'), remoteNonce: null, authenticated: !this.genesis };
+    if (this.tlsOptions) session.tlsFingerprint = peerCertificateFingerprint(socket);
     socket.__zionSession = session;
     socket.setTimeout(15_000, () => socket.destroy());
     socket.setNoDelay(true);
@@ -473,6 +563,7 @@ export class PeerTransport {
       if (this.quarantined) throw new Error('Transport quarantined before peer connection completed');
       if (this.closing || socket.destroyed) throw new Error('Transport closed before peer connection completed');
       if (this.connections.size + this.pendingInboundTlsSockets.size >= this.maxConnections) { socket.destroy(); throw new Error('Connection capacity reached'); }
+      if (this.#tlsPeerRevoked(socket)) { socket.destroy(); throw new Error('Peer TLS certificate revoked'); }
       this.#attach(socket);
       return socket;
     } catch (error) {

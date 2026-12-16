@@ -108,3 +108,19 @@ export function peerCertificateNodeId(socket) {
     return certificateNodeId(new X509Certificate(peer.raw));
   } catch { return null; }
 }
+
+/** Normalize a SHA-256 cert fingerprint (colon/space separated or bare hex). */
+export function normalizeTlsFingerprint(value) {
+  if (typeof value !== 'string') return null;
+  const hex = value.replace(/[:\s]/g, '').toUpperCase();
+  return /^[A-F0-9]{64}$/.test(hex) ? hex : null;
+}
+
+/** Normalized SHA-256 fingerprint of the peer certificate, or null. */
+export function peerCertificateFingerprint(socket) {
+  if (!socket || typeof socket.getPeerCertificate !== 'function') return null;
+  try {
+    const peer = socket.getPeerCertificate(true);
+    return normalizeTlsFingerprint(peer?.fingerprint256 ?? null);
+  } catch { return null; }
+}
