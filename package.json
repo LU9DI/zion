@@ -27,7 +27,10 @@
     "content:verify-uploader": "node scripts/verify-uploader-attribution.js",
     "client:demo": "node scripts/demo-consumer-client.js",
     "demo:witness-gossip": "node scripts/demo-witness-gossip-experimental.js",
-    "testnet3": "node scripts/testnet3.mjs"
+    "testnet3": "node scripts/testnet3.mjs",
+    "rig:bench": "node scripts/rig-bench.mjs",
+    "rig:plan": "node scripts/rig-plan.mjs",
+    "rig:node": "node scripts/rig-node.mjs"
   },
   "devDependencies": {
     "pg": "^8.23.1"

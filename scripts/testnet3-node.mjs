@@ -118,8 +118,12 @@ async function handle(cmd) {
         node.transport.send(r.socket, benchPayload(seq, cmd.payloadBytes));
       }
       const sendMs = performance.now() - t0;
-      // Keep the socket briefly so frames flush before the caller polls.
-      await new Promise(res => setTimeout(res, 50));
+      // Wait for the kernel buffer to drain before destroying: a
+      // fixed pause silently drops large bursts still queued.
+      const deadline = Date.now() + 10_000;
+      while (r.socket.writableLength > 0 && Date.now() < deadline) {
+        await new Promise(res => setTimeout(res, 5));
+      }
       r.socket.destroy();
       return { ok: true, sent: cmd.count, sendMs };
     }
