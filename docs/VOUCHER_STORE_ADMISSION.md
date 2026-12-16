@@ -57,8 +57,53 @@ issuer allowlist fails closed. Wire redemption is opt-in on both ends of
   to be the voucher subject. A captured proof therefore cannot redeem on
   another session, network, or TLS channel. An invalid presentation fails
   closed (socket destroyed, no lease, voucher not burned); reconnecting
-  with an already-active lease is idempotent. No lease receipt is sent
-  back yet, and mTLS remains non-default.
+  with an already-active lease is idempotent, and mTLS remains
+  non-default.
+- **Lease receipt** (opt-in, default off): a presenter that sets
+  `storeVoucherRedemption.requestLeaseReceipt: true` and supplies
+  `onStoreLeaseReceipt` receives one `ZION_STORE_LEASE_RECEIPT` frame
+  after authentication, carrying the minted (or already-held) lease
+  `{leaseId, subjectNodeId, verifierNodeId, issuerNodeId, failureDomain,
+  quotaBytes, issuedAt, expiresAt}` bound to the same session
+  `(networkId, subjectNonce, verifierNonce, channelBinding)`
+  (`createLeaseReceipt` / `validateLeaseReceipt`). The subject accepts
+  it only on that authenticated session, once, from the bound peer, for
+  itself, unexpired, and never above the presented voucher's quota
+  ceiling; anything else destroys the socket. A presenter that does not
+  request a receipt is sent none (previous wire behavior). The receipt
+  is session-bound evidence for planning renewal — not a transferable
+  credential, not proof of durable storage.
+- **Lease renewal** (opt-in, default off): a presenter that sets
+  `storeVoucherRedemption.renewLease: true` presents a *new* voucher in
+  the ACK; with an active lease the verifier consumes it and mints a
+  replacement lease (new leaseId/issuer/quota) expiring at
+  `min(voucher.expiresAt, oldExpiresAt + leaseTtlMs)`, carrying
+  used/credited bytes and shard placement over, so renewal before
+  expiry has no admission gap. Without the flag, reconnect stays
+  idempotent (`already-admitted`, voucher unburned). The presenter must
+  swap in a fresh voucher after a renewal: re-presenting the consumed
+  one is `replay` and fails closed, like any consumed voucher.
+
+- **Subject revocation** (operator-local, no wire message): the issuer
+  trust window only stops *new* redemptions; an already-admitted
+  compromised/abusive subject kept its lease until expiry.
+  `revokeSubject(nodeId)` / `reinstateSubject(nodeId)` are local
+  operator calls on the admission instance (never peer-triggered).
+  A revoked subject is not admitted, cannot place, is never a shard
+  target or repair coordinator, earns no sample credit, and its
+  redemption/renewal/reconnect presentation rejects `subject-revoked`
+  with the voucher unburned (so a stockpiled voucher cannot bypass
+  revocation, and wire presentation fails closed like any invalid
+  presentation). Repair treats a revoked holder's shards as missing
+  and replaces them on admitted spares; `recover` may still use its
+  digest-verified bytes (content addressing, not trust). The lease
+  record and accounting are preserved: reinstatement restores
+  admission while the lease is unexpired. Per-issuer caps count only
+  non-revoked active leases (revocation frees capacity; caps still
+  bind at redemption only). With `admissionStoreDir` the revoked set
+  persists transactionally (schema v6, `docs/voucher-admission-store.md`);
+  without it, revocation is in-process only. Who gets revoked remains
+  an operator decision; no revocation gossip/distribution is claimed.
 
 ## Pre-registered criteria and evidence
 
@@ -85,15 +130,52 @@ in-memory transport):
   mints one lease with the presented quota/failure domain, reconnect is
   idempotent, untrusted-issuer presentation destroys the socket with no
   lease; options require genesis + own-subject voucher.
+- Lease renewal (`test/voucher-lease-renewal-wire.test.js`), criteria
+  registered before implementation: R1 wire renewal with a fresh
+  voucher extends expiry past the old lease (stacked from old expiry,
+  capped by voucher expiry), receipt shows the new leaseId/expiry, and
+  used/credited accounting carries over; R2 without `renewLease` the
+  same presentation is idempotent and burns nothing; R3 renewal that
+  would not extend, shrink quota below usedBytes, or replay a consumed
+  voucher is rejected with the voucher unburned (replay: still consumed
+  exactly once) and no state change; R4 persisted renewal survives
+  restart (new instance reads the renewed lease, replay still
+  rejected); R5 per-issuer caps count the replacement once, not
+  old+new; R6 non-boolean `renewLease` is a construction/wire error.
+- Lease receipt (`test/voucher-lease-receipt-wire.test.js`), criteria
+  registered before implementation: L1 loopback receipt matches the
+  minted lease exactly once; L2 reconnect receipts the same leaseId, no
+  second lease; L3 every binding/field mutation (network, nonces,
+  channel, subject, verifier, quota ceiling, expiry, extra field)
+  rejected by `validateLeaseReceipt`; L4 receipt options require
+  redemption + callback together; L5 a second receipt on one session
+  destroys the socket with the callback fired once; no request → no
+  receipt sent.
+
+- Subject revocation (`test/voucher-subject-revocation.test.js`),
+  criteria registered before implementation: V1 revoking an active
+  subject ends admission/placement/coordinator eligibility at once;
+  fresh, renewal, and reconnect presentations reject
+  `subject-revoked` unburned, and the same voucher works after
+  reinstatement; repeat/invalid/disabled revocation mutates nothing.
+  V2 revocation persists across restart and is visible to a second
+  instance on the same store (schema v6); corrupt revoked set fails
+  closed byte-unchanged; a v5 file migrates. V3 revocation frees
+  per-issuer capacity for another subject. V4 repair replaces exactly
+  a revoked holder's shards onto admitted spares, revoked holders
+  earn no credit, recovery stays byte-identical. V5 wire presentation
+  by a revoked subject fails closed with no lease/receipt; after
+  reinstatement the same presentation is admitted. V6 reinstatement
+  after lease expiry does not resurrect admission.
 
 ## Limitations
 
 In-process/loopback evidence only — not a public-network, Sybil-proof, or
 launch-readiness claim. Wire redemption is opt-in and genesis-handshake
-only, with no lease receipt/renewal message yet (nullifier+lease issuance,
-quota accounting, and manifests/shard placement records persist only
-with opt-in `admissionStoreDir`, same host, schema v4), no mTLS change
-(still not default), no relay or bootstrap change. Next blockers: lease
-receipt/renewal over the wire and the operator decision of who the
-initial issuers are and what policy they get (enforcement machinery
+only; the lease receipt and lease renewal are opt-in (renewal consumes
+a fresh voucher; no free extension) (nullifier+lease issuance, quota
+accounting, manifests/shard placement records, and repair-attempt windows persist only with opt-in
+`admissionStoreDir`, same host, schema v6), no mTLS change (still not
+default), no relay or bootstrap change. Next blocker: the operator
+decision of who the initial issuers are and what policy they get (enforcement machinery
 exists; the governance choice does not).

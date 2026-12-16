@@ -59,7 +59,7 @@ test('Q1: usedBytes persists across restart and still bounds quota', async t => 
   const owner = fleet[0];
   const placed = await adm.place({ leaseId: owner.lease.leaseId, data: randomBytes(50_000) });
   assert.equal(placed.ok, true, JSON.stringify(placed));
-  assert.equal(readState(storeDir).version, 4);
+  assert.equal(readState(storeDir).version, 6);
   assert.equal(readState(storeDir).leases[owner.lease.leaseId].usedBytes, 50_000);
 
   const restarted = admission(issuer, storeDir);
@@ -130,7 +130,7 @@ test('Q4: v1 store migrates to current schema on write; corrupt accounting fails
   assert.equal(adm.leaseOf(old.nodeId).usedBytes, 0);
   redeem(adm, issuer, createNodeIdentity(), { failureDomain: 'new' });
   const migrated = readState(storeDir);
-  assert.equal(migrated.version, 4);
+  assert.equal(migrated.version, 6);
   assert.deepEqual(migrated.creditedSamples, []);
   assert.equal(migrated.leases['a'.repeat(64)].usedBytes, 0);
 

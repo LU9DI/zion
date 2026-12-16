@@ -35,7 +35,9 @@ import { VoucherAdmissionStore } from './voucher-admission-store.js';
 // write): place commits manifest+quota charge in one transaction and
 // repair commits the holder swap in one transaction, so a restarted
 // instance can recover, sample-probe, and repair manifests it never saw
-// placed. Repair attempt rate-limiting stays in-process. Schema v4 also
+// placed. Repair attempts are claimed transactionally before probing
+// (schema v5; v1-v4 migrate on write). Operator-revoked subjects persist too (schema v6; v1-v5 migrate on write), so restarts and peer processes
+// share one per-manifest window. Schema v4 also
 // records the issuing issuer on each lease (pre-v4 leases migrate with
 // issuerNodeId null = unattributed), so an operator-configured per-issuer
 // policy (active-lease cap, aggregate quota cap, per-voucher quota cap,
@@ -149,6 +151,69 @@ export function createHandshakeRedemptionProof(identity, binding = {}) {
   });
 }
 
+const LEASE_RECEIPT_FIELDS = ['version', 'leaseId', 'subjectNodeId',
+  'verifierNodeId', 'issuerNodeId', 'failureDomain', 'quotaBytes', 'issuedAt',
+  'expiresAt', 'networkId', 'subjectNonce', 'verifierNonce', 'channelBinding'];
+
+/**
+ * Lease receipt: the redeeming node tells the voucher subject what lease
+ * it actually minted (or already held), bound to the same handshake as
+ * the redemption proof (network, both nonces, TLS channel binding), so a
+ * receipt captured on one session cannot be replayed as evidence on
+ * another. The receipt travels inside the transport's signed frame, which
+ * authenticates the verifier; this shape validation is what the subject
+ * checks before trusting the contents. It is evidence for the subject
+ * (quota/expiry it can plan renewal around), not a transferable credential
+ * and not proof of durable storage.
+ */
+export function createLeaseReceipt({ lease, verifierNodeId, networkId,
+  subjectNonce, verifierNonce, channelBinding = null } = {}) {
+  const receipt = {
+    version: 1, leaseId: lease?.leaseId, subjectNodeId: lease?.subjectNodeId,
+    verifierNodeId, issuerNodeId: lease?.issuerNodeId ?? null,
+    failureDomain: lease?.failureDomain, quotaBytes: lease?.quotaBytes,
+    issuedAt: lease?.issuedAt, expiresAt: lease?.expiresAt,
+    networkId, subjectNonce, verifierNonce, channelBinding,
+  };
+  if (!validateLeaseReceipt(receipt, {
+    networkId, subjectNonce, verifierNonce, channelBinding,
+    subjectNodeId: lease?.subjectNodeId, verifierNodeId,
+    maxQuotaBytes: lease?.quotaBytes, now: lease?.issuedAt })) {
+    throw new TypeError('Invalid lease receipt fields');
+  }
+  return Object.freeze(receipt);
+}
+
+/** Subject-side receipt check against the live session it arrived on. */
+export function validateLeaseReceipt(receipt, expected = {}) {
+  const r = receipt;
+  if (!exactFields(r, LEASE_RECEIPT_FIELDS) || r.version !== 1 ||
+      !ID.test(r.leaseId ?? '') || !ID.test(r.subjectNodeId ?? '') ||
+      !ID.test(r.verifierNodeId ?? '') ||
+      (r.issuerNodeId !== null && !ID.test(r.issuerNodeId ?? '')) ||
+      typeof r.failureDomain !== 'string' || !r.failureDomain ||
+      r.failureDomain.length > 128 ||
+      !Number.isSafeInteger(r.quotaBytes) || r.quotaBytes < 1 ||
+      !Number.isSafeInteger(r.issuedAt) || r.issuedAt < 0 ||
+      !Number.isSafeInteger(r.expiresAt) || r.expiresAt <= r.issuedAt ||
+      r.expiresAt - r.issuedAt > MAX_LIFETIME_MS ||
+      typeof r.networkId !== 'string' || !r.networkId || r.networkId.length > 128 ||
+      !ID.test(r.subjectNonce ?? '') || !ID.test(r.verifierNonce ?? '') ||
+      r.subjectNonce === r.verifierNonce ||
+      (r.channelBinding !== null && !ID.test(r.channelBinding ?? ''))) {
+    return false;
+  }
+  const e = expected;
+  return Number.isSafeInteger(e.now) && Number.isSafeInteger(e.maxQuotaBytes) &&
+    r.networkId === e.networkId && r.subjectNonce === e.subjectNonce &&
+    r.verifierNonce === e.verifierNonce &&
+    r.channelBinding === (e.channelBinding ?? null) &&
+    r.subjectNodeId === e.subjectNodeId &&
+    r.verifierNodeId === e.verifierNodeId &&
+    r.quotaBytes <= e.maxQuotaBytes &&
+    r.expiresAt > e.now && r.issuedAt <= e.now + CLOCK_SKEW_MS;
+}
+
 const segmentDigests = data => {
   const digests = [];
   for (let offset = 0; offset < data.length; offset += SAMPLE_BYTES) {
@@ -233,6 +298,7 @@ export class VoucherStoreAdmission {
     this.leases = new Map(); // leaseId -> lease
     this.leaseBySubject = new Map(); // subjectNodeId -> leaseId (latest)
     this.manifests = new Map(); // manifestId -> manifest
+    this.revokedSubjects = new Set(); // operator-revoked nodeIds
     this.creditedSamples = new Set(); // manifestId:index:segment:nodeId
     this.repairAttempts = new Map(); // manifestId -> [timestamps]
     this.memory = new Map(); // nodeId -> Map key -> Buffer (default transport)
@@ -273,8 +339,50 @@ export class VoucherStoreAdmission {
   }
 
   #activeLease(subjectNodeId, now) {
+    if (this.revokedSubjects.has(subjectNodeId)) return null;
     const lease = this.leases.get(this.leaseBySubject.get(subjectNodeId));
     return lease && lease.expiresAt > now ? lease : null;
+  }
+
+  /**
+   * Operator-local revocation (no wire message, never peer-triggered):
+   * a revoked subject loses admission at once and cannot bypass with a
+   * stockpiled voucher. Lease/accounting are preserved for reinstatement.
+   */
+  revokeSubject(subjectNodeId) { return this.#setRevoked(subjectNodeId, true); }
+  reinstateSubject(subjectNodeId) { return this.#setRevoked(subjectNodeId, false); }
+
+  #setRevoked(subjectNodeId, revoke) {
+    const reject = reason => Object.freeze({ ok: false, reason });
+    if (!this.enabled) return reject('disabled');
+    if (!ID.test(subjectNodeId ?? '')) return reject('invalid-subject');
+    if (this.admissionStore) {
+      let outcome;
+      try {
+        outcome = this.admissionStore.transact(state => {
+          const has = state.revokedSubjects.includes(subjectNodeId);
+          if (revoke === has) {
+            return { commit: false, result: { reason: revoke ? 'already-revoked' : 'not-revoked', state } };
+          }
+          state.revokedSubjects = revoke
+            ? [...state.revokedSubjects, subjectNodeId]
+            : state.revokedSubjects.filter(id => id !== subjectNodeId);
+          return { commit: true, result: { reason: null, state } };
+        });
+      } catch (e) {
+        return reject(e?.code === 'admission-store-busy'
+          ? 'admission-store-busy' : 'admission-store-unavailable');
+      }
+      this.#adoptState(outcome.state);
+      if (outcome.reason) return reject(outcome.reason);
+    } else {
+      if (revoke === this.revokedSubjects.has(subjectNodeId)) {
+        return reject(revoke ? 'already-revoked' : 'not-revoked');
+      }
+      if (revoke) this.revokedSubjects.add(subjectNodeId);
+      else this.revokedSubjects.delete(subjectNodeId);
+    }
+    return Object.freeze({ ok: true, subjectNodeId, revoked: revoke });
   }
 
   // Adopt on-disk nullifiers/leases/manifests (disk authoritative for
@@ -290,11 +398,14 @@ export class VoucherStoreAdmission {
 
   #adoptState(state) {
     this.nullifiers = new Set(state.nullifiers);
+    this.revokedSubjects = new Set(state.revokedSubjects ?? []);
     this.creditedSamples = new Set(state.creditedSamples ?? []);
     // Disk is authoritative for manifests too; deep-copy so later local
     // mutation (repair) cannot alias the committed snapshot.
     this.manifests = new Map(Object.entries(state.manifests ?? {})
       .map(([id, m]) => [id, structuredClone(m)]));
+    this.repairAttempts = new Map(Object.entries(state.repairAttempts ?? {})
+      .map(([id, attempts]) => [id, [...attempts]]));
     const leases = new Map();
     const bySubject = new Map();
     for (const record of Object.values(state.leases).sort((a, b) => a.issuedAt - b.issuedAt)) {
@@ -331,7 +442,8 @@ export class VoucherStoreAdmission {
   // subject's latest lease counts, and only while unexpired, matching
   // #activeLease. An active unattributed (pre-v4) lease makes a capacity
   // cap unprovable, so it fails closed instead of being ignored.
-  #issuerCapacityReason(leases, issuerNodeId, policy, bytes, now) {
+  #issuerCapacityReason(leases, issuerNodeId, policy, bytes, now, replacingSubjectNodeId = null,
+      revokedSubjects = this.revokedSubjects) {
     if (policy.maxActiveLeases === undefined &&
         policy.maxAggregateQuotaBytes === undefined) return null;
     const latest = new Map();
@@ -342,7 +454,10 @@ export class VoucherStoreAdmission {
     let active = 0;
     let aggregate = 0n;
     for (const lease of latest.values()) {
-      if (lease.expiresAt <= now) continue;
+      // A renewal replaces the subject's active lease: count the
+      // replacement once (via `bytes`), never old + new.
+      if (lease.subjectNodeId === replacingSubjectNodeId) continue;
+      if (lease.expiresAt <= now || revokedSubjects.has(lease.subjectNodeId)) continue;
       if (lease.issuerNodeId == null) return 'issuer-policy-unattributed-leases';
       if (lease.issuerNodeId !== issuerNodeId) continue;
       active += 1;
@@ -363,7 +478,7 @@ export class VoucherStoreAdmission {
    * expiresAt/ttlMs, shards}. Synchronous and atomic in-process: every
    * rejection leaves nullifiers, leases and quota untouched.
    */
-  redeem({ voucher, subjectPublicKeyPem, challenge, proof, requestedBytes, failureDomain } = {}) {
+  redeem({ voucher, subjectPublicKeyPem, challenge, proof, requestedBytes, failureDomain, renewLease } = {}) {
     const reject = reason => Object.freeze({ ok: false, reason });
     if (!this.enabled) return reject('disabled');
     if (this.issuers.size === 0) return reject('no-trusted-issuers');
@@ -420,17 +535,40 @@ export class VoucherStoreAdmission {
         (typeof failureDomain !== 'string' || !failureDomain || failureDomain.length > 128)) {
       return reject('invalid-failure-domain');
     }
+    if (renewLease !== undefined && typeof renewLease !== 'boolean') {
+      return reject('invalid-renewal');
+    }
     const nullifier = sha256(`zion/store-voucher/nullifier/v2\n${v.issuerNodeId}\n${v.nonce}\n${v.id}`);
-    const record = {
-      leaseId: sha256(`zion/store-lease/v2\n${nullifier}`),
-      subjectNodeId: v.subjectNodeId,
-      failureDomain: failureDomain ?? v.subjectNodeId,
-      quotaBytes: bytes,
-      issuerNodeId: v.issuerNodeId,
-      usedBytes: 0,
-      creditedBytes: 0,
-      issuedAt: now,
-      expiresAt: Math.min(v.expiresAt, now + this.leaseTtlMs),
+    // Renewal (opt-in): a fresh voucher replaces the active lease with a
+    // new leaseId/issuer/quota expiring at min(voucher expiry, old expiry
+    // + leaseTtlMs) — early renewal stacks, never past the voucher — and
+    // carries used/credited bytes (and, in-memory, shard placement) over,
+    // so there is no admission gap. Every renewal rejection below leaves
+    // the voucher unburned. Without renewLease, an active lease stays
+    // already-admitted/idempotent as before.
+    const buildRecord = active => {
+      const issuedAt = active ? Math.max(now, active.issuedAt + 1) : now;
+      return {
+        leaseId: sha256(`zion/store-lease/v2\n${nullifier}`),
+        subjectNodeId: v.subjectNodeId,
+        failureDomain: active?.failureDomain ?? failureDomain ?? v.subjectNodeId,
+        quotaBytes: bytes,
+        issuerNodeId: v.issuerNodeId,
+        usedBytes: active?.usedBytes ?? 0,
+        creditedBytes: active?.creditedBytes ?? 0,
+        issuedAt,
+        expiresAt: Math.min(v.expiresAt, issuedAt + MAX_LIFETIME_MS,
+          active ? active.expiresAt + this.leaseTtlMs : now + this.leaseTtlMs),
+      };
+    };
+    const renewalReason = active => {
+      if (!active) return null;
+      if (failureDomain !== undefined && failureDomain !== active.failureDomain) {
+        return 'renewal-failure-domain-mismatch';
+      }
+      if (bytes < (active.usedBytes ?? 0)) return 'renewal-quota-below-used';
+      if (buildRecord(active).expiresAt <= active.expiresAt) return 'renewal-not-extending';
+      return null;
     };
     if (this.admissionStore) {
       // Cross-process transaction: re-check against fresh on-disk state
@@ -440,22 +578,29 @@ export class VoucherStoreAdmission {
       let outcome;
       try {
         outcome = this.admissionStore.transact(state => {
+          if (state.revokedSubjects.includes(v.subjectNodeId)) {
+            return { commit: false, result: { reason: 'subject-revoked', state } };
+          }
           // Same semantics as #activeLease: only the subject's latest
           // lease counts, and only while unexpired.
           const latest = Object.values(state.leases)
             .filter(lease => lease.subjectNodeId === v.subjectNodeId)
             .sort((a, b) => a.issuedAt - b.issuedAt).at(-1);
-          const active = !!latest && latest.expiresAt > now;
-          if (active) return { commit: false, result: { reason: 'already-admitted', state } };
+          const active = latest && latest.expiresAt > now ? latest : null;
+          if (active && !renewLease) return { commit: false, result: { reason: 'already-admitted', state } };
           if (state.nullifiers.includes(nullifier)) {
             return { commit: false, result: { reason: 'replay', state } };
           }
+          const renewReason = active ? renewalReason(active) : null;
+          if (renewReason) return { commit: false, result: { reason: renewReason, state } };
           const capacity = this.#issuerCapacityReason(
-            Object.values(state.leases), v.issuerNodeId, policy, bytes, now);
+            Object.values(state.leases), v.issuerNodeId, policy, bytes, now,
+            active ? v.subjectNodeId : null, new Set(state.revokedSubjects));
           if (capacity) return { commit: false, result: { reason: capacity, state } };
+          const record = buildRecord(active);
           state.nullifiers.push(nullifier);
           state.leases[record.leaseId] = record;
-          return { commit: true, result: { reason: null, state } };
+          return { commit: true, result: { reason: null, state, leaseId: record.leaseId, renewed: !!active } };
         });
       } catch (e) {
         return reject(e?.code === 'admission-store-busy'
@@ -463,23 +608,29 @@ export class VoucherStoreAdmission {
       }
       this.#adoptState(outcome.state);
       if (outcome.reason) return reject(outcome.reason);
-      return Object.freeze({ ok: true, lease: this.#leaseView(this.leases.get(record.leaseId)) });
+      return Object.freeze({ ok: true, renewed: outcome.renewed,
+        lease: this.#leaseView(this.leases.get(outcome.leaseId)) });
     }
-    if (this.#activeLease(v.subjectNodeId, now)) return reject('already-admitted');
+    if (this.revokedSubjects.has(v.subjectNodeId)) return reject('subject-revoked');
+    const active = this.#activeLease(v.subjectNodeId, now);
+    if (active && !renewLease) return reject('already-admitted');
     if (this.nullifiers.has(nullifier)) return reject('replay');
+    const renewReason = active ? renewalReason(active) : null;
+    if (renewReason) return reject(renewReason);
     const capacity = this.#issuerCapacityReason(
-      this.leases.values(), v.issuerNodeId, policy, bytes, now);
+      this.leases.values(), v.issuerNodeId, policy, bytes, now,
+      active ? v.subjectNodeId : null);
     if (capacity) return reject(capacity);
     // Point of no return: nullifier first, then the lease. Nothing below
     // can fail, so a consumed voucher always yields exactly one lease.
     this.nullifiers.add(nullifier);
-    const lease = { ...record, usedBytes: 0, creditedBytes: 0, shards: [] };
-    lease.ttlMs = lease.expiresAt - now;
+    const record = buildRecord(active);
+    const lease = { ...record, shards: active ? [...active.shards] : [] };
+    lease.ttlMs = lease.expiresAt - lease.issuedAt;
     this.leases.set(lease.leaseId, lease);
     this.leaseBySubject.set(lease.subjectNodeId, lease.leaseId);
-    return Object.freeze({ ok: true, lease: this.#leaseView(lease) });
+    return Object.freeze({ ok: true, renewed: !!active, lease: this.#leaseView(lease) });
   }
-
   /**
    * Redeem a voucher whose proof is bound to one peer handshake. The
    * handshake peer must be the voucher subject, and the challenge is
@@ -488,7 +639,7 @@ export class VoucherStoreAdmission {
    * channel cannot redeem. Rejections mutate nothing (see redeem()).
    */
   redeemFromHandshake({ voucher, subjectPublicKeyPem, proof, requestedBytes,
-    failureDomain, handshake } = {}) {
+    failureDomain, renewLease, handshake } = {}) {
     const reject = reason => Object.freeze({ ok: false, reason });
     if (!handshake || typeof handshake !== 'object' || Array.isArray(handshake) ||
         !ID.test(handshake.peerNodeId ?? '')) return reject('invalid-handshake-binding');
@@ -504,7 +655,7 @@ export class VoucherStoreAdmission {
         subjectNodeId: handshake.peerNodeId, voucherId: voucher.id });
     } catch { return reject('invalid-handshake-binding'); }
     return this.redeem({ voucher, subjectPublicKeyPem, challenge, proof,
-      requestedBytes, failureDomain });
+      requestedBytes, failureDomain, renewLease });
   }
 
   #leaseView(lease) {
@@ -515,6 +666,7 @@ export class VoucherStoreAdmission {
       usedBytes: lease.usedBytes, creditedBytes: lease.creditedBytes,
       earnedQuotaBytes: Math.min(lease.quotaBytes, lease.creditedBytes),
       issuedAt: lease.issuedAt, expiresAt: lease.expiresAt, ttlMs: lease.ttlMs,
+      revoked: this.revokedSubjects.has(lease.subjectNodeId),
       shards: Object.freeze(lease.shards.map(s => Object.freeze({ ...s }))),
     });
   }
@@ -531,7 +683,8 @@ export class VoucherStoreAdmission {
   #eligibleTargets(now, orderKey, { excludeNodeIds = new Set(), excludeDomains = new Set() } = {}) {
     const candidates = [];
     for (const lease of this.leases.values()) {
-      if (lease.expiresAt <= now || this.unavailable.has(lease.subjectNodeId)) continue;
+      if (lease.expiresAt <= now || this.unavailable.has(lease.subjectNodeId) ||
+          this.revokedSubjects.has(lease.subjectNodeId)) continue;
       if (this.leaseBySubject.get(lease.subjectNodeId) !== lease.leaseId) continue;
       if (excludeNodeIds.has(lease.subjectNodeId) || excludeDomains.has(lease.failureDomain)) continue;
       candidates.push(lease);
@@ -570,7 +723,9 @@ export class VoucherStoreAdmission {
     if (!this.#syncFromStore()) return reject('admission-store-unavailable');
     const now = this.#timestamp();
     const lease = this.leases.get(leaseId);
-    if (!lease || lease.expiresAt <= now) return reject('lease-not-active');
+    if (!lease || lease.expiresAt <= now || this.revokedSubjects.has(lease.subjectNodeId)) {
+      return reject('lease-not-active');
+    }
     const manifestId = sha256(data);
     if (this.manifests.has(manifestId)) return reject('manifest-exists', { manifestId });
     if (lease.usedBytes + data.length > lease.quotaBytes) return reject('quota-exceeded', { manifestId });
@@ -617,8 +772,12 @@ export class VoucherStoreAdmission {
             return { commit: false, result: { reason: 'manifest-exists', state } };
           }
           const record = state.leases[leaseId];
-          if (!record || record.expiresAt <= now) {
+          if (!record || record.expiresAt <= now ||
+              state.revokedSubjects.includes(record.subjectNodeId)) {
             return { commit: false, result: { reason: 'lease-not-active', state } };
+          }
+          if (records.some(r => state.revokedSubjects.includes(r.nodeId))) {
+            return { commit: false, result: { reason: 'subject-revoked', state } };
           }
           if (record.usedBytes + data.length > record.quotaBytes) {
             return { commit: false, result: { reason: 'quota-exceeded', state } };
@@ -736,6 +895,9 @@ export class VoucherStoreAdmission {
             if (fresh.creditedSamples.includes(creditKey)) {
               return { commit: false, result: fresh };
             }
+            if (fresh.revokedSubjects.includes(record.nodeId)) {
+              return { commit: false, result: fresh };
+            }
             const holder = Object.values(fresh.leases)
               .filter(l => l.subjectNodeId === record.nodeId)
               .sort((a, b) => a.issuedAt - b.issuedAt).at(-1);
@@ -746,7 +908,7 @@ export class VoucherStoreAdmission {
           });
           this.#adoptState(state);
         } catch { /* fail closed: no credit */ }
-      } else if (!this.creditedSamples.has(creditKey)) {
+      } else if (!this.revokedSubjects.has(record.nodeId) && !this.creditedSamples.has(creditKey)) {
         this.creditedSamples.add(creditKey);
         const lease = this.leases.get(this.leaseBySubject.get(record.nodeId));
         if (lease) lease.creditedBytes += length;
@@ -765,6 +927,10 @@ export class VoucherStoreAdmission {
     const record = manifest?.shards.find(s => s.index === index);
     if (!record || !CHALLENGE.test(challenge ?? '')) {
       return Object.freeze({ ok: false, reason: 'invalid-sample-request' });
+    }
+    if (this.revokedSubjects.has(record.nodeId)) {
+      return Object.freeze({ ok: false, manifestId, index, nodeId: record.nodeId,
+        reason: 'subject-revoked', sampledBytes: 0, creditedBytes: 0 });
     }
     const before = this.leaseOf(record.nodeId)?.creditedBytes ?? 0;
     const probe = await this.#probe(manifest, record, `zion/sample/v2\n${challenge}`);
@@ -792,14 +958,46 @@ export class VoucherStoreAdmission {
       return reject('not-coordinator', { coordinatorNodeId: elected });
     }
     const now = this.#timestamp();
-    const attempts = (this.repairAttempts.get(manifestId) ?? [])
-      .filter(t => now - t < this.repairWindowMs);
-    this.repairAttempts.set(manifestId, attempts);
-    if (attempts.length >= this.repairMaxPerWindow) return reject('repair-rate-limited');
+    // Claim the attempt before probing: probing every holder is the work
+    // being limited, so a claimed attempt counts even if the set turns
+    // out complete or the repair then fails. With the store the claim is
+    // one locked transaction against fresh state, so restarts and peer
+    // coordinators share the window; a rate-limited or busy/unavailable
+    // claim mutates nothing and consumes no attempt. Instances sharing
+    // one store must share the window/max configuration (the claim
+    // prunes this manifest's expired timestamps under its own window).
+    if (this.admissionStore) {
+      let outcome;
+      try {
+        outcome = this.admissionStore.transact(state => {
+          if (!state.manifests[manifestId]) {
+            return { commit: false, result: { reason: 'manifest-not-found', state } };
+          }
+          const live = (state.repairAttempts[manifestId] ?? [])
+            .filter(t => now - t < this.repairWindowMs);
+          if (live.length >= this.repairMaxPerWindow) {
+            return { commit: false, result: { reason: 'repair-rate-limited', state } };
+          }
+          state.repairAttempts[manifestId] = [...live, now];
+          return { commit: true, result: { reason: null, state } };
+        });
+      } catch (e) {
+        return reject(e?.code === 'admission-store-busy'
+          ? 'admission-store-busy' : 'admission-store-unavailable');
+      }
+      this.#adoptState(outcome.state);
+      if (outcome.reason) return reject(outcome.reason);
+    } else {
+      const live = (this.repairAttempts.get(manifestId) ?? [])
+        .filter(t => now - t < this.repairWindowMs);
+      if (live.length >= this.repairMaxPerWindow) return reject('repair-rate-limited');
+      this.repairAttempts.set(manifestId, [...live, now]);
+    }
 
     let transferredBytes = 0;
     const liveRecords = [], missingRecords = [];
     for (const record of manifest.shards) {
+      if (this.revokedSubjects.has(record.nodeId)) { missingRecords.push(record); continue; }
       const probe = await this.#probe(manifest, record, `zion/repair-probe/v2\n${epoch}`);
       transferredBytes += probe.transferred;
       (probe.ok ? liveRecords : missingRecords).push(record);
@@ -879,6 +1077,9 @@ export class VoucherStoreAdmission {
           if (!unchanged) {
             return { commit: false, result: { reason: 'manifest-changed', state } };
           }
+          if (stored.some(({ target }) => state.revokedSubjects.includes(target.subjectNodeId))) {
+            return { commit: false, result: { reason: 'subject-revoked', state } };
+          }
           for (const { record, target } of stored) {
             const current = fresh.shards.find(s => s.index === record.index);
             current.nodeId = target.subjectNodeId;
@@ -904,7 +1105,6 @@ export class VoucherStoreAdmission {
       }
       manifest.epoch = epoch;
     }
-    attempts.push(now);
     const theoreticalBytes = (manifest.k + missingRecords.length) * manifest.shardBytes;
     return Object.freeze({ ok: true, manifestId, repaired: stored.length,
       validShards: manifest.n, coordinatorNodeId: elected, transferredBytes,
@@ -918,6 +1118,9 @@ export class VoucherStoreAdmission {
       l.shards.map(s => `${s.manifestId}:${s.index}`).sort()]).sort();
     const manifests = [...this.manifests.values()].map(m => [m.manifestId, m.epoch,
       m.shards.map(s => `${s.index}:${s.nodeId}:${s.failureDomain}`).sort()]).sort();
-    return sha256(JSON.stringify({ nullifiers: [...this.nullifiers].sort(), leases, manifests }));
+    const repairAttempts = [...this.repairAttempts.entries()]
+      .map(([id, attempts]) => [id, [...attempts]]).sort();
+    return sha256(JSON.stringify({ nullifiers: [...this.nullifiers].sort(), leases, manifests,
+      repairAttempts, revokedSubjects: [...this.revokedSubjects].sort() }));
   }
 }

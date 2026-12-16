@@ -170,3 +170,51 @@ leases fail closed under a cap and migrate to `null` without one,
 corrupt attribution fails closed byte-unchanged; G4 invalid/duplicate
 policy is a construction error, no policy keeps previous behavior; G5
 issuers are capped independently.
+
+## Persistent repair-attempt rate limiting (schema v5)
+
+Repair attempt rate-limiting was the last in-process-only piece: a
+restart or a peer coordinator process reset the per-manifest window, so
+repair storms could multiply probe/store traffic by process count.
+Schema v5 persists `repairAttempts` (manifestId -> claim timestamps;
+v1–v4 files read with none and migrate on write; corrupt attempts —
+bad manifest id, non-integer/negative/decreasing timestamps, oversized
+lists — fail closed byte-unchanged). With the store, `repair` claims
+its attempt in one locked transaction against fresh on-disk state
+before any probing: at/over `repairMaxPerWindow` inside
+`repairWindowMs` rejects `repair-rate-limited` and mutates nothing; a
+busy/unavailable store rejects without consuming an attempt. A claimed
+attempt counts whether the repair then succeeds, finds the set
+complete, or fails — probing every holder is the work being limited —
+in both store and in-memory modes (previously only successful repairs
+counted in-process). Instances sharing one store must share the repair
+window/max configuration; the claim prunes that manifest's expired
+timestamps under the claiming instance's window. Not claimed:
+multi-host coordination, fairness between manifests/coordinators, or
+public-network repair-storm resistance.
+
+Criteria (tests: `test/voucher-repair-rate-limit-store.test.js`),
+registered before implementation: R1 attempt survives restart — a
+restarted instance is rate-limited and changes no manifest records;
+R2 two instances repairing concurrently with max 1: exactly one
+proceeds, the other is rate-limited before probing; R3 window expiry
+frees capacity and a later repair succeeds; R4 corrupt persisted
+attempts fail closed byte-unchanged, and a v4 file migrates to v5 on
+write; R5 busy store during the claim rejects
+`admission-store-busy`, consumes no attempt, and repair succeeds after
+the lock clears; R6 a claimed attempt that finds the erasure set
+complete still counts toward the window.
+
+## Persistent subject revocation (schema v6)
+
+Schema v6 persists `revokedSubjects` (operator-revoked nodeIds;
+v1–v5 files read with none and migrate on write; duplicate/invalid
+entries fail closed byte-unchanged). `revokeSubject` /
+`reinstateSubject` commit in one locked transaction against fresh
+on-disk state, so a revocation by one process binds redemption,
+renewal, placement, coordinator election, shard targeting, and
+repair-holder accounting in every process sharing the store, and
+survives restart; a busy/unavailable store rejects without changing
+the revoked set. Semantics and criteria V1–V6:
+`docs/VOUCHER_STORE_ADMISSION.md`. Not claimed: revocation
+distribution/gossip between hosts, or any peer-triggered revocation.

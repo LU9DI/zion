@@ -109,7 +109,7 @@ test('G3: caps hold across instances/restart via schema v4 attribution', t => {
   assert.equal(peer.redeem(args).reason, 'issuer-quota-limit-reached');
   assert.equal(peer.redeem({ ...args, requestedBytes: 500 }).ok, true);
   const state = JSON.parse(readFileSync(path.join(storeDir, 'admission.json'), 'utf8'));
-  assert.equal(state.version, 4);
+  assert.equal(state.version, 6);
   assert.ok(Object.values(state.leases)
     .every(lease => lease.issuerNodeId === issuer.nodeId));
 });
@@ -140,7 +140,7 @@ test('G3: legacy unattributed leases fail closed under a cap, migrate without on
   const open = admission([entry(issuer)], { admissionStoreDir: openDir }).adm;
   assert.equal(redeem(open, issuer, createNodeIdentity()).ok, true);
   const migrated = JSON.parse(readFileSync(path.join(openDir, 'admission.json'), 'utf8'));
-  assert.equal(migrated.version, 4);
+  assert.equal(migrated.version, 6);
   assert.equal(migrated.leases['a'.repeat(64)].issuerNodeId, null);
   assert.equal(open.leaseOf(old.nodeId).issuerNodeId, null);
 

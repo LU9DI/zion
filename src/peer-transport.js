@@ -6,7 +6,7 @@ import { signPeerFrame, verifyPeerMessage, ReplayGuard, PeerRateLimiter } from '
 import { calculateNetworkId, validateGenesisDocument } from './protocol-genesis.js';
 import { validateProtocolOperation } from './protocol-operation-validator.js';
 import { assessTlsMaterial, peerCertificateNodeId } from './tls-identity.js';
-import { createHandshakeRedemptionProof } from './voucher-store-admission.js';
+import { createHandshakeRedemptionProof, createLeaseReceipt, validateLeaseReceipt } from './voucher-store-admission.js';
 
 const MAX_FRAME_BYTES = 256 * 1024;
 const isLoopbackAddress = host => {
@@ -65,7 +65,7 @@ export class PeerTransport {
     socketRateLimiter = new PeerRateLimiter({ capacity: 256, refillPerSecond: 200 }),
     // Global pre-verification budget caps CPU across rapid reconnects that obtain fresh socket IDs.
     globalRateLimiter = new PeerRateLimiter({ capacity: 4096, refillPerSecond: 2000, maxPeers: 1 }), transferScheduler = null,
-    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, requireTlsIdentityBinding = false, storeVoucherAdmission = null, storeVoucherRedemption = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'requireTlsIdentityBinding', 'storeVoucherAdmission', 'storeVoucherRedemption'], 'peer transport');
+    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, requireTlsIdentityBinding = false, storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'requireTlsIdentityBinding', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt'], 'peer transport');
     if (!identity?.privateKey || typeof identity.nodeId !== 'string') throw new TypeError('A node identity is required');
     if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid bind address');
     if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 256) throw new RangeError('Invalid transport limits');
@@ -116,15 +116,29 @@ export class PeerTransport {
     // mTLS defaults are unchanged.
     if (storeVoucherAdmission !== null &&
         (typeof storeVoucherAdmission?.redeemFromHandshake !== 'function' ||
-         typeof storeVoucherAdmission?.isAdmitted !== 'function' || !protocolGenesis)) {
+         typeof storeVoucherAdmission?.isAdmitted !== 'function' ||
+         typeof storeVoucherAdmission?.leaseOf !== 'function' || !protocolGenesis)) {
       throw new Error('Store voucher admission requires a genesis handshake and a compatible admission instance');
     }
     if (storeVoucherRedemption !== null &&
         (!protocolGenesis || !storeVoucherRedemption?.voucher ||
          storeVoucherRedemption.voucher.subjectNodeId !== identity.nodeId ||
-         Reflect.ownKeys(storeVoucherRedemption).some(k => !['voucher', 'requestedBytes', 'failureDomain'].includes(k)))) {
+         Reflect.ownKeys(storeVoucherRedemption).some(k => !['voucher', 'requestedBytes', 'failureDomain', 'requestLeaseReceipt', 'renewLease'].includes(k)) ||
+         (storeVoucherRedemption.requestLeaseReceipt !== undefined &&
+          typeof storeVoucherRedemption.requestLeaseReceipt !== 'boolean') ||
+        (storeVoucherRedemption.renewLease !== undefined &&
+          typeof storeVoucherRedemption.renewLease !== 'boolean'))) {
       throw new Error('Store voucher redemption requires a genesis handshake and a voucher for this node identity');
     }
+    // Lease receipt is opt-in on both ends: the presenter requests it in
+    // the ACK and must supply the callback that receives it; a presenter
+    // that does not request one is sent none (previous wire behavior).
+    if ((onStoreLeaseReceipt !== null && typeof onStoreLeaseReceipt !== 'function') ||
+        (onStoreLeaseReceipt !== null && storeVoucherRedemption === null) ||
+        (storeVoucherRedemption?.requestLeaseReceipt && onStoreLeaseReceipt === null)) {
+      throw new Error('Store lease receipt requires store voucher redemption and an onStoreLeaseReceipt callback');
+    }
+    this.onStoreLeaseReceipt = onStoreLeaseReceipt;
     this.storeVoucherAdmission = storeVoucherAdmission;
     this.storeVoucherRedemption = storeVoucherRedemption === null ? null
       : Object.freeze({ ...storeVoucherRedemption });
@@ -490,9 +504,11 @@ export class PeerTransport {
     if (boundPayload?.type === 'ZION_HANDSHAKE_ACK' && this.storeVoucherRedemption) {
       // Proof bound to this session: both nonces + TLS channel binding.
       // A captured ACK/proof cannot redeem on another connection.
-      const { voucher, requestedBytes, failureDomain } = this.storeVoucherRedemption;
+      const { voucher, requestedBytes, failureDomain, requestLeaseReceipt, renewLease } = this.storeVoucherRedemption;
       handshakePayload = { ...boundPayload, storeVoucherRedemption: {
         voucher,
+        ...(requestLeaseReceipt ? { requestLeaseReceipt: true } : {}),
+        ...(renewLease ? { renewLease: true } : {}),
         ...(requestedBytes !== undefined ? { requestedBytes } : {}),
         ...(failureDomain !== undefined ? { failureDomain } : {}),
         proof: createHandshakeRedemptionProof(this.identity, {
@@ -644,6 +660,12 @@ export class PeerTransport {
             // subject must be the handshake peer. Invalid proof fails
             // closed; an already-active lease (reconnect) is idempotent.
             const presented = payload.storeVoucherRedemption;
+            if ((presented?.requestLeaseReceipt !== undefined &&
+                typeof presented.requestLeaseReceipt !== 'boolean') ||
+                (presented?.renewLease !== undefined &&
+                typeof presented.renewLease !== 'boolean')) {
+              socket.destroy(); return;
+            }
             let outcome;
             try {
               outcome = this.storeVoucherAdmission.redeemFromHandshake({
@@ -651,21 +673,46 @@ export class PeerTransport {
                 subjectPublicKeyPem: message.publicKeyPem,
                 requestedBytes: presented?.requestedBytes,
                 failureDomain: presented?.failureDomain,
+                renewLease: presented?.renewLease,
                 handshake: { networkId: this.networkId, proverNonce: payload.nonce,
                   verifierNonce: session.localNonce,
                   channelBinding: payload.channelBinding ?? null,
                   peerNodeId: checked.nodeId } });
             } catch { outcome = { ok: false }; }
-            if (!outcome?.ok &&
-                !(outcome?.reason === 'already-admitted' &&
-                  this.storeVoucherAdmission.isAdmitted(checked.nodeId))) {
+            const alreadyAdmitted = !outcome?.ok &&
+              outcome?.reason === 'already-admitted' &&
+              this.storeVoucherAdmission.isAdmitted(checked.nodeId);
+            if (!outcome?.ok && !alreadyAdmitted) {
               socket.destroy(); return;
+            }
+            if (presented.requestLeaseReceipt === true) {
+              // Receipt for the minted (or already-held) lease, bound to
+              // this session; sent after authentication below. A lease
+              // that vanished meanwhile fails closed: the subject can
+              // reconnect and re-request idempotently.
+              session.pendingLeaseReceipt = outcome?.ok
+                ? outcome.lease : this.storeVoucherAdmission.leaseOf(checked.nodeId);
+              if (!session.pendingLeaseReceipt) { socket.destroy(); return; }
             }
           }
           if (!acceptReplay()) { socket.destroy(); return; }
           session.boundNodeId = checked.nodeId;
           session.peerNodeId = checked.nodeId;
           session.authenticated = true;
+          if (session.pendingLeaseReceipt) {
+            const lease = session.pendingLeaseReceipt;
+            session.pendingLeaseReceipt = null;
+            try {
+              const receipt = createLeaseReceipt({ lease,
+                verifierNodeId: this.identity.nodeId, networkId: this.networkId,
+                subjectNonce: payload.nonce, verifierNonce: session.localNonce,
+                channelBinding: payload.channelBinding ?? null });
+              const { frame } = signPeerFrame(this.identity,
+                { type: 'ZION_STORE_LEASE_RECEIPT', receipt }, { now: this.now() });
+              if (frame.length > this.maxFrameBytes) { socket.destroy(); return; }
+              socket.write(frame);
+            } catch { socket.destroy(); return; }
+          }
           return;
         }
         socket.destroy(); return;
@@ -682,6 +729,36 @@ export class PeerTransport {
       // are governed by the re-check just performed instead.
       if (this.trustedPeerIds && !this.trustedPeerIds.has(checked.nodeId) &&
           !session?.admittedViaController && !this.admissionController) { socket.destroy(); return; }
+      if (checked.payload?.type === 'ZION_STORE_LEASE_RECEIPT') {
+        // Internal opt-in type (like the handshake): accepted only on an
+        // authenticated genesis session where this node requested a
+        // receipt, once per session, bound to this session's nonces,
+        // network and channel, for this node, from the bound peer, and
+        // never above the presented voucher's quota ceiling.
+        let channelBinding;
+        try { channelBinding = this.#channelBinding(socket); }
+        catch { socket.destroy(); return; }
+        const receipt = checked.payload.receipt;
+        if (!this.genesis || !this.onStoreLeaseReceipt ||
+            !this.storeVoucherRedemption?.requestLeaseReceipt ||
+            session.storeLeaseReceiptReceived ||
+            Reflect.ownKeys(checked.payload).length !== 2 ||
+            checked.nodeId !== session.boundNodeId ||
+            !validateLeaseReceipt(receipt, {
+              networkId: this.networkId, subjectNonce: session.localNonce,
+              verifierNonce: session.remoteNonce, channelBinding,
+              subjectNodeId: this.identity.nodeId,
+              verifierNodeId: checked.nodeId,
+              maxQuotaBytes: this.storeVoucherRedemption.voucher.quotaBytes,
+              now: this.now() })) {
+          socket.destroy(); return;
+        }
+        if (!acceptReplay()) { socket.destroy(); return; }
+        session.storeLeaseReceiptReceived = true;
+        try { this.onStoreLeaseReceipt(Object.freeze({ ...receipt })); }
+        catch { socket.destroy(); }
+        return;
+      }
       if (!this.allowedTypes.has(checked.payload?.type)) { socket.destroy(); return; }
       if (this.networkMode === 'official') {
         const operation = validateProtocolOperation(checked.payload, { genesis: this.genesis, now: this.now() });
