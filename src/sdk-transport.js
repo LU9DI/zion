@@ -50,15 +50,19 @@ export class LocalSandboxTransport {
  * Optional authorizePeer(peerId): synchronous voucher-admission gate (exact
  * true, fail-closed; docs/race-validated-authorizer.md). Not-admitted peers
  * are never sent the message and cannot win; admission withdrawn during
- * validation discards that win. */
+ * validation discards that win. Optional revokedNodeIds (array snapshot or
+ * live Set, <=4096 ids) tombstones win over authorizePeer; mutate the live
+ * Set to revoke mid-race (docs/fetch-race-erasure-wire-tombstones.md). */
 export async function raceValidatedRequests(options={}) {
   if(!options||typeof options!=='object'||Array.isArray(options)||
-    Reflect.ownKeys(options).some(k=>!['transport','peerIds','message','validate','signal','authorizePeer'].includes(k)))throw new TypeError('Unknown racing request option');
-  const {transport,peerIds,message,validate,signal,authorizePeer=null}=options;
+    Reflect.ownKeys(options).some(k=>!['transport','peerIds','message','validate','signal','authorizePeer','revokedNodeIds'].includes(k)))throw new TypeError('Unknown racing request option');
+  const {transport,peerIds,message,validate,signal,authorizePeer=null,revokedNodeIds=null}=options;
   assertTransportAdapter(transport);
   if(!Array.isArray(peerIds)||peerIds.length<1||peerIds.length>64||typeof validate!=='function')throw new TypeError('Invalid racing request configuration');
   if(authorizePeer!==null&&typeof authorizePeer!=='function')throw new TypeError('authorizePeer must be a function');
-  const admits=peerId=>{if(!authorizePeer)return true;try{return authorizePeer(peerId)===true;}catch{return false;}};
+  if(revokedNodeIds!==null&&(!(revokedNodeIds instanceof Set||Array.isArray(revokedNodeIds))||revokedNodeIds.size>4096||revokedNodeIds.length>4096||[...revokedNodeIds].some(id=>typeof id!=='string'||!ID.test(id))))throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 peer IDs');
+  const tombstoned=revokedNodeIds instanceof Set?revokedNodeIds:revokedNodeIds===null?null:new Set(revokedNodeIds);
+  const admits=peerId=>{if(tombstoned?.has(peerId))return false;if(!authorizePeer)return true;try{return authorizePeer(peerId)===true;}catch{return false;}};
   const unique=[...new Set(peerIds)];
   const errors=[];
   const admitted=unique.filter(peerId=>{if(admits(peerId))return true;errors.push({peerId,reason:'not-admitted'});return false;});
@@ -68,7 +72,7 @@ export async function raceValidatedRequests(options={}) {
     const fail=()=>{if(!settled){settled=true;reject(Object.assign(new Error('No peer returned a valid response'),{code:'ZION_NO_VALID_RACE_RESPONSE',errors}));}};
     if(pending===0){fail();return;}
     for(const peerId of admitted){
-      Promise.resolve().then(()=>transport.send(peerId,message,{signal})).then(async response=>{
+      Promise.resolve().then(()=>{if(!admits(peerId))throw Object.assign(new Error('Peer revoked before dispatch'),{code:'not-admitted'});return transport.send(peerId,message,{signal});}).then(async response=>{
         if(settled)return;
         let valid=false;try{valid=await validate(response,peerId);}catch{}
         if(settled)return;

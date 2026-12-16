@@ -21,17 +21,21 @@ const validCap = value => value === undefined || (Number.isSafeInteger(value) &&
  * Optional authorizePeer(nodeId): synchronous voucher-admission gate (exact true, fail-closed;
  * docs/parallel-fetch-authorizer.md). Not-admitted peers are never asked (no wanted-chunkId leak),
  * consume no worker slots, and a peer revoked mid-fetch receives no further dispatch.
+ * Optional revokedNodeIds (array snapshot or live Set, <=4096 SHA-256 ids)
+ * tombstones win over authorizePeer at every dispatch re-check
+ * (docs/fetch-race-erasure-wire-tombstones.md); mutate the live Set to
+ * revoke mid-fetch. Default off.
  */
 export async function fetchChunksParallel(args = {}) {
   const known = ['transport', 'storageService', 'peers', 'chunks', 'concurrencyPerPeer',
-    'timeoutMs', 'signal', 'maxChunks', 'maxPeers', 'maxWorkers', 'authorizePeer'];
+    'timeoutMs', 'signal', 'maxChunks', 'maxPeers', 'maxWorkers', 'authorizePeer', 'revokedNodeIds'];
   if (!args || typeof args !== 'object' || Array.isArray(args) ||
       Reflect.ownKeys(args).some(k => !known.includes(k))) throw new TypeError('Unknown parallel fetch option');
   const { transport, storageService, peers, chunks, concurrencyPerPeer = 2, timeoutMs = 10_000, signal,
     // Caller-input ceilings (B4): a manifest or peer list from an untrusted
     // source must not turn into unbounded workers, queue scans or result
     // buffers. Owners fetching larger files raise maxChunks explicitly.
-    maxChunks = 10_000, maxPeers = 256, maxWorkers = 64, authorizePeer = null } = args;
+    maxChunks = 10_000, maxPeers = 256, maxWorkers = 64, authorizePeer = null, revokedNodeIds = null } = args;
   if (!transport || typeof transport.send !== 'function' || !storageService || typeof storageService.fetchChunk !== 'function' || !Array.isArray(peers) || !Array.isArray(chunks) ||
     !Number.isSafeInteger(maxChunks) || maxChunks < 1 || maxChunks > 100_000 ||
     !Number.isSafeInteger(maxPeers) || maxPeers < 1 || maxPeers > 4096 ||
@@ -40,6 +44,9 @@ export async function fetchChunksParallel(args = {}) {
     !Number.isSafeInteger(concurrencyPerPeer) || concurrencyPerPeer < 1 || concurrencyPerPeer > 16 ||
     !Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 120_000 ||
     (authorizePeer !== null && typeof authorizePeer !== 'function') ||
+    (revokedNodeIds !== null && (!(revokedNodeIds instanceof Set || Array.isArray(revokedNodeIds)) ||
+      revokedNodeIds.size > 4096 || revokedNodeIds.length > 4096 ||
+      [...revokedNodeIds].some(id => !SHA256.test(id ?? '')))) ||
     !validCap(storageService.maxTransfers) || !validCap(storageService.maxBufferedBytes) || !validCap(storageService.maxChunkBytes) ||
     (signal !== undefined && (!signal || typeof signal.aborted !== 'boolean' ||
       typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function')) ||
@@ -65,7 +72,10 @@ export async function fetchChunksParallel(args = {}) {
   const wanted = [...wantedByKey.values()];
   // Admission verdict, re-checked before every dispatch so revocation
   // mid-fetch stops new work (docs/parallel-fetch-authorizer.md).
+  const tombstoned = revokedNodeIds instanceof Set ? revokedNodeIds
+    : revokedNodeIds === null ? null : new Set(revokedNodeIds);
   const admitted = nodeId => {
+    if (tombstoned?.has(nodeId)) return false;
     if (!authorizePeer) return true;
     try { return authorizePeer(nodeId) === true; } catch { return false; }
   };
@@ -112,6 +122,7 @@ export async function fetchChunksParallel(args = {}) {
         // nothing to this peer; its worker exits at the loop top.
         if (!admitted(peer.nodeId)) { queue.push(item); continue; }
         const envelope = await storageService.fetchChunk(transport, peer.socket, peer.nodeId, item.chunkId, { timeoutMs, signal });
+        if (!admitted(peer.nodeId)) throw new Error('Peer revoked during fetch');
         if (!Buffer.isBuffer(envelope)) throw new TypeError('Fetched chunk is not a Buffer');
         if (createHash('sha256').update(envelope).digest('hex') !== item.chunkId) throw new Error('Fetched chunk digest mismatch');
         for (const index of wanted[item.index].indices) results[index] = index === wanted[item.index].indices[0] ? envelope : Buffer.from(envelope);

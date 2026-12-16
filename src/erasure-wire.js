@@ -73,14 +73,14 @@ const revoked = (registry, chunkId) => !!registry &&
 export class ErasureWireService {
   constructor(options = {}) {
     const known = ['coordinator', 'storageService', 'transport', 'catalog', 'peersById',
-      'revocationRegistry', 'personalStoredBytes', 'fetchTimeoutMs', 'now', 'authorizePeer'];
+      'revocationRegistry', 'personalStoredBytes', 'fetchTimeoutMs', 'now', 'authorizePeer', 'revokedNodeIds'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
         Reflect.ownKeys(options).some(key => !known.includes(key))) {
       throw new TypeError('Unknown erasure wire option');
     }
     const { coordinator, storageService, transport, catalog, peersById,
       revocationRegistry = null, personalStoredBytes = 0, fetchTimeoutMs = 10_000,
-      now = () => Date.now(), authorizePeer = null } = options;
+      now = () => Date.now(), authorizePeer = null, revokedNodeIds = null } = options;
     if (!coordinator || typeof coordinator.replicate !== 'function' ||
         !storageService || typeof storageService.fetchChunk !== 'function' ||
         !transport || !catalog ||
@@ -99,7 +99,10 @@ export class ErasureWireService {
     // Serialize place/repair per chunk around the seeded k/n params below:
     // a queued placement mutation must not outlive its params seed.
     this.mutations = new KeyedMutationQueue(8);
-    this.placement = new ErasurePlacementService({ catalog, now, authorizePeer,
+    // Tombstones (docs/fetch-race-erasure-wire-tombstones.md): shared live
+    // Set with placement so revokePeer() here wins in selection and in the
+    // direct store/fetch guards below. Placement validates the config.
+    this.placement = new ErasurePlacementService({ catalog, now, authorizePeer, revokedNodeIds,
       storeShard: shard => this.#storeShard(shard),
       fetchShard: (nodeId, ref) => this.#fetchShard(nodeId, ref) });
   }
@@ -119,6 +122,9 @@ export class ErasureWireService {
     return queued;
   }
   recover(chunkId) { return this.placement.recover(chunkId); }
+  /** Tombstone a peer now; wins over authorizePeer in placement + wire. */
+  revokePeer(nodeId) { return this.placement.revokePeer(nodeId); }
+  #tombstoned(nodeId) { return this.placement.revokedNodeIds.has(nodeId); }
   async repair(args = {}) {
     if (!SHA256.test(args?.chunkId ?? '')) return this.placement.repair(args);
     const queued = this.mutations.run(args.chunkId, async () => {
@@ -148,6 +154,7 @@ export class ErasureWireService {
   }
 
   async #storeShard({ nodeId, chunkId, index, data, digest }) {
+    if (this.#tombstoned(nodeId)) throw Object.assign(new Error('peer is revoked'), { code: 'PEER_REVOKED' });
     if (revoked(this.revocationRegistry, chunkId)) {
       throw Object.assign(new Error('chunk is revoked locally'), { code: 'CONTENT_REVOKED' });
     }
@@ -160,6 +167,7 @@ export class ErasureWireService {
     const peer = this.#peer(nodeId);
     const result = await this.coordinator.replicate({ envelope: blob, peers: [peer],
       replicaCount: 1, personalStoredBytes: this.#personalBytes() });
+    if (this.#tombstoned(nodeId)) throw Object.assign(new Error('peer revoked during store'), { code: 'PEER_REVOKED' });
     if (result.confirmedReplicas < 1) {
       const reason = result.failures?.[0]?.reason ?? 'store-failed';
       throw Object.assign(new Error(`shard store rejected: ${reason}`), { code: reason });
@@ -184,6 +192,7 @@ export class ErasureWireService {
   }
 
   async #fetchShard(nodeId, { chunkId, index, digest, blobId }) {
+    if (this.#tombstoned(nodeId)) throw Object.assign(new Error('peer is revoked'), { code: 'PEER_REVOKED' });
     if (revoked(this.revocationRegistry, chunkId)) {
       throw Object.assign(new Error('chunk is revoked locally'), { code: 'CONTENT_REVOKED' });
     }
@@ -191,6 +200,7 @@ export class ErasureWireService {
     const peer = this.#peer(nodeId);
     const blob = await this.storageService.fetchChunk(
       this.transport, peer.socket, nodeId, blobId, { timeoutMs: this.fetchTimeoutMs });
+    if (this.#tombstoned(nodeId)) throw Object.assign(new Error('peer revoked during fetch'), { code: 'PEER_REVOKED' });
     const decoded = decodeShardBlob(blob);
     if (decoded.blobId !== blobId || decoded.chunkId !== chunkId || decoded.index !== index ||
         createHash('sha256').update(decoded.data).digest('hex') !== digest) {
