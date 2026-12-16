@@ -3,7 +3,7 @@ import { GossipForwardScheduler } from './gossip-forward-scheduler.js';
 import { GossipIngressBudget } from './gossip-ingress-budget.js';
 
 const HASH = /^[a-f0-9]{64}$/;
-const KNOWN = ['transport', 'identity', 'relay', 'fanout', 'maxPeers', 'onTransition', 'forwardBudget', 'ingressBudget', 'authorizePeer'];
+const KNOWN = ['transport', 'identity', 'relay', 'fanout', 'maxPeers', 'onTransition', 'forwardBudget', 'ingressBudget', 'authorizePeer', 'revokedNodeIds'];
 
 /**
  * Opt-in origin-signed gossip over the authenticated PeerTransport
@@ -22,6 +22,8 @@ const KNOWN = ['transport', 'identity', 'relay', 'fanout', 'maxPeers', 'onTransi
  * (exact true, fail-closed; docs/gossip-mesh-authorizer.md) covering
  * attach, inbound sender + event origin, and every delivery, so a
  * not-admitted/revoked peer gets no slots, transitions or forwards.
+ * Optional revokedNodeIds/revokePeer tombstones (docs/gossip-mesh-tombstones.md)
+ * win over authorizePeer and existing slots; default off.
  * Not wired into bootstrap-join by default; operator opts in explicitly.
  * A peer socket is known only after attach() or after that peer sends a
  * frame (e.g. a peer-seen announce on join); silent inbound peers receive
@@ -35,7 +37,7 @@ export class GossipMesh {
     }
     const { transport, identity, relay = new GossipRelay(),
       fanout = 8, maxPeers = 64, onTransition = null,
-      forwardBudget = {}, ingressBudget = {}, authorizePeer = null } = options;
+      forwardBudget = {}, ingressBudget = {}, authorizePeer = null, revokedNodeIds = null } = options;
     if (!transport || typeof transport.send !== 'function') {
       throw new TypeError('transport must expose send(socket, payload)');
     }
@@ -58,11 +60,21 @@ export class GossipMesh {
     if (authorizePeer !== null && typeof authorizePeer !== 'function') {
       throw new TypeError('authorizePeer must be a function');
     }
+    if (revokedNodeIds !== null) {
+      const ids = revokedNodeIds instanceof Set ? [...revokedNodeIds] : revokedNodeIds;
+      if (!Array.isArray(ids) || ids.length > 4096 ||
+          ids.some(id => typeof id !== 'string' || !HASH.test(id))) {
+        throw new TypeError('revokedNodeIds must be an array/Set of at most 4096 SHA-256 node IDs');
+      }
+      if (ids.includes(identity.nodeId)) throw new Error('Own node identity is revoked');
+    }
     this.scheduler = new GossipForwardScheduler(forwardBudget);
     this.ingress = new GossipIngressBudget(ingressBudget);
     this.transport = transport; this.identity = identity; this.relay = relay;
     this.fanout = fanout; this.maxPeers = maxPeers;
     this.onTransition = onTransition; this.authorizePeer = authorizePeer;
+    this.revokedNodeIds = revokedNodeIds instanceof Set ? revokedNodeIds
+      : revokedNodeIds === null ? new Set() : new Set(revokedNodeIds);
     this.peers = new Map(); // nodeId -> socket
     this.cursor = 0; this.drainTimer = null;
     this.stats = { published: 0, accepted: 0, rejected: 0, forwarded: 0,
@@ -80,6 +92,14 @@ export class GossipMesh {
     if (!this.peers.has(nodeId) && this.peers.size >= this.maxPeers) return false;
     this.peers.set(nodeId, socket); // reconnect replaces stale socket
     return true;
+  }
+
+  /** Tombstone a peer now: slot dropped, future attach/inbound/delivery refused. */
+  revokePeer(nodeId) {
+    if (!HASH.test(nodeId ?? '')) throw new TypeError('Invalid nodeId');
+    if (nodeId === this.identity.nodeId) throw new Error('Own node identity is revoked');
+    this.revokedNodeIds.add(nodeId);
+    return this.peers.delete(nodeId);
   }
 
   detach(nodeId, socket = null) {
@@ -205,6 +225,7 @@ export class GossipMesh {
   }
 
   #admitted(nodeId) {
+    if (this.revokedNodeIds.has(nodeId)) return false; // tombstone wins
     if (!this.authorizePeer) return true;
     if (!HASH.test(nodeId ?? '')) return false;
     try { return this.authorizePeer(nodeId) === true; } catch { return false; }
