@@ -105,27 +105,49 @@ export function verifyPeerAnnouncement(ann, { now = Date.now(), allowPrivateAddr
 // --- peer book ------------------------------------------------------------
 export class PeerBook {
   #peers = new Map(); // nodeId -> {announcement, subnet, introducedBy, source}
+  #revoked = new Set(); // operator tombstones (revokePeer), operator-bounded
   #stats = { accepted: 0, rejected: {} };
   constructor(options = {}) {
     const known = ['maxPeers', 'maxPerSubnet', 'maxPerIntroducer',
-      'allowPrivateAddresses', 'selfNodeId', 'now'];
+      'allowPrivateAddresses', 'selfNodeId', 'now', 'authorizePeer'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
         Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown peer book option');
     const { maxPeers = 256, maxPerSubnet = 4, maxPerIntroducer = 32,
-      allowPrivateAddresses = false, selfNodeId = null, now = () => Date.now() } = options;
+      allowPrivateAddresses = false, selfNodeId = null, now = () => Date.now(),
+      authorizePeer = null } = options;
     for (const [v, name] of [[maxPeers, 'maxPeers'], [maxPerSubnet, 'maxPerSubnet'], [maxPerIntroducer, 'maxPerIntroducer']]) {
       if (!Number.isSafeInteger(v) || v < 1 || v > 100_000) throw new RangeError(`Invalid ${name}`);
     }
     if (typeof allowPrivateAddresses !== 'boolean' || typeof now !== 'function' ||
+        (authorizePeer !== null && typeof authorizePeer !== 'function') ||
         (selfNodeId !== null && !/^[a-f0-9]{64}$/.test(selfNodeId))) throw new TypeError('Invalid peer book option');
-    Object.assign(this, { maxPeers, maxPerSubnet, maxPerIntroducer, allowPrivateAddresses, selfNodeId, now });
+    // Optional authorizePeer(nodeId): synchronous voucher-admission gate
+    // (e.g. id => controller.isAdmitted(id)); exact true admits, anything
+    // else (false/non-true/Promise/throw) refuses 'not-admitted' before
+    // slot/cap accounting, and a peer that stops being admitted is purged
+    // on next use, so revocation never waits for announcement expiry.
+    // Absent = previous behavior. See docs/discovery-admission-authorizer.md.
+    Object.assign(this, { maxPeers, maxPerSubnet, maxPerIntroducer, allowPrivateAddresses, selfNodeId, now, authorizePeer });
   }
   get size() { this.#prune(); return this.#peers.size; }
   get stats() { return Object.freeze({ accepted: this.#stats.accepted,
     rejected: Object.freeze({ ...this.#stats.rejected }) }); }
+  #admitted(nodeId) {
+    if (!this.authorizePeer) return true;
+    try { return this.authorizePeer(nodeId) === true; } catch { return false; }
+  }
   #prune() {
     const now = this.now();
-    for (const [id, e] of this.#peers) if (e.announcement.expiresAt <= now) this.#peers.delete(id);
+    for (const [id, e] of this.#peers) {
+      if (e.announcement.expiresAt <= now || this.#revoked.has(id) ||
+          !this.#admitted(id)) this.#peers.delete(id);
+    }
+  }
+  /** Purge a peer now and refuse its future announcements ('revoked'). */
+  revokePeer(nodeId) {
+    if (!/^[a-f0-9]{64}$/.test(nodeId ?? '')) throw new TypeError('Invalid nodeId');
+    this.#revoked.add(nodeId);
+    return this.#peers.delete(nodeId);
   }
   #reject(reason) {
     this.#stats.rejected[reason] = (this.#stats.rejected[reason] ?? 0) + 1;
@@ -142,6 +164,11 @@ export class PeerBook {
       { now: this.now(), allowPrivateAddresses: this.allowPrivateAddresses });
     if (!v.ok) return this.#reject(v.reason);
     if (announcement.nodeId === this.selfNodeId) return this.#reject('self');
+    if (this.#revoked.has(announcement.nodeId)) return this.#reject('revoked');
+    if (!this.#admitted(announcement.nodeId)) {
+      this.#peers.delete(announcement.nodeId); // revocation drops the live entry
+      return this.#reject('not-admitted');
+    }
     this.#prune();
     const existing = this.#peers.get(announcement.nodeId);
     if (existing) {
