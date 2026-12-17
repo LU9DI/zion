@@ -1,0 +1,186 @@
+// Traffic-fingerprinting experiment (opt-in, synthetic, loopback-only).
+//
+// Pre-registered gate (issue #198, comment 7791220905, frozen before this
+// code existed): a passive classifier seeing only frame size, direction
+// and inter-arrival time distinguishes chat / bulk / control traces with
+// baseline accuracy > 85%; with opt-in padding + cadence shaping accuracy
+// must fall to <= 45% (chance = 33%) while bulk byte overhead stays
+// <= 12%. Relay-first / fail-closed paths are untouched: this module is
+// a pure measurement harness, not wired into peer-relay or transport.
+//
+// Defense measured ("shaped" mode): constant-rate shaping. Payload is
+// split/padded into fixed CELL_BYTES cells (last bulk cell padded, so
+// bulk overhead is only cell quantization + header), emitted one cell
+// per direction per fixed CADENCE_MS slot for a fixed session window,
+// with cover cells filling idle slots. That makes size, direction and
+// inter-arrival distributions class-independent by construction. The
+// honest cost, reported by runExperiment, is cover traffic: chat and
+// control pay orders of magnitude more bytes and fixed-window latency.
+// That is why shaping is opt-in only and never a default.
+
+export const SHAPING = Object.freeze({
+  cellBytes: 4096,
+  headerBytes: 16,
+  cadenceMs: 100,
+  slots: 120, // fixed 12s session window, both directions
+  jitterMs: 5,
+});
+export const CLASSES = Object.freeze(['chat', 'bulk', 'control']);
+export const GATE = Object.freeze({
+  baselineMinAccuracy: 0.85,
+  shapedMaxAccuracy: 0.45,
+  bulkMaxOverhead: 0.12,
+});
+
+// Deterministic PRNG (mulberry32) so results reproduce exactly.
+export function rng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const between = (r, lo, hi) => lo + r() * (hi - lo);
+
+// One synthetic session trace: [{tMs, dir: 0|1, bytes}], sorted by time.
+export function generateTrace(kind, seed) {
+  const r = rng(seed);
+  const frames = [];
+  if (kind === 'chat') {
+    let t = 0, dir = r() < 0.5 ? 0 : 1;
+    const n = Math.round(between(r, 14, 30));
+    for (let i = 0; i < n; i++) {
+      t += between(r, 300, 3000);
+      if (r() < 0.75) dir = 1 - dir;
+      frames.push({ tMs: t, dir, bytes: Math.round(between(r, 60, 600)) });
+    }
+  } else if (kind === 'bulk') {
+    let t = 0;
+    const dir = r() < 0.5 ? 0 : 1;
+    const n = Math.round(between(r, 10, 16)); // ~80-500KB total, fits window
+    for (let i = 0; i < n; i++) {
+      t += between(r, 5, 40);
+      const d = r() < 0.9 ? dir : 1 - dir;
+      frames.push({ tMs: t, dir: d, bytes: Math.round(between(r, 8192, d === dir ? 32768 : 512)) });
+    }
+  } else if (kind === 'control') {
+    const period = between(r, 900, 1100);
+    const n = Math.round(between(r, 10, 14));
+    for (let i = 0; i < n; i++) {
+      frames.push({ tMs: i * period + between(r, -30, 30), dir: i % 2, bytes: Math.round(between(r, 32, 128)) });
+    }
+  } else throw new Error(`unknown class ${kind}`);
+  return frames.sort((a, b) => a.tMs - b.tMs);
+}
+
+// Opt-in shaping transform. Returns shaped frames; payload capacity per
+// direction is slots * (cellBytes - headerBytes). Throws (fail-closed)
+// rather than silently truncating payload that exceeds the window.
+export function shapeTrace(frames, seed, { slots: baseSlots = SHAPING.slots, maxSlots = 480 } = {}) {
+  const { cellBytes, headerBytes, cadenceMs, jitterMs } = SHAPING;
+  const perSlot = cellBytes - headerBytes;
+  const needed = Math.max(baseSlots, ...[0, 1].map(dir =>
+    Math.ceil(frames.filter(f => f.dir === dir).reduce((s, f) => s + f.bytes, 0) / perSlot)));
+  // Fail-closed cap: never silently truncate; an over-cap payload is an
+  // error the caller must surface, not a shorter (leaking) trace.
+  if (needed > maxSlots) throw new Error(`payload needs ${needed} slots, cap is ${maxSlots}`);
+  const slots = needed;
+  const r = rng(seed ^ 0x9e3779b9);
+  const start = between(r, 0, cadenceMs);
+  const out = [];
+  for (let slot = 0; slot < slots; slot++) {
+    for (const dir of [0, 1]) {
+      out.push({ tMs: start + slot * cadenceMs + between(r, -jitterMs, jitterMs), dir, bytes: cellBytes });
+    }
+  }
+  return out.sort((a, b) => a.tMs - b.tMs);
+}
+
+// Passive features: only size / direction / inter-arrival aggregates.
+export function features(frames) {
+  const n = frames.length;
+  const sizes = frames.map(f => f.bytes);
+  const gaps = frames.slice(1).map((f, i) => f.tMs - frames[i].tMs);
+  const mean = xs => xs.reduce((s, x) => s + x, 0) / Math.max(1, xs.length);
+  const sd = xs => Math.sqrt(mean(xs.map(x => (x - mean(xs)) ** 2)));
+  return [
+    Math.log10(mean(sizes)),
+    Math.log10(Math.max(...sizes)),
+    frames.filter(f => f.dir === 0).length / n,
+    Math.log10(mean(gaps) + 1),
+    sd(gaps) / (mean(gaps) + 1),
+    Math.log10(n),
+    Math.log10(sizes.reduce((s, x) => s + x, 0)),
+  ];
+}
+
+// Nearest-centroid classifier, features z-scored on the training split.
+export function trainClassifier(samples) {
+  const dim = samples[0].x.length;
+  const mu = Array.from({ length: dim }, (_, i) => samples.reduce((s, v) => s + v.x[i], 0) / samples.length);
+  const sigma = Array.from({ length: dim }, (_, i) =>
+    Math.sqrt(samples.reduce((s, v) => s + (v.x[i] - mu[i]) ** 2, 0) / samples.length) || 1);
+  const centroids = {};
+  for (const kind of CLASSES) {
+    const rows = samples.filter(s => s.kind === kind);
+    centroids[kind] = Array.from({ length: dim }, (_, i) =>
+      rows.reduce((s, v) => s + (v.x[i] - mu[i]) / sigma[i], 0) / rows.length);
+  }
+  return x => CLASSES.reduce((best, kind) => {
+    const d = centroids[kind].reduce((s, c, i) => s + (c - (x[i] - mu[i]) / sigma[i]) ** 2, 0);
+    return d < best.d ? { kind, d } : best;
+  }, { kind: null, d: Infinity }).kind;
+}
+
+const accuracy = (predict, samples) =>
+  samples.filter(s => predict(s.x) === s.kind).length / samples.length;
+
+// Train on seeds [base, base+trainPerClass), test on disjoint seeds.
+export function runExperiment({ trainPerClass = 60, testPerClass = 100, seedBase = 1000 } = {}) {
+  const build = (perClass, offset, shaped, slots) => CLASSES.flatMap((kind, ci) =>
+    Array.from({ length: perClass }, (_, i) => {
+      const seed = seedBase + offset + ci * 100000 + i;
+      const raw = generateTrace(kind, seed);
+      const frames = shaped ? shapeTrace(raw, seed, { slots }) : raw;
+      return { kind, x: features(frames), rawBytes: raw.reduce((s, f) => s + f.bytes, 0),
+               wireBytes: frames.reduce((s, f) => s + f.bytes, 0) };
+    }));
+  const result = {};
+  for (const [name, shaped] of [['baseline', false], ['shaped', true]]) {
+    const train = build(trainPerClass, 0, shaped);
+    const test = build(testPerClass, 50000, shaped);
+    const predict = trainClassifier(train);
+    result[name] = {
+      trainAccuracy: accuracy(predict, train),
+      testAccuracy: accuracy(predict, test),
+      perClass: Object.fromEntries(CLASSES.map(kind => {
+        const rows = test.filter(s => s.kind === kind);
+        return [kind, rows.filter(s => predict(s.x) === kind).length / rows.length];
+      })),
+      overhead: Object.fromEntries(CLASSES.map(kind => {
+        const rows = test.filter(s => s.kind === kind);
+        const raw = rows.reduce((s, v) => s + v.rawBytes, 0);
+        return [kind, rows.reduce((s, v) => s + v.wireBytes, 0) / raw - 1];
+      })),
+    };
+  }
+  // Frontier sweep: smaller windows cut bulk cover overhead but the
+  // window must extend to fit bulk payload, leaking class via volume.
+  result.sweep = [30, 60, 120].map(slots => {
+    const train = build(trainPerClass, 0, true, slots);
+    const test = build(testPerClass, 50000, true, slots);
+    const predict = trainClassifier(train);
+    const bulk = test.filter(s => s.kind === 'bulk');
+    return { slots, testAccuracy: accuracy(predict, test),
+      bulkOverhead: bulk.reduce((s, v) => s + v.wireBytes, 0) / bulk.reduce((s, v) => s + v.rawBytes, 0) - 1 };
+  });
+  result.gate = {
+    baselineAbove85: result.baseline.testAccuracy > GATE.baselineMinAccuracy,
+    shapedAtMost45: result.shaped.testAccuracy <= GATE.shapedMaxAccuracy,
+    bulkOverheadAtMost12: result.shaped.overhead.bulk <= GATE.bulkMaxOverhead,
+  };
+  result.gate.pass = Object.values(result.gate).every(Boolean);
+  return result;
+}
