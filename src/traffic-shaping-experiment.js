@@ -1093,8 +1093,18 @@ export function createReorderReceiver({ enabled = false, seed = 1,
         const seq = (expected + ahead) >>> 0;
         if (!buffered.has(seq)) missing.push(seq);
       }
-      return { fromSeq: expected, throughSeq: endSeq, missing,
-        complete: ahead > span };
+      // Cap reached exactly at the last missing seq while the rest
+      // is already buffered: the list is still complete. The extra
+      // scan is bounded: it runs only when the remaining span fits
+      // in the (window-bounded) buffer, else a missing seq is certain.
+      let complete = ahead > span;
+      if (!complete && span - ahead + 1 <= buffered.size) {
+        complete = true;
+        for (let rest = ahead; rest <= span; rest++) {
+          if (!buffered.has((expected + rest) >>> 0)) { complete = false; break; }
+        }
+      }
+      return { fromSeq: expected, throughSeq: endSeq, missing, complete };
     },
     stats() { return { expectedSeq: expected, bufferedCells: buffered.size,
       maxBuffered, duplicatesDropped, deliveredCells }; },
@@ -1266,4 +1276,117 @@ export function runRetransmitExperiment({ seed = 4242 } = {}) {
   gate.pass = Object.values(gate).every(Boolean);
   return { cells: cells.length, dropped: dropped.length,
     retransmitted: tx.stats().retransmitted, rejects, gate };
+}
+
+// Deterministic tail-loss fuzz over the nackThrough recovery path.
+// Gate pre-registered before measuring: every trial (fixed seed)
+// drops a random tail (>=1 final cell) plus interior cells, reorders
+// within blocks, duplicates cells, and drops retransmits too; the
+// receiver must emit only an exact prefix of the original frames at
+// every step (no partial/duplicate emission), each nackThrough
+// missing list must be exactly the first <=64 undelivered seqs with
+// `complete` true iff that list covers every undelivered seq through
+// endSeq, recovery must finish byte-exact within the round cap, and
+// forged/evicted/malformed nacks must fail closed with state
+// unchanged. Opt-in harness only; no wire/default change.
+export function runTailLossFuzzExperiment({ seed = 20261217, trials = 40 } = {}) {
+  const r = rng(seed ^ 0x7a11);
+  const seqOf = c => new DataView(c.buffer, c.byteOffset, c.byteLength).getUint32(4);
+  const exactPrefix = (out, frames) => out.length <= frames.length &&
+    out.every((f, j) => f.length === frames[j].length &&
+      f.every((b, k) => b === frames[j][k]));
+  let tailDropped = 0, interiorDropped = 0, duplicatesSent = 0,
+    retransmitDropped = 0, roundsTotal = 0, roundsMax = 0,
+    prefixViolations = 0, nackViolations = 0, recovered = 0;
+  const shuffleBlocks = (arr, block) => {
+    const out = [];
+    for (let i = 0; i < arr.length; i += block) {
+      const part = arr.slice(i, i + block);
+      for (let j = part.length - 1; j > 0; j--) {
+        const k = Math.floor(r() * (j + 1));
+        [part[j], part[k]] = [part[k], part[j]];
+      }
+      out.push(...part);
+    }
+    return out;
+  };
+  for (let trial = 0; trial < trials; trial++) {
+    const frameCount = 1 + Math.floor(r() * 3);
+    const frames = Array.from({ length: frameCount }, () =>
+      Uint8Array.from({ length: 1 + Math.floor(r() * 150000) },
+        () => Math.floor(r() * 256)));
+    const enc = createCellCodec({ enabled: true, seed: seed + trial });
+    const cells = [...enc.encode(frames), ...enc.flush()];
+    const endSeq = seqOf(cells[cells.length - 1]);
+    const tx = createRetransmitSender({ enabled: true, maxRetainedCells: 512 });
+    cells.forEach(c => tx.record(c));
+    const tail = 1 + Math.floor(r() * Math.min(90, cells.length - 1));
+    tailDropped += tail;
+    const undelivered = new Set(cells.map(seqOf));
+    const wire = [];
+    cells.forEach((c, i) => {
+      if (i >= cells.length - tail) return; // tail loss
+      if (r() < 0.15) { interiorDropped++; return; }
+      wire.push(c);
+    });
+    const rx = createReorderReceiver({ enabled: true, seed: seed + trial,
+      maxBufferedCells: 256 }); // window > nack cap: cap still binds
+    const out = [];
+    const deliver = c => {
+      out.push(...rx.receive(c));
+      undelivered.delete(seqOf(c));
+      if (!exactPrefix(out, frames)) prefixViolations++;
+    };
+    for (const c of shuffleBlocks(wire, 8 + Math.floor(r() * 9))) {
+      deliver(c);
+      if (r() < 0.1) { duplicatesSent++; deliver(c); }
+    }
+    let rounds = 0;
+    while (undelivered.size > 0 && rounds < 12) {
+      rounds++;
+      const nack = rx.nackThrough(endSeq);
+      const want = [...undelivered].sort((a, b) => a - b)
+        .filter(s => s >= nack.fromSeq);
+      if (JSON.stringify(nack.missing) !==
+            JSON.stringify(want.slice(0, RETRANSMIT.maxNackCells)) ||
+          nack.complete !== (want.length <= RETRANSMIT.maxNackCells)) {
+        nackViolations++;
+      }
+      const resent = tx.handleNack(nack);
+      for (const c of shuffleBlocks(resent, 8)) {
+        if (rounds <= 6 && r() < 0.2) { retransmitDropped++; continue; }
+        deliver(c);
+        if (r() < 0.1) { duplicatesSent++; deliver(c); }
+      }
+    }
+    roundsTotal += rounds;
+    roundsMax = Math.max(roundsMax, rounds);
+    const st = rx.stats();
+    if (undelivered.size === 0 && exactPrefix(out, frames) &&
+        out.length === frames.length && st.bufferedCells === 0 &&
+        st.deliveredCells === cells.length) recovered++;
+    if (trial === 0) { // fail-closed probes on a recovered receiver
+      var forgedMissing = rx.nackThrough((endSeq + 100000) >>> 0).missing.length;
+      var rejects = 0;
+      const before = rx.stats();
+      try { tx.handleNack(rx.nackThrough((endSeq + 100000) >>> 0)); } catch { rejects++; }
+      const small = createRetransmitSender({ enabled: true, maxRetainedCells: 4 });
+      cells.slice(0, 8).forEach(c => small.record(c));
+      try { small.handleNack({ missing: [0, 7] }); } catch { rejects++; }
+      try { rx.nackThrough(-1); } catch { rejects++; }
+      var stateUnchanged = JSON.stringify(rx.stats()) === JSON.stringify(before);
+    }
+  }
+  const gate = {
+    allTrialsRecoveredByteExact: recovered === trials,
+    noPartialOrDuplicateEmission: prefixViolations === 0,
+    nackListsAndCompletenessExact: nackViolations === 0,
+    forgedEndSeqCapped: forgedMissing === RETRANSMIT.maxNackCells,
+    rejectsFailClosed: rejects === 3 && stateUnchanged,
+    tailLossExercised: tailDropped >= trials,
+  };
+  gate.pass = Object.values(gate).every(Boolean);
+  return { trials, recovered, tailDropped, interiorDropped,
+    duplicatesSent, retransmitDropped, roundsTotal, roundsMax,
+    prefixViolations, nackViolations, rejects, gate };
 }
