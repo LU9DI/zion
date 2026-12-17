@@ -115,5 +115,5 @@ Unknown class, invalid frame, or over-cap payload throws atomically --
 nothing queued, nothing emitted, no unshaped fallback a caller could
 leak through. Measured by `runWiringExperiment` (100 held-out traces
 per class) and pinned in tests; the #206/#207/#208 gates are unchanged.
-Production wiring/default still needs a routine/GPT decision. Canary
+Production wiring or any default still needs a routine/GPT decision. Canary
 blockers unchanged and Lucas-only: hosts/cost/CA/genesis/TTL.
