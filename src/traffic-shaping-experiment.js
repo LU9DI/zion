@@ -1051,6 +1051,22 @@ export function createReorderReceiver({ enabled = false, seed = 1,
       maxBuffered = Math.max(maxBuffered, buffered.size);
       return [];
     },
+    // Gap report for retransmission: seqs in [expected, highest
+    // buffered] not yet received. Empty when nothing is buffered
+    // (tail loss is undetectable here and needs a timer/epoch end).
+    nack() {
+      if (!enabled || buffered.size === 0) return { fromSeq: expected, missing: [] };
+      let highest = 0;
+      for (const seq of buffered.keys()) {
+        highest = Math.max(highest, (seq - expected) >>> 0);
+      }
+      const missing = [];
+      for (let ahead = 0; ahead <= highest; ahead++) {
+        const seq = (expected + ahead) >>> 0;
+        if (!buffered.has(seq)) missing.push(seq);
+      }
+      return { fromSeq: expected, missing };
+    },
     stats() { return { expectedSeq: expected, bufferedCells: buffered.size,
       maxBuffered, duplicatesDropped, deliveredCells }; },
   });
@@ -1098,4 +1114,127 @@ export function runReorderExperiment({ seed = 4242 } = {}) {
   };
   gate.pass = Object.values(gate).every(Boolean);
   return { cells: cells.length, duplicatesSent, ...st, rejects, gate };
+}
+
+// Opt-in fail-closed retransmission sender, the missing half of the
+// reorder receiver: loss previously meant a permanent stall (the
+// canary fault gate only emulated retransmission; no ARQ existed).
+// The sender retains the last maxRetainedCells data cells it emitted
+// and answers a receiver nack() with exact 4096 B copies, so a
+// retransmit is indistinguishable in size from any other cell.
+// Unwired, no default change, no crypto claim. Gate pre-registered
+// before measuring: disabled record() = exact passthrough; dropped
+// cells recovered via one nack round-trip byte-exact and in order;
+// a repeated nack is idempotent (receiver drops the duplicates);
+// nack for an evicted/unknown seq, a malformed nack, or recording a
+// conflicting duplicate seq throws atomically with state unchanged
+// (no partial retransmit, no unshaped fallback). Retention is FIFO
+// bounded: memory is capped regardless of stream length.
+export const RETRANSMIT = Object.freeze({ maxRetainedCells: 128, maxNackCells: 64 });
+export function createRetransmitSender({ enabled = false,
+  maxRetainedCells = RETRANSMIT.maxRetainedCells } = {}) {
+  if (enabled && (!Number.isInteger(maxRetainedCells) || maxRetainedCells < 1)) {
+    throw new Error('retransmit sender: invalid retention cap, refusing unshaped fallback');
+  }
+  const retained = new Map(); // seq -> cell copy, insertion order = FIFO
+  let evicted = 0, retransmitted = 0, nacksHandled = 0;
+  const bad = why => new Error(`retransmit sender: ${why}, refusing partial retransmit`);
+  return Object.freeze({
+    enabled: Boolean(enabled),
+    record(cell) {
+      if (!enabled) return cell; // exact passthrough, nothing retained
+      if (!(cell instanceof Uint8Array) || cell.length !== SHAPING.cellBytes) throw bad('cell must be exactly 4096 B');
+      if (cell[0] !== 0x5a || cell[1] !== 0x43 || cell[2] !== CODEC.version) throw bad('bad magic/version');
+      const probe = Uint8Array.from(cell); probe[14] = 0; probe[15] = 0;
+      if (crc16(probe) !== ((cell[14] << 8) | cell[15])) throw bad('CRC mismatch');
+      if (cell[3] !== 0) throw bad('only data cells are retained');
+      const seq = new DataView(cell.buffer, cell.byteOffset, cell.byteLength).getUint32(4);
+      const prev = retained.get(seq);
+      if (prev) {
+        if (prev.every((b, i) => b === cell[i])) return cell; // exact re-record: no-op
+        throw bad(`conflicting duplicate seq ${seq}`);
+      }
+      retained.set(seq, Uint8Array.from(cell));
+      while (retained.size > maxRetainedCells) {
+        retained.delete(retained.keys().next().value);
+        evicted++;
+      }
+      return cell;
+    },
+    handleNack(nack) {
+      if (!enabled) throw bad('disabled sender holds no retention');
+      const missing = nack && nack.missing;
+      if (!Array.isArray(missing) || missing.length > RETRANSMIT.maxNackCells ||
+          missing.some(s => !Number.isInteger(s) || s < 0 || s > 0xffffffff) ||
+          new Set(missing).size !== missing.length) {
+        throw bad('malformed nack');
+      }
+      if (missing.length === 0) return [];
+      // Atomic: every requested seq must be retained before any cell
+      // is returned; an evicted seq fails the whole nack closed.
+      for (const seq of missing) {
+        if (!retained.has(seq)) throw bad(`seq ${seq} not retained (evicted or never sent)`);
+      }
+      nacksHandled++;
+      retransmitted += missing.length;
+      return missing.map(seq => Uint8Array.from(retained.get(seq)));
+    },
+    stats() { return { retainedCells: retained.size, evicted,
+      retransmitted, nacksHandled }; },
+  });
+}
+
+// Deterministic retransmission measurement against the gate above:
+// 2x64 KiB frames, every 9th cell dropped on the wire (tail kept, so
+// the gap is nack-detectable), one nack round recovers byte-exact.
+export function runRetransmitExperiment({ seed = 4242 } = {}) {
+  const r = rng(seed ^ 0x9ac4);
+  const frames = [0, 1].map(() =>
+    Uint8Array.from({ length: 64 * 1024 }, () => Math.floor(r() * 256)));
+  const off = createRetransmitSender({ enabled: false });
+  const passthroughExact = off.record(frames[0]) === frames[0];
+  const enc = createCellCodec({ enabled: true, seed });
+  const cells = [...enc.encode(frames), ...enc.flush()];
+  const tx = createRetransmitSender({ enabled: true });
+  cells.forEach(c => tx.record(c));
+  const dropped = cells.filter((_, i) => i % 9 === 4 && i < cells.length - 1);
+  const droppedSeqs = dropped.map(c =>
+    new DataView(c.buffer, c.byteOffset, c.byteLength).getUint32(4));
+  const rx = createReorderReceiver({ enabled: true, seed });
+  const out = [];
+  cells.forEach((c, i) => { if (!(i % 9 === 4 && i < cells.length - 1)) out.push(...rx.receive(c)); });
+  const nack = rx.nack();
+  const resent = tx.handleNack(nack);
+  for (const c of resent) out.push(...rx.receive(c));
+  const roundTripExact = out.length === frames.length && out.every((f, j) =>
+    f.length === frames[j].length && f.every((b, k) => b === frames[j][k]));
+  // Repeated nack: same cells again, receiver drops every duplicate.
+  const resentAgain = tx.handleNack(nack);
+  const dupsBefore = rx.stats().duplicatesDropped;
+  for (const c of resentAgain) rx.receive(c);
+  const duplicatesDropped = rx.stats().duplicatesDropped - dupsBefore;
+  // Fail-closed: evicted seq, malformed nack, conflicting re-record.
+  const small = createRetransmitSender({ enabled: true, maxRetainedCells: 4 });
+  cells.slice(0, 8).forEach(c => small.record(c));
+  let rejects = 0;
+  try { small.handleNack({ missing: [0] }); } catch { rejects++; }
+  try { tx.handleNack({ missing: [1, 1] }); } catch { rejects++; }
+  try { tx.handleNack({ missing: 'x' }); } catch { rejects++; }
+  const conflict = Uint8Array.from(cells[1]); conflict[100] ^= 1;
+  conflict[14] = 0; conflict[15] = 0;
+  const crc = crc16(conflict); conflict[14] = crc >> 8; conflict[15] = crc & 0xff;
+  try { tx.record(conflict); } catch { rejects++; }
+  const gate = {
+    disabledPassthroughExact: passthroughExact,
+    nackExact: JSON.stringify(nack.missing) === JSON.stringify(droppedSeqs),
+    recoveredRoundTripExact: roundTripExact,
+    resentCellsFixedSize: resent.every(c => c.length === SHAPING.cellBytes),
+    repeatedNackIdempotent: resentAgain.length === resent.length &&
+      duplicatesDropped === resent.length,
+    retentionBounded: small.stats().retainedCells === 4 && small.stats().evicted === 4,
+    rejectsFailClosed: rejects === 4,
+  };
+  gate.pass = Object.values(gate).every(Boolean);
+  return { cells: cells.length, dropped: dropped.length,
+    retransmitted: tx.stats().retransmitted, rejects, gate };
 }
