@@ -414,3 +414,97 @@ export function runEpochExperiment({ trainPerClass = 60, testPerClass = 100, see
   result.gate.pass = Object.values(result.gate).every(Boolean);
   return result;
 }
+
+// Opt-in fail-closed wiring adapter (gate pre-registered on issue #198
+// before this code): the scoped result above is a measurement harness;
+// this is the smallest wiring-ready surface a transport could call,
+// without wiring it into relay/transport or changing any default.
+// enabled=false is an exact passthrough (zero cells, frame unchanged).
+// enabled=true never falls back to unshaped output: unknown class,
+// invalid frame, or over-cap payload throws atomically (nothing queued,
+// nothing emitted) so a caller cannot leak by catching and continuing.
+// Chat/control flush is exactly smallSlots x 2 directions fixed cells
+// (payload size does not expand the window); bulk flush is padding-only.
+export const WIRING = Object.freeze({
+  smallWireBytes: SCOPED.smallSlots * 2 * SHAPING.cellBytes, // 131072
+  maxQueuedFrames: 4096,
+});
+export function createScopedShaper({ enabled = false, kind, seed = 1,
+  smallSlots = SCOPED.smallSlots, maxPadCells = SCOPED.maxPadCells } = {}) {
+  if (enabled && !CLASSES.includes(kind)) {
+    throw new Error(`scoped shaping: unknown class ${kind}, refusing unshaped fallback`);
+  }
+  if (!Number.isInteger(smallSlots) || smallSlots <= 0) throw new Error('smallSlots must be a positive integer');
+  const perCell = SHAPING.cellBytes - SHAPING.headerBytes;
+  const smallCapacityPerDir = smallSlots * perCell;
+  let queue = [];
+  const queuedBytes = dir => queue.filter(f => f.dir === dir).reduce((s, f) => s + f.bytes, 0);
+  return Object.freeze({
+    enabled: Boolean(enabled),
+    kind,
+    enqueue(frame) {
+      if (!enabled) return [frame]; // exact passthrough, no cells
+      const valid = frame && (frame.dir === 0 || frame.dir === 1) &&
+        Number.isInteger(frame.bytes) && frame.bytes > 0 &&
+        Number.isFinite(frame.tMs) && frame.tMs >= 0;
+      if (!valid) throw new Error('scoped shaping: invalid frame, refusing unshaped fallback');
+      if (queue.length >= WIRING.maxQueuedFrames) throw new Error(`queued frames cap is ${WIRING.maxQueuedFrames}`);
+      if (kind === 'bulk') {
+        const cells = [0, 1].map(dir => {
+          const bytes = queuedBytes(dir) + (frame.dir === dir ? frame.bytes : 0);
+          return bytes === 0 ? 0 : Math.ceil(bytes / perCell);
+        });
+        if (cells[0] + cells[1] > maxPadCells) {
+          throw new Error(`payload needs ${cells[0] + cells[1]} pad cells, cap is ${maxPadCells}`);
+        }
+      } else if (queuedBytes(frame.dir) + frame.bytes > smallCapacityPerDir) {
+        throw new Error(`payload exceeds ${smallCapacityPerDir} B/direction window, cap is ${smallCapacityPerDir}`);
+      }
+      queue.push({ tMs: frame.tMs, dir: frame.dir, bytes: frame.bytes });
+      return []; // queued; wire cells only on flush, never partial
+    },
+    flush() {
+      if (!enabled) return { cells: [], wireBytes: 0, payloadBytes: 0, overhead: 0 };
+      const frames = queue;
+      queue = [];
+      const cells = kind === 'bulk'
+        ? padTrace(frames, seed, { maxCells: maxPadCells })
+        : shapeTrace(frames, seed, { slots: smallSlots, maxSlots: smallSlots });
+      const payloadBytes = frames.reduce((s, f) => s + f.bytes, 0);
+      const wireBytes = cells.reduce((s, f) => s + f.bytes, 0);
+      return { cells, wireBytes, payloadBytes,
+               overhead: payloadBytes === 0 ? 0 : wireBytes / payloadBytes - 1 };
+    },
+    queued() { return { frames: queue.length, bytes: queuedBytes(0) + queuedBytes(1) }; },
+  });
+}
+
+// Deterministic wiring measurement over the same synthetic traces:
+// disabled identity, small-class exact wire, bulk overhead vs gate.
+export function runWiringExperiment({ perClass = 100, seedBase = 1000 } = {}) {
+  const out = {};
+  for (const [ci, kind] of CLASSES.entries()) {
+    let payload = 0, wire = 0, passthrough = 0, frames = 0;
+    for (let i = 0; i < perClass; i++) {
+      const seed = seedBase + 50000 + ci * 100000 + i;
+      const raw = generateTrace(kind, seed);
+      const off = createScopedShaper({ enabled: false, kind, seed });
+      for (const f of raw) { if (off.enqueue(f)[0] === f) passthrough++; frames++; }
+      const on = createScopedShaper({ enabled: true, kind, seed });
+      for (const f of raw) on.enqueue(f);
+      const r = on.flush();
+      payload += r.payloadBytes; wire += r.wireBytes;
+    }
+    out[kind] = { payloadBytes: payload, wireBytes: wire,
+      wireBytesAvg: wire / perClass, overhead: wire / payload - 1,
+      passthroughRate: passthrough / frames };
+  }
+  out.gate = {
+    disabledPassthroughExact: CLASSES.every(k => out[k].passthroughRate === 1),
+    smallWireExact: out.chat.wireBytesAvg === WIRING.smallWireBytes &&
+      out.control.wireBytesAvg === WIRING.smallWireBytes,
+    bulkOverheadAtMost12: out.bulk.overhead <= GATE.bulkMaxOverhead,
+  };
+  out.gate.pass = Object.values(out.gate).every(Boolean);
+  return out;
+}

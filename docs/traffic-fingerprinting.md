@@ -100,3 +100,20 @@ latency is unsuitable for interactive chat as-is; epoch cover fits
 delay-tolerant control/metadata first, and any production use still
 needs a routine/GPT decision. Canary blockers unchanged and
 Lucas-only: hosts/cost/CA/genesis/TTL.
+
+## Opt-in fail-closed wiring adapter (scoped shaping)
+
+Gate pre-registered on issue #198 before the code: the scoped/epoch
+results above are measurement harnesses, so this slice adds the
+smallest wiring-ready surface (`createScopedShaper`) without wiring it
+into relay/transport or changing any default. Disabled is an exact
+passthrough (zero cells, frame object unchanged). Enabled chat/control
+flushes exactly 131,072 B (16 slots x 2 directions x 4,096 B fixed
+cells; payload size never expands the window) and enabled bulk is
+padding-only with overhead <=12% on the synthetic bulk traces.
+Unknown class, invalid frame, or over-cap payload throws atomically --
+nothing queued, nothing emitted, no unshaped fallback a caller could
+leak through. Measured by `runWiringExperiment` (100 held-out traces
+per class) and pinned in tests; the #206/#207/#208 gates are unchanged.
+Production wiring/default still needs a routine/GPT decision. Canary
+blockers unchanged and Lucas-only: hosts/cost/CA/genesis/TTL.

@@ -106,3 +106,41 @@ test('epoch shaping: deterministic, fixed cells, fail-closed queue cap, bulk out
   assert.throws(() => shapeEpochTrace([{ tMs: 0, dir: 0, bytes: EPOCH.maxQueuedBytes + 1 }], 1), /cap is/);
   assert.throws(() => generateLongTrace('bulk', 1), /scoped to chat\/control/);
 });
+
+import { WIRING, createScopedShaper, runWiringExperiment } from '../src/traffic-shaping-experiment.js';
+
+// Wiring adapter gate pre-registered on issue #198: disabled exact
+// passthrough, enabled chat/control exact 131072 B wire, bulk
+// overhead <=12%, unknown/invalid/over-cap throws atomically with no
+// unshaped fallback. Adapter is not wired into relay/transport.
+test('wiring: disabled passthrough exact, enabled small wire exact, bulk overhead in gate', () => {
+  const r = runWiringExperiment();
+  assert.equal(r.gate.pass, true, JSON.stringify(r.gate));
+  assert.equal(r.chat.wireBytesAvg, WIRING.smallWireBytes);
+  assert.equal(r.control.wireBytesAvg, WIRING.smallWireBytes);
+  assert.ok(r.bulk.overhead <= GATE.bulkMaxOverhead, `bulk overhead ${r.bulk.overhead}`);
+  for (const kind of CLASSES) assert.equal(r[kind].passthroughRate, 1);
+});
+
+test('wiring: fail-closed atomic, never unshaped fallback', () => {
+  assert.throws(() => createScopedShaper({ enabled: true, kind: 'video' }), /unknown class/);
+  const chat = createScopedShaper({ enabled: true, kind: 'chat', seed: 7 });
+  assert.deepEqual(chat.enqueue({ tMs: 0, dir: 0, bytes: 100 }), []);
+  assert.throws(() => chat.enqueue({ tMs: 1, dir: 2, bytes: 100 }), /invalid frame/);
+  assert.throws(() => chat.enqueue({ tMs: 1, dir: 0, bytes: 10 ** 9 }), /cap is/);
+  // Rejected frames were not queued: flush is still the exact window.
+  assert.deepEqual(chat.queued(), { frames: 1, bytes: 100 });
+  const flushed = chat.flush();
+  assert.equal(flushed.wireBytes, WIRING.smallWireBytes);
+  assert.ok(flushed.cells.every(f => f.bytes === SHAPING.cellBytes));
+  assert.equal(flushed.cells.filter(f => f.dir === 0).length,
+    flushed.cells.filter(f => f.dir === 1).length);
+  const bulk = createScopedShaper({ enabled: true, kind: 'bulk', seed: 7, maxPadCells: 2 });
+  bulk.enqueue({ tMs: 0, dir: 0, bytes: SHAPING.cellBytes });
+  assert.throws(() => bulk.enqueue({ tMs: 1, dir: 0, bytes: SHAPING.cellBytes * 4 }), /cap is/);
+  assert.deepEqual(bulk.queued(), { frames: 1, bytes: SHAPING.cellBytes });
+  const off = createScopedShaper({ enabled: false, kind: 'chat' });
+  const frame = { tMs: 0, dir: 1, bytes: 42 };
+  assert.equal(off.enqueue(frame)[0], frame);
+  assert.deepEqual(off.flush(), { cells: [], wireBytes: 0, payloadBytes: 0, overhead: 0 });
+});

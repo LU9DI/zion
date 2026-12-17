@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Synthetic, loopback-only fingerprinting experiment. No network, no
 // secrets, deterministic seeds. See docs/traffic-fingerprinting.md.
-import { runExperiment, runScopedExperiment, runEpochExperiment, GATE } from '../src/traffic-shaping-experiment.js';
+import { runExperiment, runScopedExperiment, runEpochExperiment, runWiringExperiment, GATE } from '../src/traffic-shaping-experiment.js';
 
 const r = runExperiment();
 const pct = x => `${(x * 100).toFixed(1)}%`;
@@ -19,3 +19,6 @@ const ep = runEpochExperiment();
 console.log(`epoch cover 10min session: wire avg ${ep.wireBytesAvg} B vs always-on ${ep.alwaysOnWireBytes} B (reduction ${pct(ep.wireReduction)}), chat recall ${pct(ep.perClass.chat)}, control recall ${pct(ep.perClass.control)}, latency p50 ${Math.round(ep.latencyP50Ms)}ms p95 ${Math.round(ep.latencyP95Ms)}ms max ${Math.round(ep.latencyMaxMs)}ms`);
 for (const s of ep.sweep) console.log(`epoch sweep cycle=${s.cycleMs}ms burst=${s.burstSlots} duty=${pct(s.duty)}: wire ${s.wireBytesAvg} B, chat ${pct(s.perClass.chat)}, control ${pct(s.perClass.control)}, p95 ${Math.round(s.latencyP95Ms)}ms`);
 console.log(`epoch gate: ${JSON.stringify(ep.gate)}`);
+const wi = runWiringExperiment();
+console.log(`wiring adapter: passthrough chat/control/bulk ${wi.chat.passthroughRate}/${wi.control.passthroughRate}/${wi.bulk.passthroughRate}, small wire avg ${wi.chat.wireBytesAvg} B, bulk overhead ${pct(wi.bulk.overhead)} (gate <=${pct(GATE.bulkMaxOverhead)})`);
+console.log(`wiring gate: ${JSON.stringify(wi.gate)}`);
