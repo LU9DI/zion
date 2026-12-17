@@ -1,0 +1,48 @@
+name: Gemini CLI (read-only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: Read-only analysis request
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gemini-cli-readonly
+  cancel-in-progress: false
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository (read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require Gemini API key secret
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "::error::Missing GEMINI_API_KEY repository secret. Add it in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+      - name: Run Gemini CLI (read-only)
+        uses: google-github-actions/run-gemini-cli@07d4f8d2ee4a891b5e2541e0ea2c78536ed7147d
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          prompt: |
+            You are operating in strict read-only mode.
+            Do not edit, create, delete, commit, push, or open pull requests/issues.
+            Do not run commands that modify files or repository state.
+            Analyze only, cite file paths, and report findings and proposed next steps.
+            Request: ${{ inputs.prompt }}

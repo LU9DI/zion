@@ -1,0 +1,38 @@
+name: Read-only Gemini CLI review
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: Optional extra review instruction
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository (read-only review)
+        uses: actions/checkout@3d3c42e
+        with:
+          persist-credentials: false
+
+      - name: Run read-only Gemini CLI review
+        uses: google-github-actions/run-gemini-cli@07d4f8d
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          prompt: >-
+            You are a read-only code reviewer. Review only the checked out
+            code. Do not modify files, do not run commands that change state,
+            and do not post secrets. Summarize risks, bugs, and suggested
+            follow-ups in a comment.
+
+            Request: ${{ inputs.prompt }}
+          upload-artifacts: false
+          create-summary: false
