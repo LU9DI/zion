@@ -24,6 +24,9 @@ const MAX_QUEUED_FRAMES_PER_SOCKET = 64;
 const MAX_QUEUED_FRAME_BYTES_PER_SOCKET = 4; // multiplier of the configured maximum frame size
 const MAX_THROTTLE_MS = 5_000;
 const MAX_THROTTLE_WAITS = 8;
+// Authenticated sessions kept per peer and direction; older ones are
+// evicted as zombies on reconnect (see the handshake ACK branch).
+export const MAX_SESSIONS_PER_PEER_DIRECTION = 4;
 const DEFAULT_TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED']);
 // Opt-in wire types: have/want reveals the probed chunk hash to the peer,
 // and content revocations must only reach nodes whose operator opted in
@@ -935,20 +938,28 @@ export class PeerTransport {
           session.boundNodeId = checked.nodeId;
           session.peerNodeId = checked.nodeId;
           session.authenticated = true;
-          // Zombie-session eviction: a peer that redials (mass reconnect
-          // after a relay/bootstrap restart) leaves its old half-open
-          // session occupying a slot until the idle timeout. Newest
-          // authenticated session wins per peer and direction, so
-          // reconnects cannot double-book maxConnections and lock out
-          // honest peers. Only the identity key holder can authenticate,
-          // so eviction can only ever drop the peer's own stale session;
-          // the opposite direction (mutual dial) is a distinct session
-          // and survives.
-          for (const other of [...this.connections]) {
-            if (other === socket || other.destroyed) continue;
+          // Zombie-session budget: a peer that redials (mass reconnect
+          // after a relay/bootstrap restart) leaves old half-open
+          // sessions occupying slots until the idle timeout, so repeated
+          // reconnects can double-book maxConnections and lock out
+          // honest peers. Cap authenticated sessions per peer and
+          // direction, evicting the oldest beyond the cap. The cap is
+          // not 1: concurrent same-direction sessions are legitimate
+          // (a long-lived relay-registration socket plus direct dials
+          // to the same node), and evicting on every reconnect kills
+          // the relay session. Only the identity key holder can
+          // authenticate, so eviction only ever drops the peer's own
+          // stale sessions; the opposite direction (mutual dial) is a
+          // distinct budget and survives.
+          const samePeerDirection = [...this.connections].filter(other => {
+            if (other === socket || other.destroyed) return false;
             const otherSession = other.__zionSession;
-            if (otherSession?.boundNodeId === checked.nodeId &&
-                otherSession.inbound === session.inbound) other.destroy();
+            return otherSession?.authenticated &&
+              otherSession.boundNodeId === checked.nodeId &&
+              otherSession.inbound === session.inbound;
+          });
+          while (samePeerDirection.length >= MAX_SESSIONS_PER_PEER_DIRECTION) {
+            samePeerDirection.shift().destroy();
           }
           for (const wake of session.authWaiters.splice(0)) wake(true);
           if (session.pendingLeaseReceipt) {

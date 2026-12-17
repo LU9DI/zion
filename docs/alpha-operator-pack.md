@@ -80,12 +80,13 @@ that is missing or downgraded; relay and peer discovery stay opt-in.
   a restart stays shut until the operator issues a successor.
   Revocations are one-way in-process; lifting the kill-switch is a
   restart with a newer sequence-pinned manifest.
-- Zombie sessions: on authenticated reconnect the newest session wins
-  per peer and direction; the stale half-open session is evicted
-  immediately instead of holding a connection slot until the idle
-  timeout, so mass reconnect after a relay/bootstrap restart cannot
-  double-book capacity. Opposite-direction (mutual dial) sessions are
-  distinct and survive.
+- Zombie sessions: authenticated sessions are budgeted per peer and
+  direction (4 kept, oldest evicted on reconnect), so mass reconnect
+  after a relay/bootstrap restart cannot accumulate half-open sessions
+  until capacity refuses honest peers. The budget is not 1: concurrent
+  same-direction sessions are legitimate (relay-registration socket
+  plus direct dials), and opposite-direction (mutual dial) sessions
+  are a distinct budget.
 - Metrics: availability over non-chaos authenticated dials,
   reconnection time kill-to-authenticated-dial (node and relay),
   and authentication accounting where stranger refusals are counted
