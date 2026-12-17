@@ -508,3 +508,131 @@ export function runWiringExperiment({ perClass = 100, seedBase = 1000 } = {}) {
   out.gate.pass = Object.values(out.gate).every(Boolean);
   return out;
 }
+
+// Opt-in fail-closed epoch-cover adapter: the epoch result above is a
+// trace harness; this is the stateful surface a transport could drive
+// with a clock, without wiring it into relay/transport or changing any
+// default. Disabled is exact passthrough. Enabled (chat/control only;
+// bulk stays padding-only via createScopedShaper) queues payload and
+// emits fixed cells only inside scheduled bursts -- cover cells are
+// emitted on advance() even with an empty queue, so wire cost is a
+// function of session length, never of payload. Invalid frame, bulk,
+// or over-cap queue throws atomically: nothing queued, nothing
+// emitted, no unshaped fallback. Frames arriving for an already
+// emitted burst, or spilling past a burst's per-direction capacity,
+// are assigned to the next burst with room (latency grows, wire does
+// not). Delivery is reported per frame with its added latency.
+export function createEpochShaper({ enabled = false, kind, seed = 1,
+  cycleMs = EPOCH.cycleMs, burstSlots = EPOCH.burstSlots,
+  maxQueuedBytes = EPOCH.maxQueuedBytes } = {}) {
+  if (enabled && kind !== 'chat' && kind !== 'control') {
+    throw new Error(`epoch cover: class ${kind} out of scope (chat/control only), refusing unshaped fallback`);
+  }
+  if (!Number.isInteger(cycleMs) || cycleMs <= 0) throw new Error('cycleMs must be a positive integer');
+  if (!Number.isInteger(burstSlots) || burstSlots <= 0) throw new Error('burstSlots must be a positive integer');
+  if (burstSlots * SHAPING.cadenceMs > cycleMs) throw new Error('burst longer than cycle');
+  const r = rng(seed ^ 0xe90c);
+  const phase = between(r, 0, cycleMs); // seeded, class-independent
+  const capacityPerBurstDir = burstSlots * (SHAPING.cellBytes - SHAPING.headerBytes);
+  let queue = []; // {tMs, dir, bytes, burst}
+  const burstUsed = new Map(); // `${burst}:${dir}` -> bytes
+  let nextBurst = 0;
+  const queuedBytes = () => queue.reduce((s, f) => s + f.bytes, 0);
+  return Object.freeze({
+    enabled: Boolean(enabled),
+    kind,
+    phaseMs: phase,
+    enqueue(frame) {
+      if (!enabled) return [frame]; // exact passthrough, no cells
+      const valid = frame && (frame.dir === 0 || frame.dir === 1) &&
+        Number.isInteger(frame.bytes) && frame.bytes > 0 &&
+        Number.isFinite(frame.tMs);
+      if (!valid) throw new Error('epoch cover: invalid frame, refusing unshaped fallback');
+      if (frame.bytes > capacityPerBurstDir) {
+        throw new Error(`frame ${frame.bytes} B exceeds per-burst capacity, cap is ${capacityPerBurstDir}`);
+      }
+      if (queue.length >= WIRING.maxQueuedFrames) throw new Error(`queued frames cap is ${WIRING.maxQueuedFrames}`);
+      if (queuedBytes() + frame.bytes > maxQueuedBytes) {
+        throw new Error(`queued ${queuedBytes() + frame.bytes} B, cap is ${maxQueuedBytes}`);
+      }
+      let burst = Math.max(nextBurst, Math.ceil((frame.tMs - phase) / cycleMs), 0);
+      for (;;) {
+        const key = `${burst}:${frame.dir}`;
+        const used = burstUsed.get(key) ?? 0;
+        if (used + frame.bytes <= capacityPerBurstDir) { burstUsed.set(key, used + frame.bytes); break; }
+        burst++;
+      }
+      queue.push({ tMs: frame.tMs, dir: frame.dir, bytes: frame.bytes, burst });
+      return []; // queued; wire cells only inside bursts on advance()
+    },
+    // Emit every burst starting at or before nowMs. Returns fixed
+    // cells plus the real frames those bursts carry, with latency to
+    // burst end. Calling with an earlier nowMs emits nothing.
+    advance(nowMs) {
+      if (!enabled) return { cells: [], delivered: [], wireBytes: 0 };
+      if (!Number.isFinite(nowMs)) throw new Error('epoch cover: invalid clock, refusing unshaped fallback');
+      const cells = [], delivered = [];
+      while (phase + nextBurst * cycleMs <= nowMs) {
+        const burstStart = phase + nextBurst * cycleMs;
+        for (let slot = 0; slot < burstSlots; slot++) {
+          for (const dir of [0, 1]) {
+            cells.push({ tMs: burstStart + slot * SHAPING.cadenceMs +
+              between(r, -SHAPING.jitterMs, SHAPING.jitterMs),
+              dir, bytes: SHAPING.cellBytes });
+          }
+        }
+        const burstEnd = burstStart + burstSlots * SHAPING.cadenceMs;
+        for (const f of queue.filter(q => q.burst === nextBurst)) {
+          delivered.push({ frame: { tMs: f.tMs, dir: f.dir, bytes: f.bytes },
+                           latencyMs: burstEnd - f.tMs });
+        }
+        queue = queue.filter(q => q.burst !== nextBurst);
+        nextBurst++;
+      }
+      cells.sort((a, b) => a.tMs - b.tMs);
+      return { cells, delivered, wireBytes: cells.length * SHAPING.cellBytes };
+    },
+    queued() { return { frames: queue.length, bytes: queuedBytes() }; },
+  });
+}
+
+// Deterministic epoch-wiring measurement over the long traces: drive
+// the adapter with a clock for a full session and check the epoch
+// gate (wire reduction, p95 latency) through the stateful surface,
+// plus disabled identity and complete delivery.
+export function runEpochWiringExperiment({ perClass = 100, seedBase = 7000 } = {}) {
+  const out = {};
+  for (const [ci, kind] of ['chat', 'control'].entries()) {
+    let wire = 0, passthrough = 0, frames = 0, delivered = 0;
+    const lat = [];
+    for (let i = 0; i < perClass; i++) {
+      const seed = seedBase + 50000 + ci * 100000 + i;
+      const raw = generateLongTrace(kind, seed);
+      const off = createEpochShaper({ enabled: false, kind, seed });
+      for (const f of raw) { if (off.enqueue(f)[0] === f) passthrough++; frames++; }
+      const on = createEpochShaper({ enabled: true, kind, seed });
+      for (const f of raw) on.enqueue(f);
+      // Advance past session end + one cycle so spilled frames deliver.
+      const r = on.advance(EPOCH.durationMs + EPOCH.cycleMs);
+      wire += r.wireBytes; delivered += r.delivered.length;
+      lat.push(...r.delivered.map(d => d.latencyMs));
+    }
+    out[kind] = { wireBytesAvg: wire / perClass,
+      passthroughRate: passthrough / frames,
+      deliveredRate: delivered / frames,
+      latencyP50Ms: percentile(lat, 0.5), latencyP95Ms: percentile(lat, 0.95),
+      latencyMaxMs: Math.max(...lat) };
+  }
+  const alwaysOnWire = (EPOCH.durationMs / SHAPING.cadenceMs) * 2 * SHAPING.cellBytes;
+  out.wireReduction = 1 - ((out.chat.wireBytesAvg + out.control.wireBytesAvg) / 2) / alwaysOnWire;
+  out.gate = {
+    disabledPassthroughExact: out.chat.passthroughRate === 1 && out.control.passthroughRate === 1,
+    wireReductionAtLeast85: out.wireReduction >= EPOCH.minWireReduction,
+    p95LatencyAtMostCyclePlusBurst:
+      out.chat.latencyP95Ms <= EPOCH.maxP95LatencyMs &&
+      out.control.latencyP95Ms <= EPOCH.maxP95LatencyMs,
+    allDelivered: out.chat.deliveredRate === 1 && out.control.deliveredRate === 1,
+  };
+  out.gate.pass = Object.values(out.gate).every(Boolean);
+  return out;
+}
