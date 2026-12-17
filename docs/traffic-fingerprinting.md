@@ -176,3 +176,33 @@ delivery means a lost cell stalls the stream until retransmission --
 ordering/recovery policy is the transport's, still a routine/GPT
 decision before any wiring. Canary blockers unchanged and Lucas-only:
 hosts/cost/CA/genesis/TTL.
+
+## Opt-in fail-closed epoch+codec pipeline (composition)
+
+The epoch adapter emits synthetic cells and the codec frames real
+bytes, but nothing composed them. `createEpochCellPipeline` is that
+glue only, unwired, no default change, no crypto claim (codec
+header/flags are plaintext; confidentiality/authenticity still belong
+to transport encryption): per-direction codec state, payload+4 stream
+accounting so a burst's data cells never exceed its slots, cover
+cells filling every remaining slot, so wire per burst is fixed
+whether the queue is empty or full. Scheduling, capacity, spill and
+latency come from the epoch adapter unchanged, so the wire schedule
+-- and therefore classifier recall -- is identical by construction
+and not re-measured. Invalid frame/clock/dir, bulk/unknown class,
+non-monotonic send clock, or over-cap queue throws atomically with
+no unshaped fallback; disabled is exact passthrough.
+
+Gate pre-registered in code before measuring: byte-exact round-trip
+for every frame of the long chat/control traces through a separate
+receiver, wire reduction >=85% vs always-on, p95 latency <=11 s.
+Measured (`runEpochCellPipelineExperiment`, 3 held-out long traces
+per class, advance past session end + one cycle): wire 4,997,120
+B/session (reduction 89.8%, identical to the epoch adapter),
+round-trip 100% both classes, cover ratio 99.7% chat / 98.9%
+control, latency p50 ~5.7-6.0 s / p95 ~10.5-10.6 s / max ~11.0 s.
+Honest cost unchanged: ~6 s median latency fits delay-tolerant
+control/metadata first, and a lost data cell still stalls that
+direction's stream (codec in-order rule) -- ordering/recovery and
+any production wiring remain routine/GPT decisions. Canary blockers
+unchanged and Lucas-only: hosts/cost/CA/genesis/TTL.

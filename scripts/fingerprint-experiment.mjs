@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Synthetic, loopback-only fingerprinting experiment. No network, no
 // secrets, deterministic seeds. See docs/traffic-fingerprinting.md.
-import { runExperiment, runScopedExperiment, runEpochExperiment, runWiringExperiment, runEpochWiringExperiment, runCellCodecExperiment, GATE } from '../src/traffic-shaping-experiment.js';
+import { runExperiment, runScopedExperiment, runEpochExperiment, runWiringExperiment, runEpochWiringExperiment, runCellCodecExperiment, runEpochCellPipelineExperiment, GATE } from '../src/traffic-shaping-experiment.js';
 
 const r = runExperiment();
 const pct = x => `${(x * 100).toFixed(1)}%`;
@@ -30,3 +30,7 @@ console.log(`epoch wiring gate: ${JSON.stringify(ew.gate)}`);
 const cc = runCellCodecExperiment();
 console.log(`cell codec: round-trip ${cc.roundTrip}/${cc.sizes.length} sizes, bulk overhead ${pct(cc.bulkOverhead)} (gate <=1% at >=1MiB), 64KiB overhead ${pct(cc.overheadBySize[65536])} (reported), flips rejected ${cc.rejected}/${cc.flips}`);
 console.log(`cell codec gate: ${JSON.stringify(cc.gate)}`);
+
+const pp = runEpochCellPipelineExperiment();
+console.log(`epoch+codec pipeline: wire avg ${pp.chat.wireBytesAvg} B (reduction ${pct(pp.wireReduction)}), round-trip chat/control ${pp.chat.roundTripRate}/${pp.control.roundTripRate}, cover ratio chat ${pct(pp.chat.coverRatio)} control ${pct(pp.control.coverRatio)}, latency p95 chat ${Math.round(pp.chat.latencyP95Ms)}ms control ${Math.round(pp.control.latencyP95Ms)}ms`);
+console.log(`epoch+codec pipeline gate: ${JSON.stringify(pp.gate)}`);

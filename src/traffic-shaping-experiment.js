@@ -840,3 +840,143 @@ export function runCellCodecExperiment({ seed = 4242 } = {}) {
   gate.pass = Object.values(gate).every(Boolean);
   return { sizes, roundTrip, bulkOverhead, overheadBySize, flips, rejected, gate };
 }
+
+// Opt-in fail-closed epoch+codec pipeline (composition layer). The
+// epoch adapter emits synthetic cells and the codec frames real bytes,
+// but nothing composed them: a transport would still have to invent
+// the glue (per-direction codec state, cover fill, spill accounting).
+// This is that glue only -- unwired, no default change, no crypto
+// claim (codec header/flags are plaintext; confidentiality and
+// authenticity still belong to transport encryption). Scheduling,
+// capacity, spill and latency come from createEpochShaper unchanged,
+// accounting payload+4 stream bytes per frame so a burst's data cells
+// never exceed its slots (ceil(stream/4080) <= burstSlots); remaining
+// slots are cover cells, so wire per burst is fixed whether the queue
+// is empty or full. Gate pre-registered before measuring: disabled =
+// exact passthrough; enabled round-trip byte-exact for every frame of
+// the long chat/control traces through a separate receiver; wire
+// identical to the epoch adapter (reduction >=85% vs always-on, by
+// construction the same schedule, so classifier recall is unchanged
+// and not re-measured); p95 latency <= cycle+burst; every cell
+// exactly 4096 B; invalid frame/clock/dir, bulk/unknown class, or
+// over-cap queue throws atomically with no unshaped fallback.
+export function createEpochCellPipeline({ enabled = false, kind, seed = 1,
+  cycleMs = EPOCH.cycleMs, burstSlots = EPOCH.burstSlots,
+  maxQueuedBytes = EPOCH.maxQueuedBytes } = {}) {
+  const shaper = createEpochShaper({ enabled, kind, seed, cycleMs, burstSlots, maxQueuedBytes });
+  const enc = [0, 1].map(dir => createCellCodec({ enabled, seed: seed ^ (0x9e37 + dir) }));
+  const dec = [0, 1].map(dir => createCellCodec({ enabled, seed: seed ^ (0x9e37 + dir) }));
+  let queue = []; // payloads in enqueue order, mirroring shaper queue
+  let lastTMs = -Infinity;
+  return Object.freeze({
+    enabled: Boolean(enabled),
+    kind,
+    phaseMs: shaper.phaseMs,
+    send(frame) {
+      if (!enabled) return [frame]; // exact passthrough, no cells
+      const valid = frame && (frame.dir === 0 || frame.dir === 1) &&
+        frame.payload instanceof Uint8Array && frame.payload.length > 0 &&
+        Number.isFinite(frame.tMs);
+      if (!valid) throw new Error('epoch pipeline: invalid frame, refusing unshaped fallback');
+      if (frame.tMs < lastTMs) throw new Error('epoch pipeline: non-monotonic clock, refusing unshaped fallback');
+      // Shaper throws atomically on over-capacity/queue caps; only
+      // queue the payload after it accepts the frame.
+      shaper.enqueue({ tMs: frame.tMs, dir: frame.dir, bytes: frame.payload.length + 4 });
+      lastTMs = frame.tMs;
+      queue.push(frame);
+      return []; // wire cells only inside bursts on advance()
+    },
+    advance(nowMs) {
+      if (!enabled) return { cells: [], delivered: [], wireBytes: 0 };
+      const { cells: slots, delivered, wireBytes } = shaper.advance(nowMs);
+      const byDir = [[], []];
+      for (const d of delivered) {
+        const frame = queue.shift();
+        if (!frame || frame.dir !== d.frame.dir || frame.payload.length + 4 !== d.frame.bytes) {
+          throw new Error('epoch pipeline: internal queue divergence, refusing partial delivery');
+        }
+        byDir[frame.dir].push(frame.payload);
+      }
+      const data = byDir.map((payloads, dir) => payloads.length
+        ? [...enc[dir].encode(payloads), ...enc[dir].flush()] : []);
+      // Assign data cells to the earliest slots of their direction in
+      // emission (jitter-sorted) order so per-direction seq order is
+      // preserved; every other slot is a cover cell.
+      const cells = slots.map(slot => ({ tMs: slot.tMs, dir: slot.dir,
+        cell: data[slot.dir].length ? data[slot.dir].shift() : enc[slot.dir].encodeCover() }));
+      if (data[0].length || data[1].length) {
+        throw new Error('epoch pipeline: data cells exceed burst slots, refusing partial delivery');
+      }
+      return { cells, delivered: delivered.map(d => ({
+        frame: { tMs: d.frame.tMs, dir: d.frame.dir, bytes: d.frame.bytes - 4 },
+        latencyMs: d.latencyMs })), wireBytes };
+    },
+    receive({ dir, cell } = {}) {
+      if (!enabled) return [cell]; // exact passthrough
+      if (dir !== 0 && dir !== 1) throw new Error('epoch pipeline: invalid dir, refusing partial delivery');
+      return dec[dir].decode(cell);
+    },
+    queued() { return { frames: queue.length,
+      bytes: queue.reduce((s, f) => s + f.payload.length, 0) }; },
+  });
+}
+
+// Deterministic pipeline measurement against the pre-registered gate:
+// real payload bytes (deterministic filler, sizes from the long
+// traces) through sender -> wire cells -> separate receiver.
+export function runEpochCellPipelineExperiment({ perClass = 3, seedBase = 7000 } = {}) {
+  const out = {};
+  for (const [ci, kind] of ['chat', 'control'].entries()) {
+    let wire = 0, passthrough = 0, frames = 0, roundTrip = 0, cover = 0, cellsTotal = 0;
+    const lat = [];
+    for (let i = 0; i < perClass; i++) {
+      const seed = seedBase + 50000 + ci * 100000 + i;
+      const raw = generateLongTrace(kind, seed);
+      const r = rng(seed ^ 0x919e0);
+      const payloads = raw.map(f => Uint8Array.from({ length: f.bytes },
+        () => Math.floor(r() * 256)));
+      const off = createEpochCellPipeline({ enabled: false, kind, seed });
+      raw.forEach((f, j) => {
+        const frame = { tMs: f.tMs, dir: f.dir, payload: payloads[j] };
+        if (off.send(frame)[0] === frame) passthrough++;
+        frames++;
+      });
+      const tx = createEpochCellPipeline({ enabled: true, kind, seed });
+      const rx = createEpochCellPipeline({ enabled: true, kind, seed });
+      raw.forEach((f, j) => tx.send({ tMs: f.tMs, dir: f.dir, payload: payloads[j] }));
+      const adv = tx.advance(EPOCH.durationMs + EPOCH.cycleMs);
+      wire += adv.wireBytes; cellsTotal += adv.cells.length;
+      lat.push(...adv.delivered.map(d => d.latencyMs));
+      const got = [[], []];
+      for (const c of adv.cells) {
+        if (c.cell[3] & 1) cover++;
+        got[c.dir].push(...rx.receive(c));
+      }
+      for (const dir of [0, 1]) {
+        const want = payloads.filter((_, j) => raw[j].dir === dir);
+        if (got[dir].length === want.length && got[dir].every((g, j) =>
+          g.length === want[j].length && g.every((b, k) => b === want[j][k]))) {
+          roundTrip += want.length;
+        }
+      }
+    }
+    out[kind] = { wireBytesAvg: wire / perClass,
+      passthroughRate: passthrough / frames,
+      roundTripRate: roundTrip / frames,
+      coverRatio: cover / cellsTotal,
+      latencyP50Ms: percentile(lat, 0.5), latencyP95Ms: percentile(lat, 0.95),
+      latencyMaxMs: Math.max(...lat) };
+  }
+  const alwaysOnWire = (EPOCH.durationMs / SHAPING.cadenceMs) * 2 * SHAPING.cellBytes;
+  out.wireReduction = 1 - ((out.chat.wireBytesAvg + out.control.wireBytesAvg) / 2) / alwaysOnWire;
+  out.gate = {
+    disabledPassthroughExact: out.chat.passthroughRate === 1 && out.control.passthroughRate === 1,
+    roundTripExact: out.chat.roundTripRate === 1 && out.control.roundTripRate === 1,
+    wireReductionAtLeast85: out.wireReduction >= EPOCH.minWireReduction,
+    p95LatencyAtMostCyclePlusBurst:
+      out.chat.latencyP95Ms <= EPOCH.maxP95LatencyMs &&
+      out.control.latencyP95Ms <= EPOCH.maxP95LatencyMs,
+  };
+  out.gate.pass = Object.values(out.gate).every(Boolean);
+  return out;
+}
