@@ -1,6 +1,6 @@
 const HEX32 = /^[a-f0-9]{32}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
-const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT', 'CONTENT_REVOCATION', 'PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE', 'NAT_PROBE_REQUEST', 'NAT_PROBE_RESPONSE', 'GOSSIP_EVENT',
+const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT', 'CONTENT_REVOCATION', 'PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE', 'NAT_PROBE_REQUEST', 'NAT_PROBE_RESPONSE', 'GOSSIP_EVENT', 'EPOCH_END',
   'RELAY_REGISTER', 'RELAY_REGISTERED', 'RELAY_SEND', 'RELAY_DELIVER',
   'RELAY_RESULT', 'RELAY_KEY_QUERY', 'RELAY_KEY']);
 
@@ -243,6 +243,12 @@ export function validateProtocolOperation(payload, { genesis, now = Date.now() }
         canonicalBase64(e.originSignature)
         ? { ok: true } : fail('invalid-gossip-event');
     }
+    case 'EPOCH_END':
+      // Shape only: opt-in (allowEpochEnd), genesis session binding and
+      // expected-peer checks belong to the transport/epoch-end-wire.
+      return exactKeys(payload, ['type', 'endSeq']) &&
+        int(payload.endSeq, 0, 0xffffffff)
+        ? { ok: true } : fail('invalid-epoch-end');
     case 'RELAY_REGISTER':
       return (exactKeys(payload, ['type', 'requestId']) ||
           exactKeys(payload, ['type', 'requestId', 'e2eKey'])) &&
