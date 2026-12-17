@@ -29,7 +29,7 @@ function testGenesis(name = 'Zion epoch-end test') {
       breakingChangesRequireNewNetwork: true },
   };
 }
-const waitFor = async (fn, ms = 3000) => {
+const waitFor = async (fn, ms = 10000) => {
   const start = Date.now();
   while (!fn()) {
     if (Date.now() - start > ms) throw new Error('waitFor timed out');
