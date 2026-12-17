@@ -184,3 +184,91 @@ export function runExperiment({ trainPerClass = 60, testPerClass = 100, seedBase
   result.gate.pass = Object.values(result.gate).every(Boolean);
   return result;
 }
+
+// Scoped shaping (follow-up decision branch from the #206 negative
+// result): full symmetric cover hides bulk but breaks the <=12% bulk
+// overhead gate, so scope constant-rate cover to the small classes
+// (chat/control, whose metadata is the sensitive part) and give bulk
+// padding-only treatment. Bulk then stays identifiable by design --
+// that is reported, not hidden -- while chat vs control become
+// class-independent. Small-class window is 16 slots (capacity
+// 65,280 B/direction, >3x the worst synthetic chat direction) instead
+// of 120, cutting cover wire bytes ~87% at equal confusion. Still a
+// pure harness: opt-in, unwired from relay/transport, fail-closed caps.
+export const SCOPED = Object.freeze({
+  smallSlots: 16,
+  chatMaxRecall: 0.65,
+  controlMaxRecall: 0.65,
+  bulkMinRecall: 0.9, // honest: bulk remains identifiable
+  maxPadCells: 1024,
+});
+
+// Padding-only: aggregate payload per direction into fixed cells on the
+// fixed cadence, no cover. Overhead is header + last-cell quantization
+// per direction only. Fail-closed over the cell cap, never truncates.
+export function padTrace(frames, seed, { maxCells = SCOPED.maxPadCells } = {}) {
+  const { cellBytes, headerBytes, cadenceMs, jitterMs } = SHAPING;
+  const perCell = cellBytes - headerBytes;
+  const counts = [0, 1].map(dir => {
+    const bytes = frames.filter(f => f.dir === dir).reduce((s, f) => s + f.bytes, 0);
+    return bytes === 0 ? 0 : Math.ceil(bytes / perCell);
+  });
+  const total = counts[0] + counts[1];
+  if (total > maxCells) throw new Error(`payload needs ${total} pad cells, cap is ${maxCells}`);
+  const r = rng(seed ^ 0x51ab);
+  const start = between(r, 0, cadenceMs);
+  const out = [];
+  for (const dir of [0, 1]) {
+    for (let slot = 0; slot < counts[dir]; slot++) {
+      out.push({ tMs: start + slot * cadenceMs + between(r, -jitterMs, jitterMs), dir, bytes: cellBytes });
+    }
+  }
+  return out.sort((a, b) => a.tMs - b.tMs);
+}
+
+export function shapeScopedTrace(kind, frames, seed, { smallSlots = SCOPED.smallSlots } = {}) {
+  return kind === 'bulk' ? padTrace(frames, seed) : shapeTrace(frames, seed, { slots: smallSlots });
+}
+
+export function runScopedExperiment({ trainPerClass = 60, testPerClass = 100, seedBase = 1000 } = {}) {
+  const build = (perClass, offset, smallSlots) => CLASSES.flatMap((kind, ci) =>
+    Array.from({ length: perClass }, (_, i) => {
+      const seed = seedBase + offset + ci * 100000 + i;
+      const raw = generateTrace(kind, seed);
+      const frames = shapeScopedTrace(kind, raw, seed, { smallSlots });
+      return { kind, x: features(frames), rawBytes: raw.reduce((s, f) => s + f.bytes, 0),
+               wireBytes: frames.reduce((s, f) => s + f.bytes, 0) };
+    }));
+  const evaluate = smallSlots => {
+    const train = build(trainPerClass, 0, smallSlots);
+    const test = build(testPerClass, 50000, smallSlots);
+    const predict = trainClassifier(train);
+    const per = (kind, fn) => fn(test.filter(s => s.kind === kind));
+    return {
+      smallSlots,
+      testAccuracy: accuracy(predict, test),
+      perClass: Object.fromEntries(CLASSES.map(kind =>
+        [kind, per(kind, rows => rows.filter(s => predict(s.x) === kind).length / rows.length)])),
+      overhead: Object.fromEntries(CLASSES.map(kind =>
+        [kind, per(kind, rows => rows.reduce((s, v) => s + v.wireBytes, 0) /
+          rows.reduce((s, v) => s + v.rawBytes, 0) - 1)])),
+      wireBytesAvg: Object.fromEntries(CLASSES.map(kind =>
+        [kind, per(kind, rows => rows.reduce((s, v) => s + v.wireBytes, 0) / rows.length)])),
+    };
+  };
+  const result = evaluate(SCOPED.smallSlots);
+  result.sweep = [8, 16, 30, 120].map(slots => {
+    const r = evaluate(slots);
+    return { smallSlots: slots, testAccuracy: r.testAccuracy,
+             chatRecall: r.perClass.chat, controlRecall: r.perClass.control,
+             smallWireBytesAvg: r.wireBytesAvg.chat };
+  });
+  result.gate = {
+    bulkOverheadAtMost12: result.overhead.bulk <= GATE.bulkMaxOverhead,
+    chatRecallAtMost65: result.perClass.chat <= SCOPED.chatMaxRecall,
+    controlRecallAtMost65: result.perClass.control <= SCOPED.controlMaxRecall,
+    bulkRecallAtLeast90: result.perClass.bulk >= SCOPED.bulkMinRecall,
+  };
+  result.gate.pass = Object.values(result.gate).every(Boolean);
+  return result;
+}

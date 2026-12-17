@@ -37,3 +37,42 @@ test('shaping: over-cap payload fails closed instead of truncating', () => {
   const huge = [{ tMs: 0, dir: 0, bytes: SHAPING.cellBytes * 1000 }];
   assert.throws(() => shapeTrace(huge, 1), /cap is/);
 });
+
+import { SCOPED, padTrace, runScopedExperiment, shapeScopedTrace } from '../src/traffic-shaping-experiment.js';
+
+// Scoped shaping (decision branch recorded in #206): cover only for
+// chat/control, padding-only for bulk. Gate: bulk overhead <=12%,
+// chat/control recall <=65% (confused with each other), bulk recall
+// >=90% pinned as identifiable -- overall accuracy is NOT claimed
+// <=45%, because bulk is deliberately not hidden.
+test('scoped shaping: bulk overhead within gate, chat/control confused, bulk identifiable', () => {
+  const r = runScopedExperiment();
+  assert.ok(r.overhead.bulk <= GATE.bulkMaxOverhead, `bulk overhead ${r.overhead.bulk}`);
+  assert.ok(r.perClass.chat <= SCOPED.chatMaxRecall, `chat recall ${r.perClass.chat}`);
+  assert.ok(r.perClass.control <= SCOPED.controlMaxRecall, `control recall ${r.perClass.control}`);
+  assert.ok(r.perClass.bulk >= SCOPED.bulkMinRecall, `bulk recall ${r.perClass.bulk}`);
+  assert.equal(r.gate.pass, true);
+  // Small-class cover wire is the 16-slot window, ~87% below the
+  // 120-slot full-shaping window (983,040 B), at equal confusion.
+  assert.equal(r.wireBytesAvg.chat, SCOPED.smallSlots * 2 * SHAPING.cellBytes);
+  assert.equal(r.wireBytesAvg.control, r.wireBytesAvg.chat);
+  for (const s of r.sweep) {
+    assert.ok(s.chatRecall <= SCOPED.chatMaxRecall && s.controlRecall <= SCOPED.controlMaxRecall,
+      `slots=${s.smallSlots} chat=${s.chatRecall} control=${s.controlRecall}`);
+  }
+});
+
+test('padTrace: fixed cells, deterministic, small overhead, fail-closed cap', () => {
+  const raw = generateTrace('bulk', 4242);
+  const a = padTrace(raw, 4242);
+  assert.deepEqual(a, padTrace(raw, 4242));
+  assert.ok(a.every(f => f.bytes === SHAPING.cellBytes));
+  const rawBytes = raw.reduce((s, f) => s + f.bytes, 0);
+  const wireBytes = a.reduce((s, f) => s + f.bytes, 0);
+  assert.ok(wireBytes / rawBytes - 1 <= GATE.bulkMaxOverhead, `pad overhead ${wireBytes / rawBytes - 1}`);
+  assert.throws(() => padTrace([{ tMs: 0, dir: 0, bytes: SHAPING.cellBytes * 2000 }], 1), /cap is/);
+  // Scoped dispatch: bulk pads (no symmetric cover), chat covers both dirs.
+  assert.notEqual(
+    shapeScopedTrace('bulk', raw, 4242).filter(f => f.dir === 0).length,
+    shapeScopedTrace('bulk', raw, 4242).filter(f => f.dir === 1).length);
+});
