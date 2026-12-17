@@ -214,6 +214,43 @@ test('genesis-enabled peers authenticate a challenge-response handshake before a
   assert.equal(received.payload.nonce, 'genesis-handshake');
 });
 
+test('mass reconnect is capped per peer and direction, oldest zombies evicted', async t => {
+  // Mass reconnect (e.g. relay restart): a peer redials while old
+  // half-open sessions still occupy slots. Without a budget every
+  // reconnect adds a slot until maxConnections refuses honest peers.
+  // The budget is not 1: concurrent same-direction sessions are
+  // legitimate (relay-registration socket + direct dials).
+  const genesis = testGenesis();
+  let received;
+  const server = new PeerTransport({ identity: createNodeIdentity(), protocolGenesis: genesis, maxConnections: 16, onMessage: async message => { received = message; } });
+  const address = await server.listen();
+  t.after(() => server.close());
+  const client = new PeerTransport({ identity: createNodeIdentity(), protocolGenesis: genesis });
+  const clientAddress = await client.listen();
+  t.after(() => client.close());
+  const authedInbound = () => [...server.connections].filter(s =>
+    s.__zionSession?.authenticated && s.__zionSession.inbound && !s.destroyed);
+  // Mutual dial: server also holds an outbound session to the same peer.
+  const outbound = await server.connect('127.0.0.1', clientAddress.port);
+  t.after(() => outbound.destroy());
+  await waitFor(() => outbound.__zionSession?.authenticated);
+  // Six reconnects, none closed (zombies: no FIN from the dead paths).
+  const sockets = [];
+  for (let i = 0; i < 6; i++) {
+    const socket = await client.connect('127.0.0.1', address.port);
+    t.after(() => socket.destroy());
+    sockets.push(socket);
+    await waitFor(() => socket.__zionSession?.authenticated);
+  }
+  // Budget holds at 4 inbound; the two oldest zombies were evicted and
+  // the opposite-direction session is untouched.
+  await waitFor(() => authedInbound().length === 4 && sockets[0].destroyed && sockets[1].destroyed);
+  assert.equal(sockets[5].destroyed, false);
+  assert.equal(outbound.destroyed, false, 'opposite-direction session must survive');
+  client.send(sockets[5], { type: 'PING', nonce: 'after-zombie-eviction' });
+  await waitFor(() => received?.payload?.nonce === 'after-zombie-eviction');
+});
+
 test('genesis-enabled peers reject different network IDs before application messages', async t => {
   const server = new PeerTransport({ identity: createNodeIdentity(), protocolGenesis: testGenesis('Zion A') });
   const address = await server.listen();
