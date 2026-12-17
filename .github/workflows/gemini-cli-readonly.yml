@@ -1,8 +1,6 @@
 name: Read-only Gemini CLI review
 
 on:
-  pull_request:
-    types: [opened, reopened, synchronize]
   workflow_dispatch:
     inputs:
       prompt:
@@ -12,35 +10,28 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
-
-concurrency:
-  group: gemini-cli-pr-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 
 jobs:
   review:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Check out PR head (read-only review)
-        uses: actions/checkout@v4
+      - name: Check out repository (read-only review)
+        uses: actions/checkout@3d3c42e
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
       - name: Run read-only Gemini CLI review
-        uses: google-github-actions/run-gemini-cli@v0
+        uses: google-github-actions/run-gemini-cli@07d4f8d
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         with:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
-          gemini_cli_version: 'latest'
           prompt: >-
-            You are a read-only code reviewer for this pull request. Review only
-            the pull request diff. Do not modify files, do not run commands that
-            change state, and do not post secrets. Summarize risks, bugs, and
-            suggested follow-ups in a comment.
+            You are a read-only code reviewer. Review only the checked out
+            code. Do not modify files, do not run commands that change state,
+            and do not post secrets. Summarize risks, bugs, and suggested
+            follow-ups in a comment.
 
             Request: ${{ inputs.prompt }}
           upload-artifacts: false
