@@ -43,6 +43,13 @@ const RELAY_TYPES = ['RELAY_REGISTER', 'RELAY_REGISTERED', 'RELAY_SEND', 'RELAY_
 // Origin-signed gossip hints (peer/chunk transitions); opt-in both ends,
 // see gossip-mesh.js. Reveals chunk/peer hashes to connected peers.
 const GOSSIP_TYPES = ['GOSSIP_EVENT'];
+// Epoch-end announcement (endSeq for nackThrough tail-loss recovery,
+// src/epoch-end-wire.js); opt-in both ends and genesis-only, because
+// the contract is an authenticated, identity-bound session -- legacy
+// mode has no session binding, so any self-signed identity could
+// announce. Default off: EPOCH_END is neither sent nor dispatched,
+// and the legacy/default wire is byte-identical.
+const EPOCH_END_TYPES = ['EPOCH_END'];
 
 /** Rate-limit bucket key for a peer address: IPv4 /24, IPv6 /64
  * (IPv4-mapped IPv6 collapses to its IPv4 /24). Null for anything that
@@ -88,7 +95,7 @@ export class PeerTransport {
     // this one subnet can fill maxConnections with stalled handshakes
     // and starve honest peers (eclipse/DoS). Public profile forces it.
     maxUnauthenticatedPerSubnet = null, transferScheduler = null,
-    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, requireTlsIdentityBinding = false, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null, authorizePeer = null, revokedNodeIds = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'subnetRateLimiter', 'maxUnauthenticatedPerSubnet', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'requireTlsIdentityBinding', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt', 'authorizePeer', 'revokedNodeIds'], 'peer transport');
+    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, allowEpochEnd = false, requireTlsIdentityBinding = false, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null, authorizePeer = null, revokedNodeIds = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'subnetRateLimiter', 'maxUnauthenticatedPerSubnet', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'allowEpochEnd', 'requireTlsIdentityBinding', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt', 'authorizePeer', 'revokedNodeIds'], 'peer transport');
     if (!identity?.privateKey || typeof identity.nodeId !== 'string') throw new TypeError('A node identity is required');
     if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid bind address');
     if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 256) throw new RangeError('Invalid transport limits');
@@ -121,9 +128,10 @@ export class PeerTransport {
     this.authorizePeer = authorizePeer;
     this.revokedNodeIds = revokedNodeIds instanceof Set ? revokedNodeIds
       : revokedNodeIds === null ? new Set() : new Set(revokedNodeIds);
-    if (typeof allowHaveWant !== 'boolean' || typeof allowContentRevocation !== 'boolean' || typeof allowPeerDiscovery !== 'boolean' || typeof allowRelay !== 'boolean' || typeof allowGossip !== 'boolean' || typeof requireTlsIdentityBinding !== 'boolean') throw new TypeError('allowHaveWant/allowContentRevocation/allowPeerDiscovery/allowRelay/allowGossip/requireTlsIdentityBinding must be boolean');
+    if (typeof allowHaveWant !== 'boolean' || typeof allowContentRevocation !== 'boolean' || typeof allowPeerDiscovery !== 'boolean' || typeof allowRelay !== 'boolean' || typeof allowGossip !== 'boolean' || typeof allowEpochEnd !== 'boolean' || typeof requireTlsIdentityBinding !== 'boolean') throw new TypeError('allowHaveWant/allowContentRevocation/allowPeerDiscovery/allowRelay/allowGossip/allowEpochEnd/requireTlsIdentityBinding must be boolean');
     if (!['legacy', 'official'].includes(networkMode)) throw new TypeError('networkMode must be legacy or official');
     if (networkMode === 'official' && protocolGenesis === null) throw new Error('Official Zion network mode requires a reviewed protocol genesis');
+    if (allowEpochEnd && protocolGenesis === null) throw new Error('allowEpochEnd requires a protocol genesis (authenticated, identity-bound sessions only)');
     if (trustedPeerIds !== null && (!Array.isArray(trustedPeerIds) || trustedPeerIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)))) throw new TypeError('trustedPeerIds must be null or an array of SHA-256 node IDs');
     if (!isLoopbackHost(host) && (!trustedPeerIds || trustedPeerIds.length === 0)) throw new Error('Non-loopback binding requires an explicit trustedPeerIds allowlist');
     const hasMaterial = value => Buffer.isBuffer(value) ? value.length > 0
@@ -222,7 +230,8 @@ export class PeerTransport {
     if (allowPeerDiscovery) for (const type of PEER_DISCOVERY_TYPES) this.allowedTypes.add(type);
     if (allowRelay) for (const type of RELAY_TYPES) this.allowedTypes.add(type);
     if (allowGossip) for (const type of GOSSIP_TYPES) this.allowedTypes.add(type);
-    this.allowHaveWant = allowHaveWant; this.allowContentRevocation = allowContentRevocation; this.allowPeerDiscovery = allowPeerDiscovery; this.allowRelay = allowRelay; this.allowGossip = allowGossip; this.trustedPeerIds = trustedPeerIds === null ? null : new Set(trustedPeerIds); this.onMessage = onMessage;
+    if (allowEpochEnd) for (const type of EPOCH_END_TYPES) this.allowedTypes.add(type);
+    this.allowHaveWant = allowHaveWant; this.allowContentRevocation = allowContentRevocation; this.allowPeerDiscovery = allowPeerDiscovery; this.allowRelay = allowRelay; this.allowGossip = allowGossip; this.allowEpochEnd = allowEpochEnd; this.trustedPeerIds = trustedPeerIds === null ? null : new Set(trustedPeerIds); this.onMessage = onMessage;
     this.replayGuard = replayGuard; this.rateLimiter = rateLimiter; this.unauthenticatedRateLimiter = unauthenticatedRateLimiter; this.socketRateLimiter = socketRateLimiter; this.globalRateLimiter = globalRateLimiter; this.subnetRateLimiter = subnetRateLimiter; this.transferScheduler = transferScheduler; this.now = now;
     this.networkId = this.genesis ? calculateNetworkId(this.genesis) : null;
     this.connections = new Set(); this.inFlightMessages = new Set(); this.pendingConnections = 0; this.pendingOutboundSockets = new Set(); this.pendingOutboundSettlements = new Set(); this.serverSockets = new Set(); this.pendingInboundTlsSockets = new Set(); this.server = null; this.started = false; this.starting = false; this.closing = false; this.quarantined = false; this.closeOperations = 0; this.closeCompletion = null;
@@ -1022,6 +1031,21 @@ export class PeerTransport {
         catch { socket.destroy(); }
         return;
       }
+      // EPOCH_END contract, fail-closed even if a caller smuggled the
+      // type into a custom allowedTypes: only an opted-in transport on
+      // a genesis-authenticated session bound to the signing identity,
+      // with the exact {type, endSeq:uint32} shape, may dispatch it.
+      // Pre-handshake frames already died above; this also fences
+      // legacy mode and malformed announcements in non-official mode.
+      if (checked.payload?.type === 'EPOCH_END' &&
+          (!this.allowEpochEnd || !this.genesis || !session?.authenticated ||
+           session.boundNodeId !== checked.nodeId ||
+           Reflect.ownKeys(checked.payload).length !== 2 ||
+           !Number.isInteger(checked.payload.endSeq) ||
+           checked.payload.endSeq < 0 ||
+           checked.payload.endSeq > 0xffffffff)) {
+        socket.destroy(); return;
+      }
       if (!this.allowedTypes.has(checked.payload?.type)) { socket.destroy(); return; }
       if (this.networkMode === 'official') {
         const operation = validateProtocolOperation(checked.payload, { genesis: this.genesis, now: this.now() });
@@ -1165,6 +1189,12 @@ export class PeerTransport {
         !socket.__zionSession?.admittedViaController && !this.admissionController) {
       socket.destroy();
       throw new Error('Peer removed from trustedPeerIds allowlist; send refused');
+    }
+    if (payload?.type === 'EPOCH_END' &&
+        (!this.allowEpochEnd || Reflect.ownKeys(payload).length !== 2 ||
+         !Number.isInteger(payload.endSeq) || payload.endSeq < 0 ||
+         payload.endSeq > 0xffffffff)) {
+      throw new TypeError('EPOCH_END requires allowEpochEnd and an exact {type, endSeq:uint32} payload');
     }
     if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.type !== 'string' || !this.allowedTypes.has(payload.type)) throw new TypeError('Unsupported protocol message type');
     // One canonicalisation pass yields both the exact payload size and the signed frame. The size check keeps its
