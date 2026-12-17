@@ -17,12 +17,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Check out repository (read-only review)
-        uses: actions/checkout@3d3c42e
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
       - name: Run read-only Gemini CLI review
-        uses: google-github-actions/run-gemini-cli@07d4f8d
+        uses: google-github-actions/run-gemini-cli@07d4f8d2ee4a891b5e2541e0ea2c78536ed7147d
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         with:
