@@ -216,3 +216,40 @@ test('relay failover E2E: dead relay skipped, encrypted delivery via chosen rela
     { ok: false, reason: 'all-relays-failed' });
   assert.equal(failed.attempts.length, 1);
 });
+
+test('relay health churn: expired idle entries prune, live cooldowns never evict', () => {
+  let at = 1_000_000;
+  const health = createRelayHealth({ maxEntries: 3, baseCooldownMs: 100,
+    maxCooldownMs: 1000, now: () => at });
+  const id = n => n.toString(16).padStart(64, '0');
+  // Fill the tracker: one failing relay (live cooldown), two healthy.
+  assert.equal(health.record(id(1), { ok: false }), true);
+  assert.equal(health.record(id(2), { ok: true, latencyMs: 5 }), true);
+  assert.equal(health.record(id(3), { ok: true, latencyMs: 5 }), true);
+  // Full of live/recent state: a fresh identity is refused, nothing evicted.
+  assert.equal(health.record(id(4), { ok: true }), false);
+  assert.equal(health.size, 3);
+  assert.ok(health.snapshot(id(1)).cooldownUntil > at);
+  // Cooldown of id(1) expires but entries are not yet long-idle: still full.
+  at += 500;
+  assert.equal(health.record(id(4), { ok: true }), false);
+  assert.equal(health.size, 3);
+  // Past maxCooldownMs idle: expired entries prune and the new relay is
+  // tracked; size stays bounded.
+  at += 600;
+  assert.equal(health.record(id(4), { ok: false }), true);
+  assert.equal(health.size, 3);
+  assert.equal(health.snapshot(id(1)), null);
+  assert.ok(health.snapshot(id(4)).cooldownUntil > at);
+  // A live cooldown at the LRU front does not block pruning dead entries
+  // behind it, and is itself never evicted by churn.
+  at += 2000; // id(4) cooldown expired + idle; id(2)/id(3) long idle
+  assert.equal(health.record(id(5), { ok: false }), true); // prunes one dead
+  assert.equal(health.record(id(5), { ok: false }), true); // streak 2, longer cooldown
+  const liveUntil = health.snapshot(id(5)).cooldownUntil;
+  at += 150; // id(5) still cooling down; others expired + idle
+  assert.equal(health.record(id(6), { ok: true }), true);
+  assert.equal(health.snapshot(id(5)).cooldownUntil, liveUntil);
+  assert.equal(health.snapshot(id(5)).failureStreak, 2);
+  assert.ok(health.size <= 3);
+});
