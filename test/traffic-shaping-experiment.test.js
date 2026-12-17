@@ -333,3 +333,36 @@ test('reorder receiver: fail-closed window/conflict/corruption, cover passes, pa
   const probe = new Uint8Array([1, 2]);
   assert.equal(off.receive(probe)[0], probe);
 });
+
+test('retransmit: nack recovers dropped cells exact, gate passes', async () => {
+  const { runRetransmitExperiment } = await import('../src/traffic-shaping-experiment.js');
+  const r = runRetransmitExperiment();
+  assert.equal(r.gate.pass, true, JSON.stringify(r));
+  assert.equal(r.dropped, 4);
+  assert.equal(r.retransmitted, 8); // one recovery + one idempotent repeat
+});
+
+test('retransmit: fail-closed evicted/malformed/conflict, nack empty without gap', async () => {
+  const { createCellCodec, createReorderReceiver, createRetransmitSender } =
+    await import('../src/traffic-shaping-experiment.js');
+  const enc = createCellCodec({ enabled: true, seed: 5 });
+  const cells = [...enc.encode([new Uint8Array(20000).fill(9)]), ...enc.flush()];
+  const rx = createReorderReceiver({ enabled: true, seed: 5 });
+  assert.deepEqual(rx.nack(), { fromSeq: 0, missing: [] }); // no gap yet
+  rx.receive(cells[1]);
+  assert.deepEqual(rx.nack(), { fromSeq: 0, missing: [0] });
+  const tx = createRetransmitSender({ enabled: true, maxRetainedCells: 2 });
+  cells.forEach(c => tx.record(c));
+  assert.throws(() => tx.handleNack({ missing: [0] }), /not retained/); // evicted
+  assert.throws(() => tx.handleNack(null), /malformed nack/);
+  assert.throws(() => tx.handleNack({ missing: [-1] }), /malformed nack/);
+  assert.deepEqual(tx.handleNack({ missing: [] }), []);
+  assert.equal(tx.stats().nacksHandled, 0); // rejects/empty left no state
+  assert.throws(() => tx.record(enc.encodeCover()), /only data cells/);
+  assert.throws(() => createRetransmitSender({ enabled: true, maxRetainedCells: 0 }),
+    /invalid retention cap/);
+  const off = createRetransmitSender({ enabled: false });
+  const probe = new Uint8Array([1, 2]);
+  assert.equal(off.record(probe), probe);
+  assert.throws(() => off.handleNack({ missing: [0] }), /disabled/);
+});
