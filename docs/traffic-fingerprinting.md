@@ -145,3 +145,4 @@ Honest cost unchanged: ~6 s median added latency fits
 delay-tolerant control/metadata first, not interactive chat.
 Production wiring or any default still needs a routine/GPT decision.
 Canary blockers unchanged and Lucas-only: hosts/cost/CA/genesis/TTL.
+
