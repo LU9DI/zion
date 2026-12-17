@@ -32,7 +32,7 @@ const KNOWN = ['identity', 'host', 'port', 'protocolGenesis',
   'bootstrapManifest', 'pinnedOperatorNodeId', 'allowRelay',
   'allowPeerDiscovery', 'networkMode', 'requireTlsIdentityBinding',
   'onMessage', 'maxConnections', 'now', 'subnetRateLimiter',
-  'maxUnauthenticatedPerSubnet',
+  'maxUnauthenticatedPerSubnet', 'replayMaxEntriesPerPeer',
   'bootstrapMinSequence'];
 const fail = msg => { throw new TypeError(`public-network profile: ${msg}`); };
 
@@ -81,6 +81,11 @@ export function validatePublicNetworkProfile(options = {}) {
     pinnedOperatorNodeId, allowRelay = false, allowPeerDiscovery = false,
     networkMode, requireTlsIdentityBinding, now, subnetRateLimiter,
     maxUnauthenticatedPerSubnet = 8,
+    // Forced per-peer replay cap: 16384 > authenticated rate budget over
+    // the 120s replay TTL (100/s refill + 128 burst = 12128), so it never
+    // binds a peer inside its rate budget, yet one identity can hold at
+    // most ~16% of the 100k global cache instead of all of it.
+    replayMaxEntriesPerPeer = 16_384,
     bootstrapMinSequence } = options;
   if (networkMode !== undefined && networkMode !== 'official') {
     fail('networkMode downgrade refused: public network is official-only');
@@ -158,6 +163,11 @@ export function validatePublicNetworkProfile(options = {}) {
     fail('maxUnauthenticatedPerSubnet downgrade refused: ' +
       'pre-handshake subnet cap is mandatory (1..1024)');
   }
+  if (!Number.isSafeInteger(replayMaxEntriesPerPeer) ||
+      replayMaxEntriesPerPeer < 1 || replayMaxEntriesPerPeer > 100_000) {
+    fail('replayMaxEntriesPerPeer downgrade refused: ' +
+      'per-peer replay cap is mandatory (1..100000)');
+  }
   const assessed = tlsMaterial(tlsOptions, identity, nowMs);
   if (revokedFingerprints.includes(normalizeTlsFingerprint(assessed.fingerprint256))) {
     fail('own TLS certificate is revoked in the trust manifest');
@@ -212,7 +222,7 @@ export function validatePublicNetworkProfile(options = {}) {
     revokedNodeIds: revoked, tlsRevokedFingerprints: revokedFingerprints,
     trustSequence: trust.sequence, trustExpiresAt: trust.expiresAt,
     subnetRateLimit: subnetRateLimiter ? 'operator-supplied' : 'forced-default',
-    maxUnauthenticatedPerSubnet,
+    maxUnauthenticatedPerSubnet, replayMaxEntriesPerPeer,
     tlsFingerprint256: assessed.fingerprint256,
     tlsStatus: assessed.status,
   });
@@ -274,6 +284,7 @@ export function createPublicNetworkNode(options = {}) {
       new PeerRateLimiter({ capacity: 512, refillPerSecond: 250 }),
     maxUnauthenticatedPerSubnet: Math.min(
       profile.maxUnauthenticatedPerSubnet, options.maxConnections ?? 64),
+    replayMaxEntriesPerPeer: profile.replayMaxEntriesPerPeer,
     allowRelay: profile.allowRelay,
     allowPeerDiscovery: profile.allowPeerDiscovery,
     ...(options.onMessage ? { onMessage: options.onMessage } : {}),

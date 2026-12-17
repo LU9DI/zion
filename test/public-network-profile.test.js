@@ -192,6 +192,11 @@ test('revocation seeds + subnet tier are construction-time, not post-listen', { 
       { revokedNodeIds: [stranger.nodeId],
         tlsRevokedFingerprints: ['AB'.repeat(32)] }) });
   assert.equal(profile.subnetRateLimit, 'forced-default');
+  // Forced per-peer replay cap: above the authenticated rate budget over
+  // the replay TTL, far below the 100k global cache one peer could fill.
+  assert.equal(profile.replayMaxEntriesPerPeer, 16_384);
+  assert.equal(transport.replayMaxEntriesPerPeer, 16_384);
+  assert.equal(transport.replayGuard.maxEntriesPerPeer, 16_384);
   assert.deepEqual(profile.revokedNodeIds, [stranger.nodeId]);
   assert.equal(typeof transport.subnetRateLimiter.allow, 'function');
   assert.equal(transport.revokedNodeIds.has(stranger.nodeId), true);
@@ -199,6 +204,9 @@ test('revocation seeds + subnet tier are construction-time, not post-listen', { 
   for (const [patch, pattern] of [
     [{ subnetRateLimiter: null }, /subnetRateLimiter downgrade/],
     [{ subnetRateLimiter: false }, /subnetRateLimiter downgrade/],
+    [{ replayMaxEntriesPerPeer: null }, /replayMaxEntriesPerPeer downgrade/],
+    [{ replayMaxEntriesPerPeer: 0 }, /replayMaxEntriesPerPeer downgrade/],
+    [{ replayMaxEntriesPerPeer: 100_001 }, /replayMaxEntriesPerPeer downgrade/],
     [{ trustManifest: trustManifestFor(
         { revokedNodeIds: [identity.nodeId] }) }, /own nodeId/],
     [{ trustManifest: trustManifestFor(
@@ -213,6 +221,11 @@ test('revocation seeds + subnet tier are construction-time, not post-listen', { 
     { ...base, subnetRateLimiter: custom });
   assert.equal(supplied.profile.subnetRateLimit, 'operator-supplied');
   assert.equal(supplied.transport.subnetRateLimiter, custom);
+  // Operator may tighten (or raise within the global cap) the replay cap.
+  const tightened = createPublicNetworkNode(
+    { ...base, replayMaxEntriesPerPeer: 1024 });
+  assert.equal(tightened.profile.replayMaxEntriesPerPeer, 1024);
+  assert.equal(tightened.transport.replayGuard.maxEntriesPerPeer, 1024);
 });
 
 test('eclipse guard: multi-seed single-subnet manifest refused, diverse reported', { skip: !openssl }, t => {
