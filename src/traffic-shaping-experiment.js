@@ -636,3 +636,207 @@ export function runEpochWiringExperiment({ perClass = 100, seedBase = 7000 } = {
   out.gate.pass = Object.values(out.gate).every(Boolean);
   return out;
 }
+
+// Opt-in fail-closed cell codec: the shaping adapters above emit
+// synthetic {tMs,dir,bytes} cells; a transport also needs real payload
+// bytes framed into fixed cells and reassembled at the receiver. This
+// is that framing layer only -- unwired, no default change, no crypto
+// claim (padding is seeded filler; confidentiality/authenticity still
+// belong to the transport's encryption, and CRC-16 detects corruption,
+// it does not authenticate). Frames are length-prefixed (u32BE) into a
+// contiguous stream packed across cells, so bulk overhead is header +
+// final-cell quantization only, never per-frame quantization. Header
+// is SHAPING.headerBytes (16): magic 'ZC', version, flags (bit0
+// cover), cell seq u32BE, streamBytes u16BE, reserved u16BE,
+// payloadLen u16BE, CRC-16/CCITT over the whole cell with the CRC
+// field zeroed (padding flips are caught too). Data cells must arrive
+// in seq order (first cell sets the base); cover cells carry no seq
+// obligation. Gate pre-registered before measuring: disabled = exact
+// passthrough; enabled round-trip byte-exact for frame sizes
+// 1 B..256 KiB incl. cell boundaries, frames split across cells and
+// interleaved cover; every wire cell exactly 4096 B (cover
+// indistinguishable by size); overhead <=1% for >=1 MiB of payload
+// (derived bound: header 16/4080=0.39% + worst final-cell waste
+// 4080/1MiB=0.39% < 1% guaranteed, not tuned to the sample; smaller
+// payloads are reported, not gated);
+// any single-bit flip, truncation, duplicate/gap cell seq, or
+// malformed header throws with no partial delivery and decoder state
+// unchanged.
+export const CODEC = Object.freeze({
+  version: 1,
+  capacityBytes: SHAPING.cellBytes - SHAPING.headerBytes, // 4080
+  maxFrameBytes: 1024 * 1024,
+  maxBufferedBytes: 4 * 1024 * 1024,
+  bulkMinBytes: 1024 * 1024,
+  bulkMaxOverhead: 0.01,
+});
+const crc16 = bytes => {
+  let crc = 0xffff;
+  for (const b of bytes) {
+    crc ^= b << 8;
+    for (let i = 0; i < 8; i++) crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+  }
+  return crc;
+};
+export function createCellCodec({ enabled = false, seed = 1,
+  maxFrameBytes = CODEC.maxFrameBytes,
+  maxBufferedBytes = CODEC.maxBufferedBytes } = {}) {
+  const r = rng(seed ^ 0xce11);
+  let nextCellSeq = 0;      // encoder
+  let pending = new Uint8Array(0); // encoder: stream bytes not yet in a full cell
+  let expectedSeq = null;   // decoder
+  let stream = new Uint8Array(0); // decoder: unparsed stream bytes
+  let coverCells = 0;
+  const seal = (cover, seq, chunk) => {
+    const cell = new Uint8Array(SHAPING.cellBytes);
+    for (let i = SHAPING.headerBytes; i < cell.length; i++) cell[i] = Math.floor(r() * 256);
+    cell[0] = 0x5a; cell[1] = 0x43; cell[2] = CODEC.version; cell[3] = cover ? 1 : 0;
+    const v = new DataView(cell.buffer);
+    v.setUint32(4, seq); v.setUint16(8, chunk.length); v.setUint16(10, 0);
+    v.setUint16(12, chunk.length);
+    cell.set(chunk, SHAPING.headerBytes);
+    cell[14] = 0; cell[15] = 0;
+    const crc = crc16(cell);
+    cell[14] = crc >> 8; cell[15] = crc & 0xff;
+    return cell;
+  };
+  return Object.freeze({
+    enabled: Boolean(enabled),
+    // payloads: non-empty Uint8Array frames -> fixed cells. Atomic:
+    // validation of every frame happens before any cell is emitted.
+    encode(payloads) {
+      if (!enabled) return payloads; // exact passthrough
+      if (!Array.isArray(payloads) || payloads.length === 0 ||
+          payloads.some(p => !(p instanceof Uint8Array) || p.length === 0)) {
+        throw new Error('cell codec: frames must be non-empty Uint8Arrays, refusing unshaped fallback');
+      }
+      if (payloads.some(p => p.length > maxFrameBytes)) {
+        throw new Error(`frame over cap is ${maxFrameBytes} B, refusing unshaped fallback`);
+      }
+      const total = payloads.reduce((s, p) => s + 4 + p.length, 0);
+      const buf = new Uint8Array(pending.length + total);
+      buf.set(pending);
+      let off = pending.length;
+      for (const p of payloads) {
+        new DataView(buf.buffer).setUint32(off, p.length);
+        buf.set(p, off + 4);
+        off += 4 + p.length;
+      }
+      // Emit only full cells; the partial tail stays buffered so small
+      // frames never each cost a whole cell. flush() emits the tail.
+      const cells = [];
+      let i = 0;
+      for (; i + CODEC.capacityBytes <= buf.length; i += CODEC.capacityBytes) {
+        cells.push(seal(false, nextCellSeq++, buf.subarray(i, i + CODEC.capacityBytes)));
+      }
+      pending = buf.slice(i);
+      return cells;
+    },
+    flush() {
+      if (!enabled || pending.length === 0) return [];
+      const cell = seal(false, nextCellSeq++, pending);
+      pending = new Uint8Array(0);
+      return [cell];
+    },
+    pendingBytes() { return pending.length; },
+    encodeCover() {
+      if (!enabled) throw new Error('cell codec: cover requires enabled codec, refusing unshaped fallback');
+      return seal(true, 0, new Uint8Array(0));
+    },
+    // Returns completed frame payloads; cover yields []. Any invalid
+    // cell throws before mutating decoder state (no partial delivery).
+    decode(cell) {
+      if (!enabled) return [cell]; // exact passthrough
+      const bad = why => new Error(`cell codec: ${why}, refusing partial delivery`);
+      if (!(cell instanceof Uint8Array) || cell.length !== SHAPING.cellBytes) throw bad('cell must be exactly 4096 B');
+      if (cell[0] !== 0x5a || cell[1] !== 0x43 || cell[2] !== CODEC.version) throw bad('bad magic/version');
+      const probe = Uint8Array.from(cell); probe[14] = 0; probe[15] = 0;
+      if (crc16(probe) !== ((cell[14] << 8) | cell[15])) throw bad('CRC mismatch');
+      const v = new DataView(cell.buffer, cell.byteOffset, cell.byteLength);
+      const cover = cell[3] & 1, seq = v.getUint32(4),
+        streamBytes = v.getUint16(8), payloadLen = v.getUint16(12);
+      if (cell[3] & ~1) throw bad('unknown flags');
+      if (cover) {
+        if (streamBytes !== 0 || payloadLen !== 0) throw bad('malformed cover cell');
+        coverCells++;
+        return [];
+      }
+      if (streamBytes === 0 || streamBytes > CODEC.capacityBytes || payloadLen !== streamBytes) {
+        throw bad('bad stream length');
+      }
+      if (expectedSeq !== null && seq !== expectedSeq) throw bad(`cell seq ${seq}, expected ${expectedSeq}`);
+      if (stream.length + streamBytes > maxBufferedBytes) throw bad('buffered bytes cap exceeded');
+      // Parse against a candidate buffer; commit only if well-formed.
+      const candidate = new Uint8Array(stream.length + streamBytes);
+      candidate.set(stream);
+      candidate.set(cell.subarray(SHAPING.headerBytes, SHAPING.headerBytes + streamBytes), stream.length);
+      const frames = [];
+      let off = 0;
+      while (candidate.length - off >= 4) {
+        const len = new DataView(candidate.buffer, candidate.byteOffset).getUint32(off);
+        if (len === 0 || len > maxFrameBytes) throw bad('bad frame length in stream');
+        if (candidate.length - off < 4 + len) break; // incomplete frame: wait for more cells
+        frames.push(candidate.slice(off + 4, off + 4 + len));
+        off += 4 + len;
+      }
+      stream = candidate.slice(off);
+      expectedSeq = (seq + 1) >>> 0;
+      return frames;
+    },
+    stats() { return { bufferedBytes: stream.length, coverCells, expectedSeq }; },
+  });
+}
+
+// Deterministic codec measurement against the pre-registered gate.
+export function runCellCodecExperiment({ seed = 4242 } = {}) {
+  const r = rng(seed);
+  const payloadOf = n => Uint8Array.from({ length: n }, () => Math.floor(r() * 256));
+  const sizes = [1, 100, CODEC.capacityBytes - 5, CODEC.capacityBytes - 4,
+    CODEC.capacityBytes, 64 * 1024, 256 * 1024, 1024 * 1024];
+  const off = createCellCodec({ enabled: false });
+  const probe = [payloadOf(10)];
+  const passthroughExact = off.encode(probe) === probe && off.decode(probe[0])[0] === probe[0];
+  let roundTrip = 0, wireExact = true, bulkOverhead = 0;
+  const overheadBySize = {};
+  for (const [i, n] of sizes.entries()) {
+    // Split each size into 3 frames so packing across cells is exercised.
+    const frames = [payloadOf(Math.ceil(n / 3)), payloadOf(Math.ceil(n / 3)),
+      payloadOf(n - 2 * Math.ceil(n / 3))].filter(f => f.length > 0);
+    const payloadBytes = frames.reduce((s, f) => s + f.length, 0);
+    const enc = createCellCodec({ enabled: true, seed: seed + i });
+    const dec = createCellCodec({ enabled: true, seed: seed + i });
+    const cells = [...enc.encode(frames), ...enc.flush()];
+    wireExact &&= cells.every(c => c.length === SHAPING.cellBytes) &&
+      enc.encodeCover().length === SHAPING.cellBytes;
+    overheadBySize[n] = cells.length * SHAPING.cellBytes / payloadBytes - 1;
+    if (payloadBytes >= CODEC.bulkMinBytes) {
+      bulkOverhead = Math.max(bulkOverhead, overheadBySize[n]);
+    }
+    const out = [];
+    cells.forEach((c, j) => { out.push(...dec.decode(enc.encodeCover()), ...dec.decode(c)); });
+    if (out.length === frames.length &&
+        out.every((f, j) => f.length === frames[j].length && f.every((b, k) => b === frames[j][k]))) {
+      roundTrip++;
+    }
+  }
+  const enc = createCellCodec({ enabled: true, seed });
+  const base = [...enc.encode([payloadOf(5000)]), ...enc.flush()];
+  let flips = 0, rejected = 0;
+  for (const cell of base) {
+    for (const offByte of [0, 3, 5, 13, 14, 100, 4080, 4095]) {
+      const mutated = Uint8Array.from(cell);
+      mutated[offByte] ^= 1;
+      flips++;
+      try { createCellCodec({ enabled: true }).decode(mutated); } catch { rejected++; }
+    }
+  }
+  const gate = {
+    disabledPassthroughExact: passthroughExact,
+    roundTripExact: roundTrip === sizes.length,
+    wireCellExact: wireExact,
+    bulkOverheadAtMost1: bulkOverhead <= CODEC.bulkMaxOverhead,
+    corruptionRejected: rejected === flips,
+  };
+  gate.pass = Object.values(gate).every(Boolean);
+  return { sizes, roundTrip, bulkOverhead, overheadBySize, flips, rejected, gate };
+}

@@ -146,3 +146,33 @@ delay-tolerant control/metadata first, not interactive chat.
 Production wiring or any default still needs a routine/GPT decision.
 Canary blockers unchanged and Lucas-only: hosts/cost/CA/genesis/TTL.
 
+
+## Opt-in fail-closed cell codec (framing layer)
+
+The adapters above emit synthetic `{tMs,dir,bytes}` cells; a transport
+also needs real payload bytes framed into fixed cells and reassembled
+at the receiver. `createCellCodec` is that layer only, unwired, no
+default change, no crypto claim: padding is seeded filler and CRC-16
+detects corruption without authenticating, so confidentiality and
+authenticity still belong to the transport's encryption. Frames are
+length-prefixed into a contiguous stream packed across 4,096 B cells
+(16 B header); the encoder emits only full cells and buffers the
+partial tail until `flush()`, so small frames never each cost a cell.
+Cover cells are exactly one cell, indistinguishable by size, and
+yield nothing at the decoder. Data cells must arrive in seq order;
+any bit flip, truncation, duplicate/gap seq, or malformed header
+throws with no partial delivery and decoder state unchanged.
+
+Gate pre-registered in code before measuring: disabled exact
+passthrough; byte-exact round-trip for frame totals 1 B..1 MiB incl.
+cell boundaries, split frames and interleaved cover; every wire cell
+exactly 4,096 B; overhead <=1% at >=1 MiB (derived bound: header
+0.39% + worst final-cell waste 0.39%); all sampled single-bit flips
+rejected. Measured (`runCellCodecExperiment`, deterministic):
+round-trip 8/8 sizes, overhead 0.78% at 1 MiB, 16/16 flips rejected.
+Honest cost: final-cell quantization dominates small payloads
+(6.25% at 64 KiB, 1.56% at 256 KiB, reported not gated), and in-order
+delivery means a lost cell stalls the stream until retransmission --
+ordering/recovery policy is the transport's, still a routine/GPT
+decision before any wiring. Canary blockers unchanged and Lucas-only:
+hosts/cost/CA/genesis/TTL.
