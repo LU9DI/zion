@@ -446,7 +446,7 @@ export function createScopedShaper({ enabled = false, kind, seed = 1,
       if (!enabled) return [frame]; // exact passthrough, no cells
       const valid = frame && (frame.dir === 0 || frame.dir === 1) &&
         Number.isInteger(frame.bytes) && frame.bytes > 0 &&
-        Number.isFinite(frame.tMs) && frame.tMs >= 0;
+        Number.isFinite(frame.tMs); // relative tMs may be negative (control jitter)
       if (!valid) throw new Error('scoped shaping: invalid frame, refusing unshaped fallback');
       if (queue.length >= WIRING.maxQueuedFrames) throw new Error(`queued frames cap is ${WIRING.maxQueuedFrames}`);
       if (kind === 'bulk') {
