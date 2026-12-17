@@ -104,7 +104,7 @@ export function features(frames) {
   const sizes = frames.map(f => f.bytes);
   const gaps = frames.slice(1).map((f, i) => f.tMs - frames[i].tMs);
   const mean = xs => xs.reduce((s, x) => s + x, 0) / Math.max(1, xs.length);
-  const sd = xs => Math.sqrt(mean(xs.map(x => (x - mean(xs)) ** 2)));
+  const sd = xs => { const m = mean(xs); return Math.sqrt(mean(xs.map(x => (x - m) ** 2))); };
   return [
     Math.log10(mean(sizes)),
     Math.log10(Math.max(...sizes)),
@@ -268,6 +268,148 @@ export function runScopedExperiment({ trainPerClass = 60, testPerClass = 100, se
     chatRecallAtMost65: result.perClass.chat <= SCOPED.chatMaxRecall,
     controlRecallAtMost65: result.perClass.control <= SCOPED.controlMaxRecall,
     bulkRecallAtLeast90: result.perClass.bulk >= SCOPED.bulkMinRecall,
+  };
+  result.gate.pass = Object.values(result.gate).every(Boolean);
+  return result;
+}
+
+// Duration-aware epoch cover (follow-up to the scoped result's stated
+// limitation: fixed windows do not model session duration, so always-on
+// cover cost scales linearly with session length). Instead of constant
+// cover for the whole session, emit cover only in short scheduled
+// bursts: one burstSlots burst per cycleMs, at a class-independent
+// seeded phase. Real chat/control payload queues to the next burst
+// (spilling to later bursts if a burst's per-direction capacity is
+// exceeded, fail-closed past maxQueuedBytes). The wire pattern (burst
+// count, timing, cell size) is then independent of class and of when
+// inside a cycle payload arrived; the honest cost is delivery latency
+// up to one cycle. Bulk is out of scope here (padding-only, declared
+// identifiable in the scoped result). Pure harness, opt-in, unwired.
+export const EPOCH = Object.freeze({
+  durationMs: 600_000, // 10-minute session
+  cycleMs: 10_000,
+  burstSlots: 10, // 1s burst per 10s cycle => duty 10%
+  maxQueuedBytes: 1_048_576,
+  minWireReduction: 0.85, // vs always-on cover for the same duration
+  chatMaxRecall: 0.65,
+  controlMaxRecall: 0.65,
+  maxP95LatencyMs: 11_000, // one cycle + burst duration
+});
+
+// Long-session small-class trace over durationMs.
+export function generateLongTrace(kind, seed, { durationMs = EPOCH.durationMs } = {}) {
+  const r = rng(seed ^ 0x10a6);
+  const frames = [];
+  if (kind === 'chat') {
+    let t = between(r, 0, 5000), dir = r() < 0.5 ? 0 : 1;
+    while (t < durationMs) {
+      if (r() < 0.75) dir = 1 - dir;
+      frames.push({ tMs: t, dir, bytes: Math.round(between(r, 60, 600)) });
+      // Bursty: short gaps inside a conversation, long idle between.
+      t += r() < 0.7 ? between(r, 300, 3000) : between(r, 20_000, 90_000);
+    }
+  } else if (kind === 'control') {
+    const period = between(r, 900, 1100);
+    for (let t = between(r, 0, period), i = 0; t < durationMs; t += period, i++) {
+      frames.push({ tMs: t + between(r, -30, 30), dir: i % 2, bytes: Math.round(between(r, 32, 128)) });
+    }
+  } else throw new Error(`epoch cover is scoped to chat/control, not ${kind}`);
+  return frames.sort((a, b) => a.tMs - b.tMs);
+}
+
+// Returns {frames (wire cells), latenciesMs (per real frame, to the
+// burst that carries it)}. Burst phase is seeded but class-independent.
+export function shapeEpochTrace(frames, seed, {
+  durationMs = EPOCH.durationMs, cycleMs = EPOCH.cycleMs,
+  burstSlots = EPOCH.burstSlots, maxQueuedBytes = EPOCH.maxQueuedBytes,
+} = {}) {
+  const { cellBytes, headerBytes, cadenceMs, jitterMs } = SHAPING;
+  const queued = frames.reduce((s, f) => s + f.bytes, 0);
+  if (queued > maxQueuedBytes) throw new Error(`queued ${queued} B, cap is ${maxQueuedBytes}`);
+  const r = rng(seed ^ 0xe90c);
+  const phase = between(r, 0, cycleMs);
+  const capacityPerBurstDir = burstSlots * (cellBytes - headerBytes);
+  // Assign each frame to the first burst at/after its arrival with
+  // remaining per-direction capacity; spill forward otherwise.
+  const burstUsed = new Map(); // `${burst}:${dir}` -> bytes
+  const latenciesMs = frames.map(f => {
+    let burst = Math.max(0, Math.ceil((f.tMs - phase) / cycleMs));
+    for (;;) {
+      const key = `${burst}:${f.dir}`;
+      const used = burstUsed.get(key) ?? 0;
+      if (used + f.bytes <= capacityPerBurstDir) { burstUsed.set(key, used + f.bytes); break; }
+      burst++;
+    }
+    return phase + burst * cycleMs + burstSlots * cadenceMs - f.tMs;
+  });
+  const bursts = Math.ceil(durationMs / cycleMs);
+  const out = [];
+  for (let b = 0; b < bursts; b++) {
+    for (let slot = 0; slot < burstSlots; slot++) {
+      for (const dir of [0, 1]) {
+        out.push({ tMs: phase + b * cycleMs + slot * cadenceMs + between(r, -jitterMs, jitterMs),
+                   dir, bytes: cellBytes });
+      }
+    }
+  }
+  return { frames: out.sort((a, b) => a.tMs - b.tMs), latenciesMs };
+}
+
+const percentile = (xs, p) => {
+  const s = [...xs].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.floor(p * s.length))];
+};
+
+export function runEpochExperiment({ trainPerClass = 60, testPerClass = 100, seedBase = 7000 } = {}) {
+  const kinds = ['chat', 'control'];
+  const evaluate = (cycleMs, burstSlots) => {
+    const build = (perClass, offset) => kinds.flatMap((kind, ci) =>
+      Array.from({ length: perClass }, (_, i) => {
+        const seed = seedBase + offset + ci * 100000 + i;
+        const raw = generateLongTrace(kind, seed);
+        const shaped = shapeEpochTrace(raw, seed, { cycleMs, burstSlots });
+        return { kind, x: features(shaped.frames), latenciesMs: shaped.latenciesMs,
+                 wireBytes: shaped.frames.reduce((s, f) => s + f.bytes, 0) };
+      }));
+    const train = build(trainPerClass, 0);
+    const test = build(testPerClass, 50000);
+    // Binary nearest-centroid on the same passive features.
+    const dim = train[0].x.length;
+    const mu = Array.from({ length: dim }, (_, i) => train.reduce((s, v) => s + v.x[i], 0) / train.length);
+    const sigma = Array.from({ length: dim }, (_, i) =>
+      Math.sqrt(train.reduce((s, v) => s + (v.x[i] - mu[i]) ** 2, 0) / train.length) || 1);
+    const centroids = Object.fromEntries(kinds.map(kind => {
+      const rows = train.filter(s => s.kind === kind);
+      return [kind, Array.from({ length: dim }, (_, i) =>
+        rows.reduce((s, v) => s + (v.x[i] - mu[i]) / sigma[i], 0) / rows.length)];
+    }));
+    const predict = x => kinds.reduce((best, kind) => {
+      const d = centroids[kind].reduce((s, c, i) => s + (c - (x[i] - mu[i]) / sigma[i]) ** 2, 0);
+      return d < best.d ? { kind, d } : best;
+    }, { kind: null, d: Infinity }).kind;
+    const alwaysOnWire = (EPOCH.durationMs / SHAPING.cadenceMs) * 2 * SHAPING.cellBytes;
+    const wireBytesAvg = test.reduce((s, v) => s + v.wireBytes, 0) / test.length;
+    const lat = test.flatMap(v => v.latenciesMs);
+    return {
+      cycleMs, burstSlots, duty: burstSlots * SHAPING.cadenceMs / cycleMs,
+      perClass: Object.fromEntries(kinds.map(kind => {
+        const rows = test.filter(s => s.kind === kind);
+        return [kind, rows.filter(s => predict(s.x) === kind).length / rows.length];
+      })),
+      wireBytesAvg, alwaysOnWireBytes: alwaysOnWire,
+      wireReduction: 1 - wireBytesAvg / alwaysOnWire,
+      latencyP50Ms: percentile(lat, 0.5), latencyP95Ms: percentile(lat, 0.95),
+      latencyMaxMs: Math.max(...lat),
+    };
+  };
+  const result = evaluate(EPOCH.cycleMs, EPOCH.burstSlots);
+  result.sweep = [[5000, 10], [20_000, 10], [10_000, 20]]
+    .map(([c, b]) => evaluate(c, b));
+  result.gate = {
+    wireReductionAtLeast85: result.wireReduction >= EPOCH.minWireReduction,
+    chatRecallAtMost65: result.perClass.chat <= EPOCH.chatMaxRecall,
+    controlRecallAtMost65: result.perClass.control <= EPOCH.controlMaxRecall,
+    p95LatencyAtMostCyclePlusBurst: result.latencyP95Ms <= EPOCH.maxP95LatencyMs,
   };
   result.gate.pass = Object.values(result.gate).every(Boolean);
   return result;

@@ -76,3 +76,33 @@ test('padTrace: fixed cells, deterministic, small overhead, fail-closed cap', ()
     shapeScopedTrace('bulk', raw, 4242).filter(f => f.dir === 0).length,
     shapeScopedTrace('bulk', raw, 4242).filter(f => f.dir === 1).length);
 });
+
+import { EPOCH, generateLongTrace, runEpochExperiment, shapeEpochTrace } from '../src/traffic-shaping-experiment.js';
+
+// Duration-aware epoch cover: gate stated before measuring -- >=85%
+// wire reduction vs always-on cover over a 10-minute session,
+// chat/control recall each <=65%, p95 delivery latency <= one cycle.
+test('epoch cover: wire reduction and confusion within gate, latency bounded by cycle', () => {
+  const r = runEpochExperiment();
+  assert.ok(r.wireReduction >= EPOCH.minWireReduction, `reduction ${r.wireReduction}`);
+  assert.ok(r.perClass.chat <= EPOCH.chatMaxRecall, `chat recall ${r.perClass.chat}`);
+  assert.ok(r.perClass.control <= EPOCH.controlMaxRecall, `control recall ${r.perClass.control}`);
+  assert.ok(r.latencyP95Ms <= EPOCH.maxP95LatencyMs, `p95 ${r.latencyP95Ms}`);
+  assert.equal(r.gate.pass, true);
+  // Sweep: lower duty cuts wire further at higher latency; recall holds.
+  for (const s of r.sweep) {
+    assert.ok(s.perClass.chat <= EPOCH.chatMaxRecall && s.perClass.control <= EPOCH.controlMaxRecall,
+      `cycle=${s.cycleMs} burst=${s.burstSlots} ${JSON.stringify(s.perClass)}`);
+  }
+});
+
+test('epoch shaping: deterministic, fixed cells, fail-closed queue cap, bulk out of scope', () => {
+  const raw = generateLongTrace('chat', 99);
+  const a = shapeEpochTrace(raw, 99);
+  assert.deepEqual(a, shapeEpochTrace(raw, 99));
+  assert.ok(a.frames.every(f => f.bytes === SHAPING.cellBytes));
+  assert.equal(a.latenciesMs.length, raw.length);
+  assert.ok(a.latenciesMs.every(l => l > 0 && l <= EPOCH.cycleMs + EPOCH.burstSlots * SHAPING.cadenceMs + 5000));
+  assert.throws(() => shapeEpochTrace([{ tMs: 0, dir: 0, bytes: EPOCH.maxQueuedBytes + 1 }], 1), /cap is/);
+  assert.throws(() => generateLongTrace('bulk', 1), /scoped to chat\/control/);
+});
