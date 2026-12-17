@@ -366,3 +366,45 @@ test('retransmit: fail-closed evicted/malformed/conflict, nack empty without gap
   assert.equal(off.record(probe), probe);
   assert.throws(() => off.handleNack({ missing: [0] }), /disabled/);
 });
+
+test('retransmit: epoch-end nackThrough recovers tail loss nack() cannot see', async () => {
+  const { createCellCodec, createReorderReceiver, createRetransmitSender, RETRANSMIT } =
+    await import('../src/traffic-shaping-experiment.js');
+  const frames = [new Uint8Array(300000).map((_, i) => i % 251)];
+  const enc = createCellCodec({ enabled: true, seed: 7 });
+  const cells = [...enc.encode(frames), ...enc.flush()];
+  assert.ok(cells.length > RETRANSMIT.maxNackCells + 8, `cells ${cells.length}`);
+  const seqOf = c => new DataView(c.buffer, c.byteOffset, c.byteLength).getUint32(4);
+  const endSeq = seqOf(cells[cells.length - 1]);
+  const tx = createRetransmitSender({ enabled: true, maxRetainedCells: 256 });
+  cells.forEach(c => tx.record(c));
+  // Tail loss: last 70 cells never arrive; nothing buffered past the
+  // gap, so plain nack() is blind (the #218 residual).
+  const rx = createReorderReceiver({ enabled: true, seed: 7 });
+  const out = [];
+  cells.slice(0, -70).forEach(c => out.push(...rx.receive(c)));
+  assert.deepEqual(rx.nack().missing, []);
+  // Round 1 capped at maxNackCells, explicitly incomplete; round 2 ends it.
+  const n1 = rx.nackThrough(endSeq);
+  assert.equal(n1.missing.length, RETRANSMIT.maxNackCells);
+  assert.equal(n1.complete, false);
+  assert.equal(n1.throughSeq, endSeq);
+  tx.handleNack(n1).forEach(c => out.push(...rx.receive(c)));
+  const n2 = rx.nackThrough(endSeq);
+  assert.equal(n2.missing.length, 6);
+  assert.equal(n2.complete, true);
+  tx.handleNack(n2).forEach(c => out.push(...rx.receive(c)));
+  assert.equal(out.length, 1);
+  assert.deepEqual(out[0], frames[0]); // byte-exact, in order
+  // Duplicate epoch-end after completion is idempotent.
+  assert.deepEqual(rx.nackThrough(endSeq).missing, []);
+  assert.equal(rx.nackThrough(endSeq).complete, true);
+  // Malformed epoch end fails closed, state unchanged.
+  const before = rx.stats();
+  for (const badEnd of [-1, 1.5, 0x100000000, 'x', null]) {
+    assert.throws(() => rx.nackThrough(badEnd), /epoch end/);
+  }
+  assert.deepEqual(rx.stats(), before);
+  const off = createReorderReceiver({ enabled: false });
+  assert.deepEqual(off.nackThrough(3).missing, []);
+});
