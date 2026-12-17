@@ -25,6 +25,7 @@ jobs:
         uses: google-github-actions/run-gemini-cli@07d4f8d2ee4a891b5e2541e0ea2c78536ed7147d
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_CLI_TRUST_WORKSPACE: "true"
         with:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
           prompt: >-
@@ -34,5 +35,3 @@ jobs:
             follow-ups in a comment.
 
             Request: ${{ inputs.prompt }}
-          upload-artifacts: false
-          create-summary: false
