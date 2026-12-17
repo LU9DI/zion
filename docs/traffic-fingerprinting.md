@@ -46,3 +46,27 @@ total-wire, per-direction vs symmetric cover) or drop shaping for bulk
 and scope it to chat/control metadata, accepting bulk remains
 identifiable. Shaping stays opt-in and unwired until then. Canary
 blockers unchanged and Lucas-only: hosts/cost/CA/genesis/TTL.
+
+## Scoped shaping follow-up (decision branch from the negative result)
+
+Scope constant-rate cover to chat/control only (16-slot window instead
+of 120) and give bulk padding-only treatment (aggregate per direction
+into 4096 B cells on the 100 ms cadence, no cover, fail-closed cell
+cap). Same traces, classifier and held-out split as above. Gate for
+this branch, stated before measuring: bulk total-wire overhead ≤12%,
+chat and control recall each ≤65% (confused with each other; baseline
+100%), bulk recall ≥90% pinned as identifiable. Overall accuracy is
+explicitly not claimed ≤45%, because bulk is not hidden.
+
+Measured (deterministic, `node scripts/fingerprint-experiment.mjs`):
+overall accuracy ~66% (chat ~54% / bulk ~99% / control ~46%); bulk
+overhead ~1.8% (header + per-direction last-cell quantization);
+chat/control wire 131,072 B per session window vs 983,040 B for the
+120-slot full shaping (−87% cover bytes at equal confusion; chat
+overhead ~1,688%, control ~13,442% on their tiny payloads). Sweep of
+small-class window 8/16/30/120 slots keeps chat/control recall ≤65%
+throughout, so 16 slots (65,280 B/direction capacity) is not a tuned
+edge. Limitation unchanged: synthetic fixed windows do not model real
+session duration, so production cover cost scales with session length
+and shaping stays opt-in and unwired pending a routine/GPT decision.
+Canary blockers unchanged and Lucas-only: hosts/cost/CA/genesis/TTL.
