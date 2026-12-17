@@ -300,3 +300,36 @@ test('epoch+codec pipeline: fail-closed atomic, bulk out of scope', () => {
   assert.equal(off.send(frame)[0], frame);
   assert.equal(off.receive({ dir: 0, cell: frame.payload })[0], frame.payload);
 });
+
+test('reorder receiver: shuffled+duplicated cells round-trip exact, gate passes', async () => {
+  const { runReorderExperiment, REORDER } = await import('../src/traffic-shaping-experiment.js');
+  const r = runReorderExperiment();
+  assert.equal(r.gate.pass, true, JSON.stringify(r));
+  assert.equal(r.duplicatesDropped, r.duplicatesSent);
+  assert.ok(r.maxBuffered <= REORDER.maxBufferedCells);
+});
+
+test('reorder receiver: fail-closed window/conflict/corruption, cover passes, passthrough', async () => {
+  const { createCellCodec, createReorderReceiver } = await import('../src/traffic-shaping-experiment.js');
+  const enc = createCellCodec({ enabled: true, seed: 3 });
+  const cells = [...enc.encode([new Uint8Array(20000).fill(7)]), ...enc.flush()];
+  const rx = createReorderReceiver({ enabled: true, seed: 3, maxBufferedCells: 2 });
+  assert.deepEqual(rx.receive(enc.encodeCover()), []);
+  assert.throws(() => rx.receive(cells[3]), /beyond reorder window/);
+  const bad = Uint8Array.from(cells[1]); bad[50] ^= 1;
+  assert.throws(() => rx.receive(bad), /CRC mismatch/);
+  assert.equal(rx.stats().bufferedCells, 0); // rejects left no state
+  assert.deepEqual(rx.receive(cells[1]), []); // buffered ahead of seq 0
+  assert.deepEqual(rx.receive(cells[1]), []); // exact duplicate dropped
+  assert.equal(rx.stats().duplicatesDropped, 1);
+  assert.deepEqual(rx.receive(cells[0]), []); // drains 0 then 1, frame incomplete
+  const out = cells.slice(2).flatMap(c => rx.receive(c));
+  assert.equal(out.length, 1);
+  assert.equal(out[0].length, 20000);
+  assert.deepEqual(rx.receive(cells[0]), []); // delivered duplicate dropped
+  assert.equal(rx.stats().duplicatesDropped, 2);
+  assert.throws(() => createReorderReceiver({ enabled: true, maxBufferedCells: 0 }), /invalid window/);
+  const off = createReorderReceiver({ enabled: false });
+  const probe = new Uint8Array([1, 2]);
+  assert.equal(off.receive(probe)[0], probe);
+});

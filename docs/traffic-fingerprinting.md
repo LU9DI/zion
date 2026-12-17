@@ -206,3 +206,16 @@ control/metadata first, and a lost data cell still stalls that
 direction's stream (codec in-order rule) -- ordering/recovery and
 any production wiring remain routine/GPT decisions. Canary blockers
 unchanged and Lucas-only: hosts/cost/CA/genesis/TTL.
+
+## Opt-in fail-closed reorder/dedupe receiver
+
+The codec decoder requires in-order cell seq and throws on
+duplicate/gap, but a datagram transport reorders and duplicates.
+`createReorderReceiver` re-sequences cells (bounded window, default
+64) before the unchanged codec decoder: exact duplicates are
+dropped and counted, cover passes through, and a conflicting
+duplicate, beyond-window cell, or malformed/CRC-bad cell throws with
+state unchanged. Disabled is exact passthrough; unwired, no crypto
+claim. Measured (`runReorderExperiment`): 65 cells carrying 256 KiB,
+reversed in blocks of 16 plus 10 exact duplicates, round-trip
+byte-exact, max buffered 15, all 65 delivered once, gate passes.
