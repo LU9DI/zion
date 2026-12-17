@@ -21,3 +21,5 @@ cooldown expiry + `maxCooldownMs` idle the new relay is tracked with
 size still bounded; a live cooldown at the LRU front survives while
 dead entries behind it prune. Local/loopback evidence only; no public
 relay, host, CA or cost involved.
+
+CI note: validate failed once on 1f04ee6 with other checks green; re-running to distinguish flake from regression.
