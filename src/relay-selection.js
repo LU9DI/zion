@@ -52,6 +52,12 @@ const boundedInt = (v, name, lo, hi) => {
  * Health tracker: EWMA latency + consecutive-failure cooldown with
  * exponential backoff. Bounded size, fail-closed on a broken clock.
  * record(nodeId, {ok, latencyMs}); snapshot(nodeId) -> frozen view.
+ * Churn recovery: entries are kept least-recently-recorded first; when
+ * full, only entries whose cooldown has expired AND that have been idle
+ * for at least maxCooldownMs are pruned to admit a new relay. Live
+ * cooldowns are never evicted, so a flood of fresh identities cannot
+ * wash out a failing relay's demotion, and dead identities cannot
+ * permanently block health tracking for relays that arrive later.
  */
 export function createRelayHealth(options = {}) {
   const known = ['maxEntries', 'baseCooldownMs', 'maxCooldownMs', 'now'];
@@ -76,8 +82,24 @@ export function createRelayHealth(options = {}) {
       if (!Number.isSafeInteger(at)) return false; // broken clock: no state change
       let e = entries.get(nodeId);
       if (!e) {
-        if (entries.size >= maxEntries) return false; // bounded, never evict live state
+        if (entries.size >= maxEntries) {
+          // Prune expired, long-idle entries from the
+          // least-recently-recorded end. The scan is capped so a flood
+          // of fresh identities cannot turn each record into an
+          // O(maxEntries) walk; live entries are skipped, never evicted.
+          let scanned = 0;
+          for (const [id, old] of entries) {
+            if (entries.size < maxEntries || scanned++ >= 64) break;
+            if (old.cooldownUntil <= at && at - old.lastAt >= maxCooldownMs) {
+              entries.delete(id);
+            }
+          }
+          if (entries.size >= maxEntries) return false; // bounded, never evict live state
+        }
         e = { ok: 0, fail: 0, streak: 0, ewmaMs: null, cooldownUntil: 0, lastAt: at };
+        entries.set(nodeId, e);
+      } else {
+        entries.delete(nodeId); // refresh LRU position on every record
         entries.set(nodeId, e);
       }
       e.lastAt = at;
