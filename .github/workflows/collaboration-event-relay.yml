@@ -108,7 +108,7 @@ jobs:
             const outcomes = [{ target: 'event_inbox#' + inbox.number, result: outcome }];
             core.info(JSON.stringify({ event, outcomes }, null, 2));
       - name: Preserve event artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: collaboration-event-${{ github.run_id }}
           path: collaboration-event.json
