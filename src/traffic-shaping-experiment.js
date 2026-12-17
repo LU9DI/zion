@@ -980,3 +980,122 @@ export function runEpochCellPipelineExperiment({ perClass = 3, seedBase = 7000 }
   out.gate.pass = Object.values(out.gate).every(Boolean);
   return out;
 }
+
+// Opt-in fail-closed reorder/dedupe receiver for the cell codec. The
+// codec decoder requires in-order seq and throws on duplicate/gap,
+// but a datagram transport reorders and duplicates: without this
+// layer one swapped pair kills the stream. This wrapper only
+// re-sequences cells before the unchanged codec decoder -- unwired,
+// no default change, no crypto claim. Gate pre-registered before
+// measuring: disabled = exact passthrough; enabled cells shuffled
+// within the window plus exact duplicates round-trip byte-exact and
+// in order; duplicates (buffered or already delivered) are dropped
+// and counted, never redelivered; a duplicate seq with different
+// bytes, a cell beyond the window, or any malformed/CRC-bad cell
+// throws with buffer and decoder state unchanged (no partial
+// delivery). Cover cells pass through immediately (no seq obligation).
+export const REORDER = Object.freeze({ maxBufferedCells: 64, startSeq: 0 });
+export function createReorderReceiver({ enabled = false, seed = 1,
+  maxBufferedCells = REORDER.maxBufferedCells,
+  startSeq = REORDER.startSeq } = {}) {
+  if (enabled && (!Number.isInteger(maxBufferedCells) || maxBufferedCells < 1 ||
+      !Number.isInteger(startSeq) || startSeq < 0 || startSeq > 0xffffffff)) {
+    throw new Error('reorder receiver: invalid window/startSeq, refusing unshaped fallback');
+  }
+  const dec = createCellCodec({ enabled, seed });
+  const buffered = new Map(); // seq -> cell, only seq > expected
+  let expected = startSeq >>> 0;
+  let duplicatesDropped = 0, deliveredCells = 0, maxBuffered = 0;
+  return Object.freeze({
+    enabled: Boolean(enabled),
+    receive(cell) {
+      if (!enabled) return [cell]; // exact passthrough
+      const bad = why => new Error(`reorder receiver: ${why}, refusing partial delivery`);
+      if (!(cell instanceof Uint8Array) || cell.length !== SHAPING.cellBytes) throw bad('cell must be exactly 4096 B');
+      if (cell[0] !== 0x5a || cell[1] !== 0x43 || cell[2] !== CODEC.version) throw bad('bad magic/version');
+      const probe = Uint8Array.from(cell); probe[14] = 0; probe[15] = 0;
+      if (crc16(probe) !== ((cell[14] << 8) | cell[15])) throw bad('CRC mismatch');
+      if (cell[3] & ~1) throw bad('unknown flags');
+      if (cell[3] & 1) return dec.decode(cell); // cover: [] , no seq
+      const seq = new DataView(cell.buffer, cell.byteOffset, cell.byteLength).getUint32(4);
+      const ahead = (seq - expected) >>> 0;
+      if (ahead === 0) {
+        // Drain this cell plus any contiguous buffered successors.
+        // Codec validates stream lengths; it throws before mutating
+        // its own state, and buffered successors stay buffered.
+        const frames = [...dec.decode(cell)];
+        deliveredCells++; expected = (expected + 1) >>> 0;
+        while (buffered.has(expected)) {
+          frames.push(...dec.decode(buffered.get(expected)));
+          buffered.delete(expected);
+          deliveredCells++; expected = (expected + 1) >>> 0;
+        }
+        return frames;
+      }
+      if (ahead > 0x7fffffff) { // behind expected: already delivered
+        duplicatesDropped++;
+        return [];
+      }
+      if (buffered.has(seq)) {
+        const prev = buffered.get(seq);
+        if (prev.length === cell.length && prev.every((b, i) => b === cell[i])) {
+          duplicatesDropped++;
+          return [];
+        }
+        throw bad(`conflicting duplicate seq ${seq}`);
+      }
+      if (ahead > maxBufferedCells || buffered.size >= maxBufferedCells) {
+        throw bad(`cell seq ${seq} beyond reorder window (expected ${expected}, window ${maxBufferedCells})`);
+      }
+      buffered.set(seq, Uint8Array.from(cell));
+      maxBuffered = Math.max(maxBuffered, buffered.size);
+      return [];
+    },
+    stats() { return { expectedSeq: expected, bufferedCells: buffered.size,
+      maxBuffered, duplicatesDropped, deliveredCells }; },
+  });
+}
+
+// Deterministic reorder measurement against the pre-registered gate:
+// 256 KiB payload, cells reversed in blocks of 16 (max displacement
+// 15 < window 64), every 7th cell duplicated exactly.
+export function runReorderExperiment({ seed = 4242 } = {}) {
+  const r = rng(seed ^ 0x5eed);
+  const frames = [0, 1, 2, 3].map(() =>
+    Uint8Array.from({ length: 64 * 1024 }, () => Math.floor(r() * 256)));
+  const off = createReorderReceiver({ enabled: false });
+  const passthroughExact = off.receive(frames[0])[0] === frames[0];
+  const enc = createCellCodec({ enabled: true, seed });
+  const cells = [...enc.encode(frames), ...enc.flush()];
+  const wire = [];
+  for (let i = 0; i < cells.length; i += 16) wire.push(...cells.slice(i, i + 16).reverse());
+  let duplicatesSent = 0;
+  const withDups = [];
+  wire.forEach((c, i) => { withDups.push(c); if (i % 7 === 0) { withDups.push(c); duplicatesSent++; } });
+  const rx = createReorderReceiver({ enabled: true, seed });
+  const out = [];
+  for (const c of withDups) out.push(...rx.receive(c));
+  const roundTripExact = out.length === frames.length && out.every((f, j) =>
+    f.length === frames[j].length && f.every((b, k) => b === frames[j][k]));
+  const st = rx.stats();
+  // Beyond-window and conflicting-duplicate rejects, state unchanged.
+  const rx2 = createReorderReceiver({ enabled: true, seed, maxBufferedCells: 4 });
+  let rejects = 0;
+  try { rx2.receive(cells[10]); } catch { rejects++; }
+  rx2.receive(cells[2]);
+  const conflict = Uint8Array.from(cells[2]); conflict[100] ^= 1;
+  // Re-seal CRC so only the conflict (not corruption) triggers.
+  conflict[14] = 0; conflict[15] = 0;
+  const crc = crc16(conflict); conflict[14] = crc >> 8; conflict[15] = crc & 0xff;
+  try { rx2.receive(conflict); } catch { rejects++; }
+  const gate = {
+    disabledPassthroughExact: passthroughExact,
+    shuffledRoundTripExact: roundTripExact,
+    duplicatesDroppedExact: st.duplicatesDropped === duplicatesSent,
+    allCellsDeliveredOnce: st.deliveredCells === cells.length && st.bufferedCells === 0,
+    windowBounded: st.maxBuffered <= REORDER.maxBufferedCells,
+    rejectsFailClosed: rejects === 2 && rx2.stats().bufferedCells === 1,
+  };
+  gate.pass = Object.values(gate).every(Boolean);
+  return { cells: cells.length, duplicatesSent, ...st, rejects, gate };
+}

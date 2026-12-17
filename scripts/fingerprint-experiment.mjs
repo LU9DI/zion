@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Synthetic, loopback-only fingerprinting experiment. No network, no
 // secrets, deterministic seeds. See docs/traffic-fingerprinting.md.
-import { runExperiment, runScopedExperiment, runEpochExperiment, runWiringExperiment, runEpochWiringExperiment, runCellCodecExperiment, runEpochCellPipelineExperiment, GATE } from '../src/traffic-shaping-experiment.js';
+import { runExperiment, runScopedExperiment, runEpochExperiment, runWiringExperiment, runEpochWiringExperiment, runCellCodecExperiment, runEpochCellPipelineExperiment, runReorderExperiment, GATE } from '../src/traffic-shaping-experiment.js';
 
 const r = runExperiment();
 const pct = x => `${(x * 100).toFixed(1)}%`;
@@ -34,3 +34,6 @@ console.log(`cell codec gate: ${JSON.stringify(cc.gate)}`);
 const pp = runEpochCellPipelineExperiment();
 console.log(`epoch+codec pipeline: wire avg ${pp.chat.wireBytesAvg} B (reduction ${pct(pp.wireReduction)}), round-trip chat/control ${pp.chat.roundTripRate}/${pp.control.roundTripRate}, cover ratio chat ${pct(pp.chat.coverRatio)} control ${pct(pp.control.coverRatio)}, latency p95 chat ${Math.round(pp.chat.latencyP95Ms)}ms control ${Math.round(pp.control.latencyP95Ms)}ms`);
 console.log(`epoch+codec pipeline gate: ${JSON.stringify(pp.gate)}`);
+
+const ro = runReorderExperiment();
+console.log(`reorder receiver: cells ${ro.cells}, duplicates dropped ${ro.duplicatesDropped}/${ro.duplicatesSent}, max buffered ${ro.maxBuffered}, gate ${JSON.stringify(ro.gate)}`);
