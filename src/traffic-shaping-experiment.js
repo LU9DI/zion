@@ -1052,8 +1052,8 @@ export function createReorderReceiver({ enabled = false, seed = 1,
       return [];
     },
     // Gap report for retransmission: seqs in [expected, highest
-    // buffered] not yet received. Empty when nothing is buffered
-    // (tail loss is undetectable here and needs a timer/epoch end).
+    // buffered] not yet received. Empty when nothing is buffered:
+    // tail loss is invisible here, see nackThrough().
     nack() {
       if (!enabled || buffered.size === 0) return { fromSeq: expected, missing: [] };
       let highest = 0;
@@ -1066,6 +1066,35 @@ export function createReorderReceiver({ enabled = false, seed = 1,
         if (!buffered.has(seq)) missing.push(seq);
       }
       return { fromSeq: expected, missing };
+    },
+    // Epoch-end gap report: the sender announces the last data seq
+    // of an epoch (e.g. at flush), making tail loss detectable —
+    // seqs in [expected, endSeq] not received, including a lost
+    // final cell with nothing buffered past it. Missing is capped
+    // at the sender nack cap (64) per round with complete=false, so
+    // a long tail recovers over repeated rounds and scan cost stays
+    // bounded (buffered <= window) even for a forged far-future
+    // endSeq; the sender then fails that nack closed if the seqs
+    // were never retained. An endSeq already delivered past is an
+    // idempotent duplicate announcement: missing [], complete true.
+    // Malformed endSeq throws, state unchanged.
+    nackThrough(endSeq) {
+      if (!enabled) return { fromSeq: expected, throughSeq: endSeq, missing: [], complete: true };
+      if (!Number.isInteger(endSeq) || endSeq < 0 || endSeq > 0xffffffff) {
+        throw new Error('reorder receiver: malformed epoch end seq, refusing partial delivery');
+      }
+      const span = (endSeq - expected) >>> 0;
+      if (span > 0x7fffffff) { // already delivered past this epoch end
+        return { fromSeq: expected, throughSeq: endSeq, missing: [], complete: true };
+      }
+      const missing = [];
+      let ahead = 0;
+      for (; ahead <= span && missing.length < REORDER.maxBufferedCells; ahead++) {
+        const seq = (expected + ahead) >>> 0;
+        if (!buffered.has(seq)) missing.push(seq);
+      }
+      return { fromSeq: expected, throughSeq: endSeq, missing,
+        complete: ahead > span };
     },
     stats() { return { expectedSeq: expected, bufferedCells: buffered.size,
       maxBuffered, duplicatesDropped, deliveredCells }; },
