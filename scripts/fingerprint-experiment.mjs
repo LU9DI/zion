@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Synthetic, loopback-only fingerprinting experiment. No network, no
 // secrets, deterministic seeds. See docs/traffic-fingerprinting.md.
-import { runExperiment, runScopedExperiment, runEpochExperiment, runWiringExperiment, runEpochWiringExperiment, GATE } from '../src/traffic-shaping-experiment.js';
+import { runExperiment, runScopedExperiment, runEpochExperiment, runWiringExperiment, runEpochWiringExperiment, runCellCodecExperiment, GATE } from '../src/traffic-shaping-experiment.js';
 
 const r = runExperiment();
 const pct = x => `${(x * 100).toFixed(1)}%`;
@@ -26,3 +26,7 @@ console.log(`wiring gate: ${JSON.stringify(wi.gate)}`);
 const ew = runEpochWiringExperiment();
 console.log(`epoch wiring adapter: wire avg ${ew.chat.wireBytesAvg} B (reduction ${pct(ew.wireReduction)}), passthrough ${ew.chat.passthroughRate}/${ew.control.passthroughRate}, delivered ${ew.chat.deliveredRate}/${ew.control.deliveredRate}, latency p95 chat ${Math.round(ew.chat.latencyP95Ms)}ms control ${Math.round(ew.control.latencyP95Ms)}ms`);
 console.log(`epoch wiring gate: ${JSON.stringify(ew.gate)}`);
+
+const cc = runCellCodecExperiment();
+console.log(`cell codec: round-trip ${cc.roundTrip}/${cc.sizes.length} sizes, bulk overhead ${pct(cc.bulkOverhead)} (gate <=1% at >=1MiB), 64KiB overhead ${pct(cc.overheadBySize[65536])} (reported), flips rejected ${cc.rejected}/${cc.flips}`);
+console.log(`cell codec gate: ${JSON.stringify(cc.gate)}`);

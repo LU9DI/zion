@@ -208,3 +208,50 @@ test('epoch wiring: fail-closed atomic, bulk out of scope, never unshaped fallba
   assert.equal(off.enqueue(frame)[0], frame);
   assert.deepEqual(off.advance(60_000), { cells: [], delivered: [], wireBytes: 0 });
 });
+
+import { CODEC, createCellCodec, runCellCodecExperiment } from '../src/traffic-shaping-experiment.js';
+
+test('cell codec: gate (passthrough, round-trip, wire exact, bulk overhead, corruption)', () => {
+  const r = runCellCodecExperiment();
+  assert.equal(r.gate.pass, true, JSON.stringify(r));
+  assert.equal(r.roundTrip, r.sizes.length);
+  assert.ok(r.bulkOverhead <= CODEC.bulkMaxOverhead);
+  assert.equal(r.rejected, r.flips);
+});
+
+test('cell codec: partial cell buffered, cover yields nothing, split frames reassemble', () => {
+  const enc = createCellCodec({ enabled: true, seed: 3 });
+  const dec = createCellCodec({ enabled: true, seed: 3 });
+  assert.deepEqual(enc.encode([new Uint8Array([1, 2, 3])]), []); // no full cell yet
+  assert.equal(enc.pendingBytes(), 7);
+  const cells = [...enc.encode([new Uint8Array(5000).fill(9)]), ...enc.flush()];
+  assert.ok(cells.every(c => c.length === 4096));
+  assert.deepEqual(dec.decode(enc.encodeCover()), []);
+  const out = cells.flatMap(c => dec.decode(c));
+  assert.equal(out.length, 2);
+  assert.deepEqual([...out[0]], [1, 2, 3]);
+  assert.equal(out[1].length, 5000);
+  assert.equal(dec.stats().coverCells, 1);
+});
+
+test('cell codec: fail-closed atomic, never partial delivery', () => {
+  const enc = createCellCodec({ enabled: true, seed: 5 });
+  const dec = createCellCodec({ enabled: true, seed: 5 });
+  const [c0, c1] = [...enc.encode([new Uint8Array(6000).fill(7)]), ...enc.flush()];
+  assert.throws(() => dec.decode(c0.subarray(0, 4095)), /exactly 4096/);
+  const flipped = Uint8Array.from(c0); flipped[100] ^= 1;
+  assert.throws(() => dec.decode(flipped), /CRC/);
+  assert.deepEqual(dec.decode(c0), []); // incomplete frame: nothing delivered
+  assert.throws(() => dec.decode(c0), /expected 1/); // duplicate seq
+  const before = dec.stats();
+  assert.throws(() => dec.decode(flipped), /CRC/);
+  assert.deepEqual(dec.stats(), before); // state unchanged after reject
+  assert.equal(dec.decode(c1)[0].length, 6000);
+  assert.throws(() => enc.encode([new Uint8Array(0)]), /non-empty/);
+  assert.throws(() => enc.encode(['x']), /non-empty/);
+  assert.throws(() => createCellCodec({ enabled: false }).encodeCover(), /cover requires/);
+  const off = createCellCodec({ enabled: false });
+  const frames = [new Uint8Array([4])];
+  assert.equal(off.encode(frames), frames);
+  assert.equal(off.decode(frames[0])[0], frames[0]);
+});
