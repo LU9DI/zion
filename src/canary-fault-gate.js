@@ -12,8 +12,21 @@
 // CA, no public bind, no default change; unwired experiment only.
 // Honest limit: emulation does not prove WAN/NAT/expiry behaviour and
 // does not replace the external 72h canary (Lucas-only decisions).
+//
+// Opt-in nackThrough wiring (flag nackThroughRecovery, default off):
+// with the flag off the loss fault and every metric are exactly as
+// before (first data cell withheld, direct emulated retransmission).
+// With it on, the loss fault withholds the epoch's tail data cells
+// instead -- plain nack() is blind to that (#223) -- the sender side
+// retains emitted data cells (createRetransmitSender), and recovery
+// runs only through receiver nackThrough(epochEndSeq) rounds into
+// sender handleNack(), byte-exact within the epoch. No wire/default
+// change either way; the epoch-end announcement is harness-local
+// (transport/auth of a real announcement stays out of slice, and a
+// forged endSeq probe must fail closed at the sender).
 import {
-  SHAPING, createEpochCellPipeline, createReorderReceiver, rng,
+  RETRANSMIT, SHAPING, createEpochCellPipeline, createReorderReceiver,
+  createRetransmitSender, rng,
 } from './traffic-shaping-experiment.js';
 
 export const CANARY_FAULT_THRESHOLDS = Object.freeze({
@@ -63,6 +76,19 @@ export function evaluateCanaryFaultGate(metrics = {},
       metrics.maxBufferedCells <= t.maxBufferedCells,
     duplicatesDroppedExact: isCount(metrics.duplicatesSent) &&
       metrics.duplicatesDropped === metrics.duplicatesSent,
+    // Only binds when the opt-in flag was on; a flagged run with
+    // missing tail-loss metrics fails closed, never passes by omission.
+    tailLossRecovery: metrics.nackThroughRecovery !== true ||
+      (isCount(metrics.tailLossFaults) && metrics.tailLossFaults > 0 &&
+        metrics.tailLossRecoveredEpochs === metrics.tailLossFaults &&
+        metrics.nackBlindTailLoss === metrics.tailLossFaults &&
+        isCount(metrics.nackThroughRounds) &&
+        metrics.nackThroughRounds >= metrics.tailLossFaults &&
+        isCount(metrics.tailCellsWithheld) &&
+        metrics.tailCellsWithheld >= metrics.tailLossFaults &&
+        isCount(metrics.retransmittedCells) &&
+        metrics.retransmittedCells >= metrics.tailCellsWithheld &&
+        metrics.tailLossViolations === 0),
   };
   return Object.freeze({
     pass: Object.values(checks).every(Boolean),
@@ -79,6 +105,8 @@ export function evaluateCanaryFaultGate(metrics = {},
 }
 
 const isDataCell = c => (c.cell[3] & 1) === 0;
+const seqOf = cell =>
+  new DataView(cell.buffer, cell.byteOffset, cell.byteLength).getUint32(4);
 const exactPrefix = (got, want) => {
   let n = 0;
   while (n < got.length && n < want.length &&
@@ -90,8 +118,15 @@ const exactPrefix = (got, want) => {
 // One class soak. Fault schedule depends only on epoch/cell index, so
 // chat and control face identical observable fault counts; payload
 // sizes differ by class, wire must not.
-function runClassSoak(kind, { epochs, seed }) {
+function runClassSoak(kind, { epochs, seed, nackThroughRecovery }) {
   const tx = createEpochCellPipeline({ enabled: true, kind, seed });
+  // Sender retention exists only behind the opt-in flag; flag off
+  // retains nothing and keeps the original emulated retransmission.
+  const retransmit = nackThroughRecovery
+    ? [0, 1].map(() => createRetransmitSender({
+        enabled: true, maxRetainedCells: 256 }))
+    : null;
+  const lastDataSeq = [null, null];
   // Receiver seeds mirror the pipeline's per-direction codec seeds.
   const rx = [0, 1].map(dir => createReorderReceiver({
     enabled: true, seed: seed ^ (0x9e37 + dir) }));
@@ -102,6 +137,9 @@ function runClassSoak(kind, { epochs, seed }) {
     partialOrDuplicateDeliveries: 0, rejectableFaultsInjected: 0,
     rejectableFaultsRejected: 0, duplicatesSent: 0, lossFaults: 0,
     corruptFaults: 0, wireBytesPerEpoch: [],
+    tailLossFaults: 0, tailCellsWithheld: 0,
+    tailLossRecoveredEpochs: 0, nackBlindTailLoss: 0,
+    nackThroughRounds: 0, retransmittedCells: 0, tailLossViolations: 0,
   };
   for (let epoch = 0; epoch < epochs; epoch++) {
     // Send just after a burst boundary; advance one cycle so this
@@ -126,6 +164,10 @@ function runClassSoak(kind, { epochs, seed }) {
     for (const c of cells) {
       if (c.cell.length !== SHAPING.cellBytes ||
         c.cell[0] !== 0x5a || c.cell[1] !== 0x43) m.unshapedEmissions++;
+      if (retransmit && isDataCell(c)) {
+        retransmit[c.dir].record(c.cell);
+        lastDataSeq[c.dir] = Math.max(lastDataSeq[c.dir] ?? 0, seqOf(c.cell));
+      }
     }
     // Fault 1 (every 6th epoch): corrupt copy of a data cell must be
     // rejected with no delivery and no state change; the clean cell
@@ -138,12 +180,27 @@ function runClassSoak(kind, { epochs, seed }) {
         try { rx[0].receive(bad); } catch { m.rejectableFaultsRejected++; }
       }
     }
-    // Fault 2 (every 8th epoch): withhold dir-0's first data cell
-    // (loss). Later cells buffer; no dir-0 frame of this epoch may
-    // deliver past the gap. Retransmission after the batch recovers.
+    // Fault 2 (every 8th epoch): withhold dir-0 data cell(s) (loss).
+    // Flag off: the first data cell; later cells buffer and no dir-0
+    // frame of this epoch may deliver past the gap. Flag on: the
+    // epoch's tail data cells (up to 2), so nothing is buffered past
+    // the gap and plain nack() is blind -- recovery below must go
+    // through nackThrough(epochEndSeq) or not happen at all.
     let withheld = null;
+    let tailWithheld = [];
+    let tailEndSeq = null;
     let batch = cells;
-    if (epoch % 8 === 5) {
+    if (epoch % 8 === 5 && nackThroughRecovery) {
+      const data0 = cells.filter(c => c.dir === 0 && isDataCell(c));
+      tailWithheld = data0.slice(-2);
+      if (tailWithheld.length > 0) {
+        tailEndSeq = Math.max(...tailWithheld.map(c => seqOf(c.cell)));
+        batch = cells.filter(c => !tailWithheld.includes(c));
+        m.lossFaults++;
+        m.tailLossFaults++;
+        m.tailCellsWithheld += tailWithheld.length;
+      }
+    } else if (epoch % 8 === 5) {
       const idx = cells.findIndex(c => c.dir === 0 && isDataCell(c));
       if (idx >= 0) {
         withheld = cells[idx];
@@ -181,11 +238,58 @@ function runClassSoak(kind, { epochs, seed }) {
       }
       got[0].push(...rx[0].receive(withheld.cell)); // retransmission
     }
+    if (tailWithheld.length > 0) {
+      // Stall + blindness checks: delivery stopped at the tail gap
+      // and plain nack() cannot see it (nothing buffered past it).
+      if (exactPrefix(got[0], want[0]) >= want[0].length) {
+        m.partialOrDuplicateDeliveries++;
+      }
+      if (rx[0].nack().missing.length === 0) m.nackBlindTailLoss++;
+      else m.tailLossViolations++;
+      // Epoch-end announcement drives bounded recovery rounds; the
+      // withheld cells themselves are never handed back directly.
+      let rounds = 0;
+      while (rounds < 8) {
+        const nack = rx[0].nackThrough(tailEndSeq);
+        if (nack.missing.length === 0) break;
+        const resent = retransmit[0].handleNack(nack);
+        rounds++;
+        m.nackThroughRounds++;
+        m.retransmittedCells += resent.length;
+        for (const cell of resent) got[0].push(...rx[0].receive(cell));
+      }
+      const done = rx[0].nackThrough(tailEndSeq);
+      // Duplicate epoch-end after completion must be idempotent.
+      const dup = rx[0].nackThrough(tailEndSeq);
+      if (done.missing.length === 0 && done.complete &&
+          dup.missing.length === 0 && dup.complete) {
+        m.tailLossRecoveredEpochs++;
+      } else {
+        m.tailLossViolations++;
+      }
+    }
     const exact = [0, 1].map(dir => exactPrefix(got[dir], want[dir]));
     m.partialOrDuplicateDeliveries +=
       (got[0].length - exact[0]) + (got[1].length - exact[1]);
     if (exact[0] === want[0].length && exact[1] === want[1].length) {
       m.epochsOk++;
+    }
+  }
+  if (retransmit) {
+    // Fail-closed probes on the recovered receiver: a forged far
+    // epoch end caps at the nack bound and the sender refuses seqs
+    // it never retained; a malformed endSeq throws. State unchanged.
+    const before = rx[0].stats();
+    const forged = rx[0].nackThrough((lastDataSeq[0] + 100_000) >>> 0);
+    if (forged.missing.length !== RETRANSMIT.maxNackCells ||
+        forged.complete) m.tailLossViolations++;
+    m.rejectableFaultsInjected += 2;
+    try { retransmit[0].handleNack(forged); } catch {
+      m.rejectableFaultsRejected++;
+    }
+    try { rx[0].nackThrough(-1); } catch { m.rejectableFaultsRejected++; }
+    if (JSON.stringify(rx[0].stats()) !== JSON.stringify(before)) {
+      m.tailLossViolations++;
     }
   }
   m.framesDeliveredExact =
@@ -223,10 +327,15 @@ function probeSenderFaults() {
       before.bytes === after.bytes };
 }
 
-export function runCanaryFaultExperiment({ epochs = 72, seed = 20261217 } = {}) {
+export function runCanaryFaultExperiment({ epochs = 72, seed = 20261217,
+  nackThroughRecovery = false } = {}) {
+  if (typeof nackThroughRecovery !== 'boolean') {
+    throw new Error('canary fault gate: nackThroughRecovery must be ' +
+      'boolean, refusing ambiguous flag');
+  }
   const perClass = {
-    chat: runClassSoak('chat', { epochs, seed }),
-    control: runClassSoak('control', { epochs, seed }),
+    chat: runClassSoak('chat', { epochs, seed, nackThroughRecovery }),
+    control: runClassSoak('control', { epochs, seed, nackThroughRecovery }),
   };
   const sender = probeSenderFaults();
   const sum = key => perClass.chat[key] + perClass.control[key];
@@ -245,6 +354,14 @@ export function runCanaryFaultExperiment({ epochs = 72, seed = 20261217 } = {}) 
     duplicatesDropped: sum('duplicatesDropped'),
     maxBufferedCells: Math.max(perClass.chat.maxBufferedCells,
       perClass.control.maxBufferedCells),
+    nackThroughRecovery,
+    tailLossFaults: sum('tailLossFaults'),
+    tailCellsWithheld: sum('tailCellsWithheld'),
+    tailLossRecoveredEpochs: sum('tailLossRecoveredEpochs'),
+    nackBlindTailLoss: sum('nackBlindTailLoss'),
+    nackThroughRounds: sum('nackThroughRounds'),
+    retransmittedCells: sum('retransmittedCells'),
+    tailLossViolations: sum('tailLossViolations'),
     wireInvariantAcrossClasses:
       perClass.chat.wireBytesPerEpoch.length === epochs &&
       perClass.chat.wireBytesPerEpoch.every((w, i) =>
