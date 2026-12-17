@@ -118,6 +118,30 @@ per class) and pinned in tests; the #206/#207/#208 gates are unchanged.
 Production wiring or any default still needs a routine/GPT decision. Canary
 blockers unchanged and Lucas-only: hosts/cost/CA/genesis/TTL.
 
-Bisect note: validate failed on this branch while audit/CodeQL/relay
-stayed green; this docs-only commit re-triggers validate to separate
-infra flake from code failure (Lucas re-authorized the bisect).
+
+## Opt-in fail-closed epoch-cover adapter (stateful, clock-driven)
+
+The epoch result above is a trace harness; `createEpochShaper` is the
+stateful surface a transport could drive with a clock, without wiring
+it into relay/transport or changing any default. Disabled is exact
+passthrough. Enabled is chat/control only (bulk stays padding-only via
+the scoped adapter): payload queues and fixed cells are emitted only
+inside scheduled bursts on `advance(nowMs)` -- cover is emitted even
+with an empty queue, so wire cost follows session length, never
+payload. Invalid frame, bulk/unknown class, invalid clock, or
+over-cap queue throws atomically with no unshaped fallback. A frame
+arriving after its burst was emitted, or spilling past a burst's
+per-direction capacity, rides the next burst with room: latency
+grows, wire does not. Delivery is reported per frame with latency to
+burst end; stepwise and single-jump `advance` emit identical wire.
+
+Measured through the adapter (`runEpochWiringExperiment`, 100 held-out
+long traces per class, advance past session end + one cycle to flush
+spill): wire 4,997,120 B/session (61 bursts; the harness's 60-burst
+4,915,200 B plus one flush burst), reduction 89.8% vs always-on
+(gate >=85%), latency p50 ~6.0 s / p95 ~10.5 s / max ~11.0 s for both
+classes (gate p95 <=11 s), passthrough and delivery both 100%.
+Honest cost unchanged: ~6 s median added latency fits
+delay-tolerant control/metadata first, not interactive chat.
+Production wiring or any default still needs a routine/GPT decision.
+Canary blockers unchanged and Lucas-only: hosts/cost/CA/genesis/TTL.

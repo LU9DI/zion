@@ -144,3 +144,67 @@ test('wiring: fail-closed atomic, never unshaped fallback', () => {
   assert.equal(off.enqueue(frame)[0], frame);
   assert.deepEqual(off.flush(), { cells: [], wireBytes: 0, payloadBytes: 0, overhead: 0 });
 });
+
+import { createEpochShaper, runEpochWiringExperiment } from '../src/traffic-shaping-experiment.js';
+
+// Epoch wiring gate: stateful adapter driven by a clock must meet the
+// epoch gate (wire reduction >=85% vs always-on, p95 latency <= cycle
+// + burst) with exact disabled passthrough and complete delivery.
+// Adapter is not wired into relay/transport; no default changes.
+test('epoch wiring: gate through stateful adapter, passthrough exact, all delivered', () => {
+  const r = runEpochWiringExperiment();
+  assert.equal(r.gate.pass, true, JSON.stringify(r.gate));
+  assert.ok(r.wireReduction >= EPOCH.minWireReduction, `reduction ${r.wireReduction}`);
+  for (const kind of ['chat', 'control']) {
+    assert.equal(r[kind].passthroughRate, 1);
+    assert.equal(r[kind].deliveredRate, 1);
+    assert.ok(r[kind].latencyP95Ms <= EPOCH.maxP95LatencyMs, `${kind} p95 ${r[kind].latencyP95Ms}`);
+  }
+});
+
+test('epoch wiring: cells only inside bursts, cover on empty queue, spill and late frames', () => {
+  const on = createEpochShaper({ enabled: true, kind: 'chat', seed: 7 });
+  // Empty queue still emits cover for due bursts (wire ~ session length).
+  const first = on.advance(on.phaseMs);
+  assert.equal(first.cells.length, EPOCH.burstSlots * 2);
+  assert.ok(first.cells.every(f => f.bytes === SHAPING.cellBytes));
+  assert.equal(first.delivered.length, 0);
+  // No burst due yet: nothing emitted, clock going backwards is a no-op.
+  assert.deepEqual(on.advance(on.phaseMs), { cells: [], delivered: [], wireBytes: 0 });
+  // Late frame (its burst already emitted) rides the next burst.
+  on.enqueue({ tMs: 0, dir: 0, bytes: 100 });
+  const second = on.advance(on.phaseMs + EPOCH.cycleMs);
+  assert.equal(second.delivered.length, 1);
+  assert.ok(second.delivered[0].latencyMs > EPOCH.cycleMs);
+  // Spill: fill one burst direction, next frame waits a full cycle.
+  const cap = EPOCH.burstSlots * (SHAPING.cellBytes - SHAPING.headerBytes);
+  const sp = createEpochShaper({ enabled: true, kind: 'control', seed: 7 });
+  sp.enqueue({ tMs: 0, dir: 0, bytes: cap });
+  sp.enqueue({ tMs: 0, dir: 0, bytes: 1 });
+  const b0 = sp.advance(sp.phaseMs);
+  assert.equal(b0.delivered.length, 1);
+  const b1 = sp.advance(sp.phaseMs + EPOCH.cycleMs);
+  assert.equal(b1.delivered.length, 1);
+  assert.ok(b1.delivered[0].latencyMs - b0.delivered[0].latencyMs >= EPOCH.cycleMs);
+  // Stepwise advance emits the same wire as one jump.
+  const a = createEpochShaper({ enabled: true, kind: 'chat', seed: 3 });
+  const b = createEpochShaper({ enabled: true, kind: 'chat', seed: 3 });
+  let wireA = 0;
+  for (let t = 0; t <= 60_000; t += 1000) wireA += a.advance(t).wireBytes;
+  assert.equal(wireA, b.advance(60_000).wireBytes);
+});
+
+test('epoch wiring: fail-closed atomic, bulk out of scope, never unshaped fallback', () => {
+  assert.throws(() => createEpochShaper({ enabled: true, kind: 'bulk' }), /out of scope/);
+  assert.throws(() => createEpochShaper({ enabled: true, kind: 'video' }), /out of scope/);
+  const on = createEpochShaper({ enabled: true, kind: 'chat', seed: 7, maxQueuedBytes: 150 });
+  on.enqueue({ tMs: 0, dir: 0, bytes: 100 });
+  assert.throws(() => on.enqueue({ tMs: 1, dir: 2, bytes: 10 }), /invalid frame/);
+  assert.throws(() => on.enqueue({ tMs: 1, dir: 0, bytes: 100 }), /cap is 150/);
+  assert.deepEqual(on.queued(), { frames: 1, bytes: 100 }); // rejects not queued
+  assert.throws(() => on.advance(Number.NaN), /invalid clock/);
+  const off = createEpochShaper({ enabled: false, kind: 'chat' });
+  const frame = { tMs: 0, dir: 1, bytes: 42 };
+  assert.equal(off.enqueue(frame)[0], frame);
+  assert.deepEqual(off.advance(60_000), { cells: [], delivered: [], wireBytes: 0 });
+});

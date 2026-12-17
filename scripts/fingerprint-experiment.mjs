@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Synthetic, loopback-only fingerprinting experiment. No network, no
 // secrets, deterministic seeds. See docs/traffic-fingerprinting.md.
-import { runExperiment, runScopedExperiment, runEpochExperiment, runWiringExperiment, GATE } from '../src/traffic-shaping-experiment.js';
+import { runExperiment, runScopedExperiment, runEpochExperiment, runWiringExperiment, runEpochWiringExperiment, GATE } from '../src/traffic-shaping-experiment.js';
 
 const r = runExperiment();
 const pct = x => `${(x * 100).toFixed(1)}%`;
@@ -22,3 +22,7 @@ console.log(`epoch gate: ${JSON.stringify(ep.gate)}`);
 const wi = runWiringExperiment();
 console.log(`wiring adapter: passthrough chat/control/bulk ${wi.chat.passthroughRate}/${wi.control.passthroughRate}/${wi.bulk.passthroughRate}, small wire avg ${wi.chat.wireBytesAvg} B, bulk overhead ${pct(wi.bulk.overhead)} (gate <=${pct(GATE.bulkMaxOverhead)})`);
 console.log(`wiring gate: ${JSON.stringify(wi.gate)}`);
+
+const ew = runEpochWiringExperiment();
+console.log(`epoch wiring adapter: wire avg ${ew.chat.wireBytesAvg} B (reduction ${pct(ew.wireReduction)}), passthrough ${ew.chat.passthroughRate}/${ew.control.passthroughRate}, delivered ${ew.chat.deliveredRate}/${ew.control.deliveredRate}, latency p95 chat ${Math.round(ew.chat.latencyP95Ms)}ms control ${Math.round(ew.control.latencyP95Ms)}ms`);
+console.log(`epoch wiring gate: ${JSON.stringify(ew.gate)}`);
