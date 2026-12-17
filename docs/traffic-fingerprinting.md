@@ -70,3 +70,33 @@ edge. Limitation unchanged: synthetic fixed windows do not model real
 session duration, so production cover cost scales with session length
 and shaping stays opt-in and unwired pending a routine/GPT decision.
 Canary blockers unchanged and Lucas-only: hosts/cost/CA/genesis/TTL.
+
+## Duration-aware epoch cover (session-length follow-up)
+
+The scoped result's limitation was session duration: always-on cover
+for a 10-minute chat/control session costs 49,152,000 B on the wire
+(6000 slots x 2 directions x 4096 B), scaling linearly with length.
+Epoch cover instead emits cover only in scheduled bursts -- 10 slots
+(1 s) per 10 s cycle at a class-independent seeded phase (10% duty) --
+and queues real payload to the next burst, spilling forward if a
+burst's per-direction capacity (40,800 B) is exceeded, fail-closed
+past a 1 MiB queue cap. Bulk stays padding-only/identifiable as in
+the scoped result; this slice is chat/control only, opt-in, unwired.
+
+Gate stated before measuring: wire reduction >=85% vs always-on over
+600 s, chat and control recall each <=65% (same passive features,
+train 60/class, held-out 100/class, long bursty-chat vs 1 s-heartbeat
+control traces), p95 delivery latency <= cycle + burst (11 s).
+
+Measured (deterministic, `node scripts/fingerprint-experiment.mjs`):
+wire 4,915,200 B/session (-90.0% vs always-on), chat recall 48%,
+control recall 54% (chance 50%), latency p50 ~6.0 s / p95 ~10.5 s /
+max ~11.0 s. Sweep: 5 s cycle (20% duty) wire 9,830,400 B, p95
+~5.7 s; 20 s cycle (5% duty) wire 2,457,600 B (-95%), p95 ~20.0 s;
+20-slot burst at 10 s cycle doubles wire with no recall benefit.
+Recall stays <=65% across the sweep, so the tradeoff is purely
+wire vs latency, not confusion. Honest cost: ~6 s median added
+latency is unsuitable for interactive chat as-is; epoch cover fits
+delay-tolerant control/metadata first, and any production use still
+needs a routine/GPT decision. Canary blockers unchanged and
+Lucas-only: hosts/cost/CA/genesis/TTL.

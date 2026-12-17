@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Synthetic, loopback-only fingerprinting experiment. No network, no
 // secrets, deterministic seeds. See docs/traffic-fingerprinting.md.
-import { runExperiment, runScopedExperiment, GATE } from '../src/traffic-shaping-experiment.js';
+import { runExperiment, runScopedExperiment, runEpochExperiment, GATE } from '../src/traffic-shaping-experiment.js';
 
 const r = runExperiment();
 const pct = x => `${(x * 100).toFixed(1)}%`;
@@ -15,3 +15,7 @@ console.log(`scoped accuracy   ${pct(sc.testAccuracy)} per-class ${JSON.stringif
 console.log(`scoped overhead   bulk ${pct(sc.overhead.bulk)} (gate <=${pct(GATE.bulkMaxOverhead)}), chat ${pct(sc.overhead.chat)}, control ${pct(sc.overhead.control)}, small-class wire avg ${sc.wireBytesAvg.chat} B`);
 for (const s of sc.sweep) console.log(`scoped sweep slots=${s.smallSlots}: accuracy ${pct(s.testAccuracy)}, chat recall ${pct(s.chatRecall)}, control recall ${pct(s.controlRecall)}, small wire avg ${s.smallWireBytesAvg} B`);
 console.log(`scoped gate: ${JSON.stringify(sc.gate)}`);
+const ep = runEpochExperiment();
+console.log(`epoch cover 10min session: wire avg ${ep.wireBytesAvg} B vs always-on ${ep.alwaysOnWireBytes} B (reduction ${pct(ep.wireReduction)}), chat recall ${pct(ep.perClass.chat)}, control recall ${pct(ep.perClass.control)}, latency p50 ${Math.round(ep.latencyP50Ms)}ms p95 ${Math.round(ep.latencyP95Ms)}ms max ${Math.round(ep.latencyMaxMs)}ms`);
+for (const s of ep.sweep) console.log(`epoch sweep cycle=${s.cycleMs}ms burst=${s.burstSlots} duty=${pct(s.duty)}: wire ${s.wireBytesAvg} B, chat ${pct(s.perClass.chat)}, control ${pct(s.perClass.control)}, p95 ${Math.round(s.latencyP95Ms)}ms`);
+console.log(`epoch gate: ${JSON.stringify(ep.gate)}`);
