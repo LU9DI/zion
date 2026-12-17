@@ -30,3 +30,21 @@ byte-exact in order. Suite: traffic-shaping 23/23.
 Limits: no timer (announcement-driven only), no WAN/NAT/skew proven,
 does not replace the external 72h canary (Lucas gate:
 hosts/cost/CA/genesis/TTL).
+
+## Tail-loss fuzz (deterministic, seed 20261217)
+
+`runTailLossFuzzExperiment` (40 trials): random tail drop (>=1 final
+cell, 533 total) + interior loss (139), block reorder, duplicates
+(139) and retransmit loss (170); invariant checked after every
+receive — emitted frames are always an exact prefix of the originals
+(no partial/duplicate emission), each `nackThrough` list is exactly
+the first <=64 undelivered seqs with exact `complete`, and recovery
+is byte-exact in <=4 rounds (96 total). Forged endSeq caps at 64 and
+fails closed at the sender; evicted/malformed likewise, state
+unchanged. Gate pass, exact replay under the fixed seed.
+
+Bug found by the edge case, fixed: when the 64 cap landed exactly on
+the last missing seq with the remainder already buffered,
+`complete` was `false` despite a complete list (wasted round-trip).
+The completion scan stays bounded (only when the remaining span fits
+the window-bounded buffer). Regression test included.

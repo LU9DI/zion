@@ -408,3 +408,27 @@ test('retransmit: epoch-end nackThrough recovers tail loss nack() cannot see', a
   const off = createReorderReceiver({ enabled: false });
   assert.deepEqual(off.nackThrough(3).missing, []);
 });
+
+test('tail-loss fuzz: deterministic recovery, no partial/duplicate emission', async () => {
+  const { runTailLossFuzzExperiment } = await import('../src/traffic-shaping-experiment.js');
+  const a = runTailLossFuzzExperiment();
+  assert.equal(a.gate.pass, true, JSON.stringify(a));
+  assert.equal(a.recovered, a.trials);
+  assert.ok(a.tailDropped >= a.trials && a.retransmitDropped > 0);
+  assert.deepEqual(runTailLossFuzzExperiment(), a); // fixed seed: exact replay
+});
+
+test('nackThrough: complete when cap hits last missing seq, rest buffered', async () => {
+  const { createCellCodec, createReorderReceiver } =
+    await import('../src/traffic-shaping-experiment.js');
+  const enc = createCellCodec({ enabled: true, seed: 7 });
+  const cells = [...enc.encode([new Uint8Array(305000).map((_, i) => i % 251)]),
+    ...enc.flush()];
+  assert.equal(cells.length, 75);
+  const rx = createReorderReceiver({ enabled: true, seed: 7 });
+  cells.slice(0, 10).forEach(c => rx.receive(c));
+  rx.receive(cells[74]); // buffered past the 64-cell gap 10..73
+  const nack = rx.nackThrough(74);
+  assert.equal(nack.missing.length, 64);
+  assert.equal(nack.complete, true); // was false: wasted a round-trip
+});
