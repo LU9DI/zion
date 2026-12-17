@@ -117,3 +117,7 @@ leak through. Measured by `runWiringExperiment` (100 held-out traces
 per class) and pinned in tests; the #206/#207/#208 gates are unchanged.
 Production wiring or any default still needs a routine/GPT decision. Canary
 blockers unchanged and Lucas-only: hosts/cost/CA/genesis/TTL.
+
+Bisect note: validate failed on this branch while audit/CodeQL/relay
+stayed green; this docs-only commit re-triggers validate to separate
+infra flake from code failure (Lucas re-authorized the bisect).
