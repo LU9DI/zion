@@ -32,6 +32,7 @@
     "rig:bench": "node scripts/rig-bench.mjs",
     "rig:plan": "node scripts/rig-plan.mjs",
     "rig:node": "node scripts/rig-node.mjs",
+    "canary:fault-gate": "node scripts/canary-fault-gate.mjs",
     "fingerprint:experiment": "node scripts/fingerprint-experiment.mjs"
   },
   "devDependencies": {
