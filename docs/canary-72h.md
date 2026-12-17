@@ -109,3 +109,39 @@ public mode a default.
 Still only Lucas: CA/root-key custody, the 3 hosts/providers/
 regions and budget cap, genesis/governance, announcement-TTL
 policy, and whether public mode ever becomes default.
+
+## Controlled-failure data-plane gate (local/emulated, 2026-12-17)
+
+The accelerated equivalent above drills the control plane; the
+shaping pipeline (`docs/traffic-fingerprinting.md`) proves
+fingerprint resistance fault-free. `src/canary-fault-gate.js`
+(`npm run canary:fault-gate`, gate pre-registered on issue #198
+before the code) closes the gap between them: 72 emulated epochs
+(1 simulated hour each, compressed clock) x chat/control through
+the opt-in epoch+codec pipeline into a per-direction reorder
+receiver, with deterministic faults injected **during** the soak —
+reorder (reverse blocks of 8 per direction), exact duplicates
+(cover duplicates plus one data-cell duplicate per direction per
+epoch), a corrupt data cell every 6th epoch (must reject, clean
+cell still delivers), loss of a data cell every 8th epoch (stream
+stalls fail-closed past the gap, retransmission recovers within
+the epoch), and sender-side non-monotonic clock / invalid frame /
+over-cap probes (atomic reject, queue unchanged).
+
+Measured 2026-12-17 (deterministic, local): epochs ok 144/144
+(chat+control), frames byte-exact in order 864/864, unshaped
+emissions 0 (every wire cell 4096 B), partial/duplicate
+deliveries 0, rejectable faults rejected 28/28, data duplicates
+dropped 279/279, max buffered 2 (window 64), wire bytes per epoch
+identical chat vs control under the same fault schedule
+(163,840 B/epoch) despite different payload sizes. Evaluator
+`evaluateCanaryFaultGate` is pure and fail-closed (missing metric
+= fail), same shape as `src/canary-criteria.js`.
+
+Honest limits: this is emulation of the shaped data plane, not
+the external canary — no WAN loss/latency distribution, NAT,
+certificate/manifest expiry, clock skew, or provider-correlated
+failure is proven, retransmission is emulated by re-feeding the
+withheld cell (no ARQ is wired into transport), and the pipeline
+remains opt-in/unwired with no crypto claim. Hosts/cost/CA/
+genesis/TTL for the real 72h run remain Lucas-only, unchanged.
