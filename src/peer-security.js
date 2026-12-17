@@ -116,12 +116,20 @@ export function verifyPeerMessage(message, { now = Date.now(), maxClockSkewMs = 
 /** Bounded replay cache. Expired entries are pruned on every acceptance. */
 export class ReplayGuard {
   constructor(options = {}) {
-    const known = ['ttlMs', 'maxEntries'];
+    const known = ['ttlMs', 'maxEntries', 'maxEntriesPerPeer'];
     if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) throw new TypeError('Unknown replay guard option');
-    const { ttlMs = 120_000, maxEntries = 100_000 } = options;
-    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 86_400_000 || !Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 1_000_000) throw new RangeError('Invalid replay guard limits');
-    this.ttlMs = ttlMs; this.maxEntries = maxEntries; this.seen = new Map(); this.expiryHeap = [];
+    const { ttlMs = 120_000, maxEntries = 100_000, maxEntriesPerPeer = null } = options;
+    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 86_400_000 || !Number.isSafeInteger(maxEntries) || maxEntries < 1 || maxEntries > 1_000_000 ||
+      (maxEntriesPerPeer !== null && (!Number.isSafeInteger(maxEntriesPerPeer) || maxEntriesPerPeer < 1 || maxEntriesPerPeer > maxEntries))) throw new RangeError('Invalid replay guard limits');
+    this.ttlMs = ttlMs; this.maxEntries = maxEntries; this.maxEntriesPerPeer = maxEntriesPerPeer;
+    this.seen = new Map(); this.expiryHeap = [];
+    // Opt-in (default null = legacy global cap only): a per-peer ceiling so one
+    // churning/flooding identity cannot fill the whole cache and fail-close
+    // every other peer until entries expire. Counts exist only when enabled,
+    // are bounded by maxEntries, and are released as entries expire. Entries
+    // are never evicted early: eviction would reopen the replay window.
+    this.peerCounts = maxEntriesPerPeer === null ? null : new Map();
   }
   #pushExpiry(entry) {
     const heap = this.expiryHeap; heap.push(entry);
@@ -153,7 +161,13 @@ export class ReplayGuard {
   #prune(now) {
     while (this.expiryHeap.length && this.expiryHeap[0].expires <= now) {
       const { key, expires } = this.#popExpiry();
-      if (this.seen.get(key) === expires) this.seen.delete(key);
+      if (this.seen.get(key) === expires) {
+        this.seen.delete(key);
+        if (this.peerCounts) {
+          const peer = key.slice(0, 64); const left = (this.peerCounts.get(peer) ?? 1) - 1;
+          if (left > 0) this.peerCounts.set(peer, left); else this.peerCounts.delete(peer);
+        }
+      }
     }
   }
   /**
@@ -180,8 +194,11 @@ export class ReplayGuard {
     if (!validReplayKeyParts(message)) return false;
     const key = `${message.nodeId}:${message.nonce}`;
     if (this.seen.has(key) || this.seen.size >= this.maxEntries) return false;
+    if (this.peerCounts && (this.peerCounts.get(message.nodeId) ?? 0) >= this.maxEntriesPerPeer) return false;
     const expires = now + this.ttlMs;
-    this.seen.set(key, expires); this.#pushExpiry({ key, expires }); return true;
+    this.seen.set(key, expires); this.#pushExpiry({ key, expires });
+    if (this.peerCounts) this.peerCounts.set(message.nodeId, (this.peerCounts.get(message.nodeId) ?? 0) + 1);
+    return true;
   }
   /**
    * Serializable snapshot of unexpired entries (B9), so a caller that owns
@@ -214,6 +231,13 @@ export class ReplayGuard {
         throw new TypeError('Invalid replay guard snapshot entry');
       }
       if (entry[1] > now) restored.set(entry[0], entry[1]);
+    }
+    if (this.peerCounts) {
+      for (const key of restored.keys()) {
+        const peer = key.slice(0, 64); const count = (this.peerCounts.get(peer) ?? 0) + 1;
+        if (count > this.maxEntriesPerPeer) { this.peerCounts.clear(); throw new TypeError('Invalid replay guard snapshot entry'); }
+        this.peerCounts.set(peer, count);
+      }
     }
     for (const [key, expires] of restored) { this.seen.set(key, expires); this.#pushExpiry({ key, expires }); }
     return restored.size;

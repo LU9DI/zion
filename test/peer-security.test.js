@@ -335,3 +335,37 @@ test('replay guard and rate limiter refuse extra presented option fields', () =>
   assert.ok(new ReplayGuard({ ttlMs: 1000 }));
   assert.ok(new PeerRateLimiter({ capacity: 5 }));
 });
+
+test('ReplayGuard opt-in per-peer cap stops one flooding peer denying others (churn/replay)', () => {
+  const msg = (peer, n) => ({ nodeId: peer.repeat(64), nonce: n.toString(16).padStart(32, '0') });
+  const guard = new ReplayGuard({ ttlMs: 1_000, maxEntries: 10, maxEntriesPerPeer: 3 });
+  // Flooding/churning identity fills only its own quota, never the cache.
+  for (let n = 0; n < 3; n++) assert.equal(guard.accept(msg('a', n), 0), true);
+  assert.equal(guard.accept(msg('a', 3), 0), false);
+  // Honest peers keep admission; replay of an accepted frame still rejected.
+  assert.equal(guard.accept(msg('b', 0), 0), true);
+  assert.equal(guard.accept(msg('b', 0), 0), false);
+  assert.equal(guard.has(msg('a', 0)), true);
+  // Quota is released only by expiry (no early eviction reopening replay).
+  assert.equal(guard.accept(msg('a', 4), 999), false);
+  assert.equal(guard.accept(msg('a', 4), 1_000), true);
+  // Default stays legacy: no per-peer cap unless opted in.
+  const legacy = new ReplayGuard({ ttlMs: 1_000, maxEntries: 10 });
+  for (let n = 0; n < 10; n++) assert.equal(legacy.accept(msg('a', n), 0), true);
+  assert.equal(legacy.accept(msg('b', 0), 0), false);
+  // Invalid opt-in values fail closed at construction.
+  for (const bad of [0, -1, 1.5, 11, '3']) {
+    assert.throws(() => new ReplayGuard({ maxEntries: 10, maxEntriesPerPeer: bad }), /Invalid replay guard limits/);
+  }
+  // Restore enforces the cap and rebuilds counts.
+  const source = new ReplayGuard({ ttlMs: 1_000, maxEntries: 10, maxEntriesPerPeer: 3 });
+  for (let n = 0; n < 3; n++) assert.equal(source.accept(msg('a', n), 0), true);
+  const snap = source.snapshot(0);
+  const restored = new ReplayGuard({ ttlMs: 1_000, maxEntries: 10, maxEntriesPerPeer: 3 });
+  assert.equal(restored.restore(snap, 0), snap.entries.length);
+  assert.equal(restored.accept(msg('a', 99), 0), false);
+  assert.equal(restored.accept(msg('b', 99), 0), true);
+  const overCap = { version: 1, entries: [0, 1, 2, 3].map(n => [`${'c'.repeat(64)}:${n.toString(16).padStart(32, '0')}`, 500]) };
+  assert.throws(() => new ReplayGuard({ ttlMs: 1_000, maxEntries: 10, maxEntriesPerPeer: 3 }).restore(overCap, 0),
+    /Invalid replay guard snapshot entry/);
+});
