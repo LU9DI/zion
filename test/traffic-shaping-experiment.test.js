@@ -255,3 +255,48 @@ test('cell codec: fail-closed atomic, never partial delivery', () => {
   assert.equal(off.encode(frames), frames);
   assert.equal(off.decode(frames[0])[0], frames[0]);
 });
+
+import { createEpochCellPipeline, runEpochCellPipelineExperiment } from '../src/traffic-shaping-experiment.js';
+
+test('epoch+codec pipeline: gate (passthrough, round-trip, wire, latency)', () => {
+  const r = runEpochCellPipelineExperiment();
+  assert.equal(r.gate.pass, true, JSON.stringify(r));
+  assert.equal(r.chat.roundTripRate, 1);
+  assert.equal(r.control.roundTripRate, 1);
+  assert.ok(r.wireReduction >= EPOCH.minWireReduction);
+});
+
+test('epoch+codec pipeline: empty queue burst is all cover, fixed wire', () => {
+  const tx = createEpochCellPipeline({ enabled: true, kind: 'chat', seed: 11 });
+  const rx = createEpochCellPipeline({ enabled: true, kind: 'chat', seed: 11 });
+  const adv = tx.advance(tx.phaseMs);
+  assert.equal(adv.cells.length, EPOCH.burstSlots * 2);
+  assert.equal(adv.wireBytes, EPOCH.burstSlots * 2 * SHAPING.cellBytes);
+  assert.ok(adv.cells.every(c => c.cell.length === 4096 && (c.cell[3] & 1) === 1));
+  assert.deepEqual(adv.cells.flatMap(c => rx.receive(c)), []);
+  // One small frame: same wire, exactly one data cell, byte-exact.
+  tx.send({ tMs: tx.phaseMs + 1, dir: 0, payload: new Uint8Array([9, 8, 7]) });
+  const adv2 = tx.advance(tx.phaseMs + EPOCH.cycleMs);
+  assert.equal(adv2.wireBytes, adv.wireBytes);
+  assert.equal(adv2.cells.filter(c => (c.cell[3] & 1) === 0).length, 1);
+  const out = adv2.cells.flatMap(c => rx.receive(c));
+  assert.deepEqual(out.map(f => [...f]), [[9, 8, 7]]);
+  assert.equal(adv2.delivered[0].frame.bytes, 3);
+});
+
+test('epoch+codec pipeline: fail-closed atomic, bulk out of scope', () => {
+  assert.throws(() => createEpochCellPipeline({ enabled: true, kind: 'bulk' }), /out of scope/);
+  const tx = createEpochCellPipeline({ enabled: true, kind: 'control', seed: 7, maxQueuedBytes: 200 });
+  tx.send({ tMs: 0, dir: 0, payload: new Uint8Array(100) });
+  assert.throws(() => tx.send({ tMs: 1, dir: 2, payload: new Uint8Array(1) }), /invalid frame/);
+  assert.throws(() => tx.send({ tMs: 1, dir: 0, payload: new Uint8Array(0) }), /invalid frame/);
+  assert.throws(() => tx.send({ tMs: -1, dir: 0, payload: new Uint8Array(1) }), /non-monotonic/);
+  assert.throws(() => tx.send({ tMs: 2, dir: 0, payload: new Uint8Array(150) }), /cap is 200/);
+  assert.deepEqual(tx.queued(), { frames: 1, bytes: 100 }); // rejects not queued
+  assert.throws(() => tx.advance(Number.NaN), /invalid clock/);
+  assert.throws(() => tx.receive({ dir: 2, cell: new Uint8Array(4096) }), /invalid dir/);
+  const off = createEpochCellPipeline({ enabled: false, kind: 'chat' });
+  const frame = { tMs: 0, dir: 1, payload: new Uint8Array([1]) };
+  assert.equal(off.send(frame)[0], frame);
+  assert.equal(off.receive({ dir: 0, cell: frame.payload })[0], frame.payload);
+});
