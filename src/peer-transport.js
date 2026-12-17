@@ -75,7 +75,12 @@ export class PeerTransport {
   constructor(options = {}) {
     const { identity, host = '127.0.0.1', port = 0, maxConnections = 64,
     maxFrameBytes = MAX_FRAME_BYTES, allowedTypes = DEFAULT_TYPES, trustedPeerIds = null,
-    onMessage = async () => {}, replayGuard = new ReplayGuard(),
+    onMessage = async () => {}, replayGuard = null,
+    // Per-peer replay cap (opt-in, default off = legacy global cap only):
+    // bounds unexpired replay entries per identity so one flooding peer
+    // cannot fill the cache and fail-close every other peer (see
+    // docs/replay-per-peer-cap.md). The public-network profile forces it.
+    replayMaxEntriesPerPeer = null,
     rateLimiter = new PeerRateLimiter({ capacity: 128, refillPerSecond: 100 }),
     // Tier 1: strict budget for peers that have not completed the handshake (keyed by nodeId).
     unauthenticatedRateLimiter = new PeerRateLimiter({ capacity: 16, refillPerSecond: 5 }),
@@ -95,7 +100,7 @@ export class PeerTransport {
     // this one subnet can fill maxConnections with stalled handshakes
     // and starve honest peers (eclipse/DoS). Public profile forces it.
     maxUnauthenticatedPerSubnet = null, transferScheduler = null,
-    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, allowEpochEnd = false, requireTlsIdentityBinding = false, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null, authorizePeer = null, revokedNodeIds = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'subnetRateLimiter', 'maxUnauthenticatedPerSubnet', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'allowEpochEnd', 'requireTlsIdentityBinding', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt', 'authorizePeer', 'revokedNodeIds'], 'peer transport');
+    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, allowEpochEnd = false, requireTlsIdentityBinding = false, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null, authorizePeer = null, revokedNodeIds = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'replayMaxEntriesPerPeer', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'subnetRateLimiter', 'maxUnauthenticatedPerSubnet', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'allowEpochEnd', 'requireTlsIdentityBinding', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt', 'authorizePeer', 'revokedNodeIds'], 'peer transport');
     if (!identity?.privateKey || typeof identity.nodeId !== 'string') throw new TypeError('A node identity is required');
     if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid bind address');
     if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 256) throw new RangeError('Invalid transport limits');
@@ -112,6 +117,20 @@ export class PeerTransport {
          maxUnauthenticatedPerSubnet > maxConnections)) {
       throw new RangeError('maxUnauthenticatedPerSubnet must be null or an integer in [1, maxConnections]');
     }
+    if (replayMaxEntriesPerPeer !== null &&
+        (!Number.isSafeInteger(replayMaxEntriesPerPeer) ||
+         replayMaxEntriesPerPeer < 1 || replayMaxEntriesPerPeer > 100_000)) {
+      throw new RangeError('replayMaxEntriesPerPeer must be null or an integer in [1, 100000]');
+    }
+    if (replayGuard !== null && replayMaxEntriesPerPeer !== null) {
+      // Ambiguous: silently ignoring either the injected guard or the cap
+      // would misstate the replay policy actually enforced.
+      throw new TypeError('replayGuard and replayMaxEntriesPerPeer are mutually exclusive');
+    }
+    if (replayGuard !== null && typeof replayGuard?.accept !== 'function') {
+      throw new TypeError('replayGuard must be null or a guard with accept()');
+    }
+    this.replayMaxEntriesPerPeer = replayMaxEntriesPerPeer;
     this.maxUnauthenticatedPerSubnet = maxUnauthenticatedPerSubnet;
     // Opt-in peer authorizer + tombstones (default off; docs/peer-transport-authorizer.md):
     // authorizePeer(nodeId) synchronous exact-true fail-closed; revokedNodeIds
@@ -232,7 +251,7 @@ export class PeerTransport {
     if (allowGossip) for (const type of GOSSIP_TYPES) this.allowedTypes.add(type);
     if (allowEpochEnd) for (const type of EPOCH_END_TYPES) this.allowedTypes.add(type);
     this.allowHaveWant = allowHaveWant; this.allowContentRevocation = allowContentRevocation; this.allowPeerDiscovery = allowPeerDiscovery; this.allowRelay = allowRelay; this.allowGossip = allowGossip; this.allowEpochEnd = allowEpochEnd; this.trustedPeerIds = trustedPeerIds === null ? null : new Set(trustedPeerIds); this.onMessage = onMessage;
-    this.replayGuard = replayGuard; this.rateLimiter = rateLimiter; this.unauthenticatedRateLimiter = unauthenticatedRateLimiter; this.socketRateLimiter = socketRateLimiter; this.globalRateLimiter = globalRateLimiter; this.subnetRateLimiter = subnetRateLimiter; this.transferScheduler = transferScheduler; this.now = now;
+    this.replayGuard = replayGuard ?? new ReplayGuard({ maxEntriesPerPeer: replayMaxEntriesPerPeer }); this.rateLimiter = rateLimiter; this.unauthenticatedRateLimiter = unauthenticatedRateLimiter; this.socketRateLimiter = socketRateLimiter; this.globalRateLimiter = globalRateLimiter; this.subnetRateLimiter = subnetRateLimiter; this.transferScheduler = transferScheduler; this.now = now;
     this.networkId = this.genesis ? calculateNetworkId(this.genesis) : null;
     this.connections = new Set(); this.inFlightMessages = new Set(); this.pendingConnections = 0; this.pendingOutboundSockets = new Set(); this.pendingOutboundSettlements = new Set(); this.serverSockets = new Set(); this.pendingInboundTlsSockets = new Set(); this.server = null; this.started = false; this.starting = false; this.closing = false; this.quarantined = false; this.closeOperations = 0; this.closeCompletion = null;
     this.removeQuarantineListener = this.networkMode === 'official' && typeof integrityGuard.addQuarantineListener === 'function'
