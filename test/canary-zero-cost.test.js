@@ -20,11 +20,14 @@ test('blocking gates fail closed', () => {
   const base = {costBrl:0, cardUsed:false, cloudAccountCreated:false, distinctAsns:3,
     corruptedBytes:0, fragmentsSent:10, fragmentsRecovered:10,
     dropOrIpChangeDrills:2, dropOrIpChangeRecovered:2, unauthenticatedAdmitted:0,
-    sessions:[{startMs:0,endMs:5*H}], claim:'below-72h'};
+    sessions:[{startMs:0,endMs:5*H}], claim:'below-72h', trafficBytes:26_000_000, trafficCapBytes:500_000_000, renderExistingWorkspace:true, newAccountCreated:false, hubSpokeDeclared:true};
   assert.equal(evaluateZeroCostCanary(base).pass, true);
   assert.equal(evaluateZeroCostCanary({...base, corruptedBytes:1}).pass, false);
   assert.equal(evaluateZeroCostCanary({...base, fragmentsRecovered:9}).pass, false);
   assert.equal(evaluateZeroCostCanary({...base, dropOrIpChangeRecovered:1}).pass, false);
   assert.equal(evaluateZeroCostCanary({...base, claim:'72h-continuous'}).pass, false);
   assert.equal(evaluateZeroCostCanary({...base, costBrl:1}).pass, false);
+  assert.equal(evaluateZeroCostCanary({...base, trafficBytes:500_000_001}).pass, false);
+  assert.equal(evaluateZeroCostCanary({...base, newAccountCreated:true}).pass, false);
+  assert.equal(evaluateZeroCostCanary({...base, hubSpokeDeclared:false}).pass, false);
 });

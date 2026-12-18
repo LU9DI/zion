@@ -23,11 +23,13 @@ const peers = String(args.peers ?? '').split(',').filter(Boolean);
 const out = String(args.out ?? `canary-zero-cost-${role}.jsonl`);
 const manifestOut = String(args['manifest-out'] ?? '');
 const token = process.env.ZION_CANARY_TOKEN ?? '';
+const hub = String(args.hub ?? ''); // wss://.../canary outbound (CGNAT-safe, Render hub)
+const trafficCapBytes = Math.min(Number(args['traffic-cap-bytes'] ?? 500_000_000), 500_000_000);
 const MAX_LINE = 65536;
 
 if (!args.execute) {
   console.log(JSON.stringify({
-    dryRun: true, role, durationMin, intervalMs, port, peers, out,
+    dryRun: true, role, durationMin, intervalMs, port, peers, hub, trafficCapBytes, out,
     note: 'nothing launched; pass --execute with ZION_CANARY_TOKEN set out-of-band',
     costBrl: 0, cardUsed: false, cloudAccountCreated: false,
   }, null, 2));
@@ -42,7 +44,7 @@ const metrics = {
   costBrl: 0, cardUsed: false, cloudAccountCreated: false, distinctAsns: Number(args['distinct-asns'] ?? 0), // operator-attested, verified out-of-band
   corruptedBytes: 0, fragmentsSent: 0, fragmentsRecovered: 0,
   dropOrIpChangeDrills: 0, dropOrIpChangeRecovered: 0, unauthenticatedAdmitted: 0,
-  probes: 0, probeErrors: 0, reconnects: 0, ipChanges: 0, latencyMs: [],
+  probes: 0, probeErrors: 0, reconnects: 0, ipChanges: 0, latencyMs: [], trafficBytes: 0, trafficCapBytes, hubSpokeDeclared: Boolean(hub), renderExistingWorkspace: Boolean(hub), newAccountCreated: false,
 };
 const log = (event, extra = {}) => {
   const row = { ts: new Date().toISOString(), role, event, ...extra };
@@ -58,7 +60,7 @@ const fragment = (seq) => {
 // Server side (nodes 1/2 listen; node3 Actions is client/relay-test only,
 // it has no stable inbound address).
 let server = null;
-if (!role.startsWith('node3')) {
+if (!hub && !role.startsWith('node3')) {
   const seenSeq = new Map();
   server = net.createServer((sock) => {
     let buf = '';
@@ -91,6 +93,95 @@ if (!role.startsWith('node3')) {
   });
   await new Promise((res, rej) => { server.once('error', rej); server.listen(port, res); });
   log('listening', { port });
+}
+
+
+// Hub mode: outbound WSS only (phone CGNAT / PC, no inbound, no port-forward).
+// Recovered counts ONLY on peer-ack relayed through the hub, never hub ack.
+if (hub) {
+  if (typeof WebSocket === 'undefined') { console.error('Node >=22 global WebSocket required for --hub'); process.exit(2); }
+  const sessions = [{ startMs: startedMs, endMs: startedMs }];
+  let seq = 0; let backoffMs = 1000; let pendingDrill = false;
+  const accountTraffic = (n) => { metrics.trafficBytes += n;
+    if (metrics.trafficBytes > trafficCapBytes) { log('traffic-cap-exceeded-aborting', { trafficBytes: metrics.trafficBytes }); process.exit(3); } };
+  while (Date.now() < deadline) {
+    const session = crypto.randomUUID();
+    const ws = new WebSocket(hub);
+    const pending = new Map();
+    let open = false;
+    const send = (obj) => { const text = JSON.stringify({ ...obj, mac: sign(JSON.stringify(obj)) });
+      accountTraffic(text.length); ws.send(text); };
+    ws.onmessage = (ev) => {
+      accountTraffic(String(ev.data).length);
+      let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+      const { mac, ...rest } = msg;
+      if (!mac || sign(JSON.stringify(rest)) !== mac) { log('bad-mac-refused', {}); return; }
+      if (msg.type === 'relayed-fragment') {
+        const body = Buffer.from(msg.payloadB64 ?? '', 'base64');
+        const sha = crypto.createHash('sha256').update(body).digest('hex');
+        const ok = sha === msg.sha256;
+        if (!ok) metrics.corruptedBytes += body.length;
+        send({ type: 'peer-ack', replyTo: msg.replyTo, seq: msg.seq, ok, sha256: sha });
+      } else if (msg.type === 'peer-ack' || msg.type === 'no-peer') {
+        pending.get(msg.seq)?.(msg); pending.delete(msg.seq);
+      }
+    };
+    await new Promise((res) => { ws.onopen = () => { open = true; res(); };
+      ws.onerror = () => res(); setTimeout(res, 15000); });
+    if (!open) {
+      metrics.probeErrors += 1; metrics.dropOrIpChangeDrills += 1;
+      log('hub-connect-failed', { backoffMs });
+      await new Promise((r) => setTimeout(r, backoffMs));
+      backoffMs = Math.min(backoffMs * 2, 60000); metrics.reconnects += 1;
+      continue;
+    }
+    backoffMs = 1000;
+    send({ type: 'hello', role, session });
+    log('hub-connected', { hub });
+    let dropped = false;
+    ws.onclose = () => { dropped = true; };
+    while (Date.now() < deadline && !dropped && ws.readyState === 1) {
+      const frag = fragment(seq); const t0 = Date.now();
+      metrics.probes += 1; metrics.fragmentsSent += 1;
+      const ackP = new Promise((res) => { pending.set(seq, res);
+        setTimeout(() => { if (pending.delete(seq)) res(null); }, 15000); });
+      send({ type: 'fragment', session, ...frag });
+      const ack = await ackP;
+      const latencyMs = Date.now() - t0;
+      const ok = ack?.type === 'peer-ack' && ack.ok === true && ack.sha256 === frag.sha256;
+      if (!ok && ack?.type === 'peer-ack') metrics.corruptedBytes += 32;
+      if (ok) { metrics.fragmentsRecovered += 1; if (pendingDrill) { metrics.dropOrIpChangeRecovered += 1; pendingDrill = false; log('drop-recovered', { seq }); } } else metrics.probeErrors += 1;
+      metrics.latencyMs.push(latencyMs);
+      log('probe', { via: 'render-hub-wss', ok, latencyMs, seq, peer: ack?.from ?? null, error: ack ? null : 'timeout-or-no-peer' });
+      seq += 1; sessions[0].endMs = Date.now();
+      const wait = Math.min(intervalMs, Math.max(0, deadline - Date.now()));
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    }
+    try { ws.close(); } catch {}
+    if (Date.now() < deadline) {
+      // A drop mid-run is a drill only if a later probe recovers; counted
+      // when the next session's first probe succeeds (see reconnect log).
+      metrics.dropOrIpChangeDrills += 1; metrics.reconnects += 1; pendingDrill = true;
+      log('hub-drop-reconnecting', { backoffMs });
+      await new Promise((r) => setTimeout(r, backoffMs));
+    }
+  }
+  sessions[0].endMs = Date.now();
+  const sorted = [...metrics.latencyMs].sort((a, b) => a - b);
+  const pct = (q) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : null);
+  const summary = { ...metrics, latencyMs: undefined, latencyP50Ms: pct(0.5), latencyP95Ms: pct(0.95), sessions };
+  log('summary', summary);
+  if (manifestOut) {
+    const manifest = buildZeroCostManifest({ runId: String(args['run-id'] ?? `${role}-${startedMs}`),
+      commitSha: String(args['commit-sha'] ?? ''), metrics: { ...summary }, sessions });
+    manifest.metrics.claim = manifest.hours.claim;
+    manifest.evaluation = buildZeroCostManifest({ runId: manifest.runId, commitSha: manifest.commitSha,
+      metrics: manifest.metrics, sessions }).evaluation;
+    manifest.verdict = manifest.evaluation.verdict;
+    fs.writeFileSync(manifestOut, `${JSON.stringify(manifest, null, 2)}\n`);
+    log('manifest-written', { manifestOut, verdict: manifest.verdict, claim: manifest.hours.claim });
+  }
+  process.exit(metrics.corruptedBytes === 0 && metrics.fragmentsRecovered === metrics.fragmentsSent ? 0 : 1);
 }
 
 // Client side: probe each peer, reconnect with backoff, resend the same

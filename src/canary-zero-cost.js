@@ -7,12 +7,15 @@ export const ZERO_COST_TOPOLOGY = Object.freeze([
   { node: 2, host: 'phone-4g-5g', network: 'mobile-carrier-distinct-asn', costBrl: 0 },
   {
     node: 3,
-    host: 'github-actions-ubuntu-latest-or-third-pc',
-    network: 'actions-runner-or-third-network',
+    host: 'render-free-existing-workspace-hub',
+    network: 'render-distinct-asn-wss-hub',
     costBrl: 0,
-    maxWindowMinutes: 300,
+    newAccountCreated: false,
+    cardUsed: false,
   },
 ]);
+
+export const CANARY_TRAFFIC_CAP_BYTES = 500_000_000; // << Render free 5 GB; hard R$0 guard
 
 export function summarizeSessions(sessions = []) {
   const clean = sessions
@@ -57,6 +60,13 @@ export function evaluateZeroCostCanary(m = {}) {
     recoveryAfterDropOrIpChange:
       m.dropOrIpChangeDrills > 0 && m.dropOrIpChangeRecovered === m.dropOrIpChangeDrills,
     unauthenticatedAdmittedZero: m.unauthenticatedAdmitted === 0,
+    trafficWithinHardCap:
+      Number.isFinite(m.trafficBytes) && m.trafficBytes >= 0
+      && m.trafficBytes <= CANARY_TRAFFIC_CAP_BYTES
+      && Number(m.trafficCapBytes) > 0 && Number(m.trafficCapBytes) <= CANARY_TRAFFIC_CAP_BYTES,
+    renderExistingWorkspaceNoNewAccount:
+      m.renderExistingWorkspace === true && m.newAccountCreated === false && m.cardUsed === false,
+    hubSpokeDeclared: m.hubSpokeDeclared === true,
     hoursRecordedHonestly:
       typeof m.claim === 'string' && m.claim === hours.claim,
   };
@@ -70,7 +80,8 @@ export function evaluateZeroCostCanary(m = {}) {
     failed,
     hours,
     restrictions: [
-      'node3-actions-windows-max-5h-or-third-pc',
+      'node3-render-free-existing-workspace-hub-and-spoke-not-direct-mesh',
+      'render-free-sleeps-15min-idle-probes-keep-awake-shared-750h-5gb',
       'accumulated-hours-are-not-continuous-hours',
       'phone-carrier-nat-and-battery',
       'residential-pc-uptime',
