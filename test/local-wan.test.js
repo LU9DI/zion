@@ -5,6 +5,7 @@ import { validateEvidenceManifest } from '../src/evidence-manifest.js';
 
 const run = () => runLocalWan({ nodes: 3, probesPerLink: 5,
   runId: 'local-wan-test', commitSha: 'f'.repeat(40),
+  provenance: { dirty: false, inputsSha256: 'a'.repeat(64) },
   impairment: { baseDelayMs: 5, jitterMs: 2, dropEvery: 7,
     seed: 42, maxAttempts: 3 } });
 
@@ -27,6 +28,14 @@ test('local multi-node loopback run: restricted verdict, never plain pass', asyn
   assert.equal(m.unauthenticatedAdmitted, 0);
   assert.ok(m.replayRejected >= 1);
   assert.ok(m.simulatedDrops > 0); // impairment actually applied
+  assert.equal(Object.values(m.failureClasses).reduce((a,b)=>a+b,0),
+    m.probeTotal - m.probeOk);
+  assert.equal(m.corruptedBytes, 0);
+  assert.equal(m.recoveryComplete, true);
+  assert.equal(m.recoveryPeersOk, 2);
+  assert.equal(manifest.provenance.dirty, false);
+  assert.equal(manifest.provenance.seeds.impairment, 42);
+  assert.ok(manifest.provenance.environment.node);
   assert.equal(manifest.ledger[0].probeTotal, 3 * 2 * 5);
   assert.equal(gate.summary.externalWanProven, false);
 });
@@ -50,6 +59,10 @@ test('external claim / non-loopback / paid / loosened threshold blocked', async 
     (x) => { x.config.thresholds.maxErrorRate = 0.5; },
     (x) => { x.config.nodes = 2; },
     (x) => { x.runKind = 'wan'; },
+    (x) => { x.provenance.dirty = true; },
+    (x) => { x.metrics.corruptedBytes = 1; },
+    (x) => { x.metrics.recoveryComplete = false; },
+    (x) => { x.metrics.failureClasses.timeout++; },
   ];
   for (const mut of mutations) {
     const copy = structuredClone(manifest); mut(copy);

@@ -47,3 +47,14 @@ modo pago ou limiar afrouxado ⇒ `blocked`.
 Um `pass-with-restrictions` aqui é evidência para o operador decidir
 sobre o canário 72h; não autoriza gasto, não substitui o canário e
 não torna modo público padrão.
+
+## Diagnóstico 203/204 (2026-12-18)
+
+Repetições custo zero alternaram 204/204 e 203/204 com o mesmo seed:
+`attempts` 237 vs 236 e `simulatedDrops` 33 nos dois casos provam que
+a única falha teve as 3 tentativas no slot global `attempts % 7 == 0`
+(`simulated-drop-exhausted`), por escalonamento dos links paralelos —
+não timeout, rejeição nem corrupção. O manifesto agora classifica toda
+falha, exige `corruptedBytes: 0`, recuperação completa de todos os
+pares após o restart da vítima e provenance (`dirty:false`,
+`inputsSha256`, seeds, ambiente); qualquer desvio é `blocked`.

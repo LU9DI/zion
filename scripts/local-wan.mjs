@@ -6,6 +6,8 @@
 // the latter), 1 when blocked, 2 on bad arguments. Binds/dials
 // 127.0.0.1 only; contracts/spends/deploys nothing.
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { runLocalWan } from '../src/local-wan.js';
 
 const args = process.argv.slice(2);
@@ -36,6 +38,15 @@ if (!opts.commitSha) {
     process.exit(2);
   }
 }
+try {
+  const dirty = execFileSync('git', ['status', '--porcelain'],
+    { encoding: 'utf8' }).trim() !== '';
+  const hash = createHash('sha256');
+  for (const f of ['src/local-wan.js','src/evidence-manifest.js',
+    'scripts/local-wan.mjs','package.json'])
+    hash.update(f).update(readFileSync(new URL(`../${f}`, import.meta.url)));
+  opts.provenance = { dirty, inputsSha256: hash.digest('hex') };
+} catch { console.error('provenance unavailable'); process.exit(2); }
 opts.runId ??= `local-wan-${new Date().toISOString().slice(0, 10)}`;
 try {
   const { manifest, gate } = await runLocalWan(opts);

@@ -81,6 +81,9 @@ function checkOptions(o) {
     throw bad('commitSha (40 hex) required: evidence must name the code it ran');
   if (typeof o.runId !== 'string' || !o.runId.trim() || /[<>]/.test(o.runId))
     throw bad('runId required (non-placeholder)');
+  if (o.provenance?.dirty !== false ||
+      !/^[0-9a-f]{64}$/i.test(o.provenance?.inputsSha256 ?? ''))
+    throw bad('provenance {dirty:false, inputsSha256:64hex} required');
 }
 
 /**
@@ -102,7 +105,7 @@ export async function runLocalWan(options = {}) {
     .update(`${from}.${seq}.${payloadHash}`).digest('hex');
   const nodes = new Map(); // id -> { server, port, sockets, seen }
   const stats = { attempts: 0, simulatedDrops: 0,
-    unauthenticatedAdmitted: 0, replayRejected: 0 };
+    unauthenticatedAdmitted: 0, replayRejected: 0, corruptedBytes: 0 };
   const rand = rng(o.impairment.seed);
 
   async function startNode(id) {
@@ -123,6 +126,9 @@ export async function runLocalWan(options = {}) {
           try { frame = JSON.parse(line); } catch { /* rejected below */ }
           const reply = (ok, reason) => socket.write(
             `${JSON.stringify({ ok, seq: frame?.seq ?? null, reason })}\n`);
+          if (frame && typeof frame.payload === 'string' &&
+              frame.payloadHash !== sha256(frame.payload))
+            stats.corruptedBytes += Buffer.byteLength(frame.payload);
           if (!frame || !roster.includes(frame.from) ||
               !Number.isInteger(frame.seq) ||
               typeof frame.payload !== 'string' ||
@@ -167,7 +173,7 @@ export async function runLocalWan(options = {}) {
         const nl = buf.indexOf('\n');
         if (nl < 0) return;
         try { finish(JSON.parse(buf.slice(0, nl))); }
-        catch { finish({ ok: false, error: 'bad-reply' }); }
+        catch { stats.corruptedBytes += Buffer.byteLength(buf); finish({ ok: false, error: 'bad-reply' }); }
       });
     });
   }
@@ -182,6 +188,7 @@ export async function runLocalWan(options = {}) {
   // One logical probe: simulated delay/drop per attempt, bounded retry.
   async function probe(from, toId) {
     const started = performance.now();
+    let lastFailure = 'node-unavailable', droppedAttempts = 0;
     for (let attempt = 1; attempt <= o.impairment.maxAttempts; attempt++) {
       stats.attempts++;
       const dropped = o.impairment.dropEvery > 0 &&
@@ -189,19 +196,25 @@ export async function runLocalWan(options = {}) {
       const delay = o.impairment.baseDelayMs +
         rand() * o.impairment.jitterMs;
       if (delay > 0) await sleep(delay);
-      if (dropped) { stats.simulatedDrops++; continue; }
+      if (dropped) { stats.simulatedDrops++; droppedAttempts++; lastFailure = 'simulated-drop'; continue; }
       const port = nodes.get(toId)?.port;
-      if (!port) continue;
+      if (!port) { lastFailure = 'node-unavailable'; continue; }
       const res = await exchange(port, makeFrame(from));
       if (res.ok) return { ok: true, latencyMs: performance.now() - started };
+      lastFailure = res.error === 'timeout' ? 'timeout'
+        : res.error ? 'connect-error' : 'rejected';
     }
-    return { ok: false, latencyMs: performance.now() - started };
+    return { ok: false, latencyMs: performance.now() - started,
+      failureClass: droppedAttempts === o.impairment.maxAttempts
+        ? 'simulated-drop-exhausted' : lastFailure };
   }
 
   const latencies = [];
   let baselineOk = 0, baselineTotal = 0;
   let recoveryOk = 0, recoveryTotal = 0, recoveryMs = null;
   let recoveryProbeFailures = 0;
+  const failureClasses = { 'simulated-drop-exhausted': 0, timeout: 0,
+    'connect-error': 0, rejected: 0, 'node-unavailable': 0 };
   try {
     for (const id of roster) await startNode(id);
     // Baseline: every ordered pair, links in parallel, probes serial
@@ -214,6 +227,7 @@ export async function runLocalWan(options = {}) {
         const r = await probe(from, to);
         baselineTotal++;
         if (r.ok) { baselineOk++; latencies.push(r.latencyMs); }
+        else failureClasses[r.failureClass]++;
       }
     }));
     // Stranger drill: forged tag must never be admitted.
@@ -237,6 +251,7 @@ export async function runLocalWan(options = {}) {
     for (const from of roster.slice(0, -1)) {
       const r = await probe(from, victim);
       recoveryTotal++;
+      if (!r.ok) failureClasses[r.failureClass]++;
       if (r.ok) {
         recoveryOk++; latencies.push(r.latencyMs);
         if (recoveryMs === null)
@@ -271,12 +286,20 @@ export async function runLocalWan(options = {}) {
     latencyP99Ms: round3(percentile(latencies, 0.99) ?? 0),
     recoveryMs: round3(recoveryMs ?? 0), recoveryProbeFailures,
     unauthenticatedAdmitted: stats.unauthenticatedAdmitted,
-    replayRejected: stats.replayRejected, actualCostUsd: 0 };
+    replayRejected: stats.replayRejected, actualCostUsd: 0,
+    failureClasses, corruptedBytes: stats.corruptedBytes,
+    recoveryPeersOk: recoveryOk, recoveryPeersTotal: recoveryTotal,
+    recoveryComplete: recoveryTotal > 0 && recoveryOk === recoveryTotal };
   const manifest = { schema: 'evidence_manifest/v1', runKind: 'local-wan',
     runId: o.runId, commitSha: o.commitSha,
     createdAt: new Date().toISOString(),
     cost: { mode: 'zero', budgetCapUsd: 0, actualCostUsd: 0,
       spendApprovedByOperator: false },
+    provenance: { dirty: false,
+      inputsSha256: o.provenance.inputsSha256.toLowerCase(),
+      seeds: { impairment: o.impairment.seed },
+      environment: { node: process.version, platform: process.platform,
+        arch: process.arch } },
     config, ledger, metrics,
     artifacts: [artifact('config', config), artifact('ledger', ledger),
       artifact('metrics', metrics)] };
