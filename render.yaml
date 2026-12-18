@@ -1,0 +1,16 @@
+# Zion zero-cost canary hub — Render Free, EXISTING workspace only.
+# No new account, no card, no persistent disk. Blueprint for Lucas to
+# connect this repo in the existing workspace; nothing deploys from Git alone.
+services:
+  - type: web
+    name: zion-canary-hub
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: node scripts/canary-render-hub.mjs
+    healthCheckPath: /healthz
+    envVars:
+      - key: ZION_CANARY_TOKEN
+        sync: false
+      - key: CANARY_TRAFFIC_CAP_BYTES
+        value: "500000000"
