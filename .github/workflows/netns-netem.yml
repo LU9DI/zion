@@ -1,0 +1,72 @@
+name: Netns netem recovery gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: Run the full-duration N1-N4 profile instead of CI-scaled timings
+        required: false
+        default: false
+        type: boolean
+  pull_request:
+    paths:
+      - ".github/workflows/netns-netem.yml"
+      - "scripts/netns-netem.mjs"
+      - "scripts/netns-node.mjs"
+      - "src/netns-netem.js"
+      - "test/netns-netem.test.js"
+      - "package.json"
+      - "package-lock.json"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: netns-netem-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  netns-netem:
+    # Fork PRs are intentionally skipped: this harness needs privileged network namespaces.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify runtime and required network tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          ip -Version
+          tc -V
+
+      - name: Run N1-N4 network namespace and netem gate
+        shell: bash
+        env:
+          FULL_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.full || false }}
+        run: |
+          set -euo pipefail
+          if [[ "$FULL_PROFILE" == "true" ]]; then
+            sudo node scripts/netns-netem.mjs --full --out netns-netem-manifest.json
+          else
+            sudo node scripts/netns-netem.mjs --out netns-netem-manifest.json
+          fi
+
+      - name: Upload evidence manifest
+        if: always() && hashFiles('netns-netem-manifest.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: netns-netem-manifest-${{ github.run_id }}
+          path: netns-netem-manifest.json
+          if-no-files-found: error
+          retention-days: 14
