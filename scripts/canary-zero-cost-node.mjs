@@ -52,11 +52,7 @@ const log = (event, extra = {}) => {
   fs.appendFileSync(out, `${JSON.stringify(row)}\n`);
   console.log(JSON.stringify(row));
 };
-if (hub && role.startsWith('node1')) {
-  const hubUrl = new URL(hub); if (hubUrl.protocol !== 'wss:' || !hubUrl.hostname.endsWith('.onrender.com')) throw new Error('hub must be wss://*.onrender.com'); const health = `https://${hubUrl.hostname}/healthz`;
-  const ping = async () => { try { const r = await fetch(health); metrics.trafficBytes += 200; log('render-keepalive', { status: r.status, keepaliveMin }); } catch (e) { log('render-keepalive-error', { error: String(e?.message ?? e) }); } };
-  ping(); setInterval(ping, keepaliveMin * 60000).unref?.();
-}
+// Node1 keepalive: existing WSS probes every intervalMs (default 30s, <15min Render idle) keep hub awake; no extra HTTP fetch.
 const sign = (body) => crypto.createHmac('sha256', token).update(body).digest('hex');
 const fragment = (seq) => {
   const payload = crypto.createHash('sha256').update(`${role}:${seq}`).digest();
