@@ -680,9 +680,13 @@ const crc16 = bytes => {
 };
 export function createCellCodec({ enabled = false, seed = 1,
   maxFrameBytes = CODEC.maxFrameBytes,
-  maxBufferedBytes = CODEC.maxBufferedBytes } = {}) {
+  maxBufferedBytes = CODEC.maxBufferedBytes, startSeq = 0 } = {}) {
+  if (!Number.isInteger(startSeq) || startSeq < 0 ||
+      startSeq > 0xffffffff) {
+    throw new Error('cell codec: invalid startSeq, refusing unshaped fallback');
+  }
   const r = rng(seed ^ 0xce11);
-  let nextCellSeq = 0;      // encoder
+  let nextCellSeq = startSeq >>> 0; // encoder; wraps modulo 2^32
   let pending = new Uint8Array(0); // encoder: stream bytes not yet in a full cell
   let expectedSeq = null;   // decoder
   let stream = new Uint8Array(0); // decoder: unparsed stream bytes
@@ -727,14 +731,16 @@ export function createCellCodec({ enabled = false, seed = 1,
       const cells = [];
       let i = 0;
       for (; i + CODEC.capacityBytes <= buf.length; i += CODEC.capacityBytes) {
-        cells.push(seal(false, nextCellSeq++, buf.subarray(i, i + CODEC.capacityBytes)));
+        cells.push(seal(false, nextCellSeq, buf.subarray(i, i + CODEC.capacityBytes)));
+        nextCellSeq = (nextCellSeq + 1) >>> 0;
       }
       pending = buf.slice(i);
       return cells;
     },
     flush() {
       if (!enabled || pending.length === 0) return [];
-      const cell = seal(false, nextCellSeq++, pending);
+      const cell = seal(false, nextCellSeq, pending);
+      nextCellSeq = (nextCellSeq + 1) >>> 0;
       pending = new Uint8Array(0);
       return [cell];
     },
