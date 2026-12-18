@@ -53,7 +53,7 @@ const log = (event, extra = {}) => {
   console.log(JSON.stringify(row));
 };
 if (hub && role.startsWith('node1')) {
-  const health = hub.replace(/^wss:/, 'https:').replace(/\/canary$/, '/healthz');
+  const hubUrl = new URL(hub); if (hubUrl.protocol !== 'wss:' || !hubUrl.hostname.endsWith('.onrender.com')) throw new Error('hub must be wss://*.onrender.com'); const health = `https://${hubUrl.hostname}/healthz`;
   const ping = async () => { try { const r = await fetch(health); metrics.trafficBytes += 200; log('render-keepalive', { status: r.status, keepaliveMin }); } catch (e) { log('render-keepalive-error', { error: String(e?.message ?? e) }); } };
   ping(); setInterval(ping, keepaliveMin * 60000).unref?.();
 }
