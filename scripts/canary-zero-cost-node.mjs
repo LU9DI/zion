@@ -76,7 +76,7 @@ if (!hub && !role.startsWith('node3')) {
         let msg; try { msg = JSON.parse(line); } catch { sock.destroy(); return; }
         const { mac, ...rest } = msg;
         const expect = sign(JSON.stringify(rest));
-        if (!mac || !crypto.timingSafeEqual(Buffer.from(mac), Buffer.from(expect))) {
+        if (typeof mac !== 'string' || mac.length !== expect.length || !crypto.timingSafeEqual(Buffer.from(mac), Buffer.from(expect))) {
           log('unauthenticated-refused', { remote: sock.remoteAddress });
           sock.destroy(); return;
         }
@@ -125,7 +125,15 @@ if (hub) {
         if (!ok) metrics.corruptedBytes += body.length;
         send({ type: 'peer-ack', replyTo: msg.replyTo, seq: msg.seq, ok, sha256: sha });
       } else if (msg.type === 'peer-ack' || msg.type === 'no-peer') {
-        pending.get(msg.seq)?.(msg); pending.delete(msg.seq);
+        // CodeQL js/unvalidated-dynamic-method-call: msg.seq is network
+        // input; never dispatch through it unchecked. Only a validated
+        // in-range integer seq may resolve a pending probe, and the
+        // resolver is invoked as a plain local function reference.
+        if (Number.isSafeInteger(msg.seq) && msg.seq >= 0 && msg.seq <= seq) {
+          const resolvePending = pending.get(msg.seq);
+          pending.delete(msg.seq);
+          if (typeof resolvePending === 'function') resolvePending(msg);
+        }
       }
     };
     await new Promise((res) => { ws.onopen = () => { open = true; res(); };
