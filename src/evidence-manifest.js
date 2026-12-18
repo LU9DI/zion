@@ -56,7 +56,7 @@ export const LOCAL_WAN_FORCED_RESTRICTIONS = Object.freeze([
   'does not prove NAT traversal, public reachability, or the 72h canary',
 ]);
 const TOP_KEYS = ['schema', 'runKind', 'runId', 'commitSha', 'createdAt',
-  'cost', 'config', 'ledger', 'metrics', 'artifacts',
+  'cost', 'provenance', 'config', 'ledger', 'metrics', 'artifacts',
   'restrictionsDeclared'];
 const COST_KEYS = ['mode', 'budgetCapUsd', 'actualCostUsd',
   'spendApprovedByOperator'];
@@ -83,7 +83,9 @@ const LW_LED_KEYS = ['phase','probeOk','probeTotal',
 const LW_MET_KEYS = ['probeOk','probeTotal','attempts','simulatedDrops',
   'retries','errorRate','deliveryShare','latencyP50Ms','latencyP95Ms',
   'latencyP99Ms','recoveryMs','recoveryProbeFailures',
-  'unauthenticatedAdmitted','replayRejected','actualCostUsd'];
+  'unauthenticatedAdmitted','replayRejected','actualCostUsd',
+  'failureClasses','corruptedBytes','recoveryPeersOk',
+  'recoveryPeersTotal','recoveryComplete'];
 const intIn = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
 
 // Local-WAN sub-gate. Fail-closed; every claim beyond loopback blocks.
@@ -107,6 +109,14 @@ function validateLocalWan(m, c, err, res) {
     err(`config.nodes must be an integer in [${L.minNodes}, ${L.maxNodes}]`);
   if (!intIn(cfg.probesPerLink, L.minProbesPerLink, L.maxProbesPerLink))
     err(`config.probesPerLink must be an integer in [${L.minProbesPerLink}, ${L.maxProbesPerLink}]`);
+  const prov = m.provenance;
+  if (!plain(prov) || prov.dirty !== false ||
+      !/^[0-9a-f]{64}$/i.test(prov.inputsSha256 ?? '') ||
+      prov.seeds?.impairment !== cfg.impairment?.seed ||
+      !plain(prov.environment) ||
+      ['node','platform','arch'].some((k) =>
+        typeof prov.environment[k] !== 'string' || !prov.environment[k]))
+    err('provenance required: dirty=false, inputsSha256, seeds, environment');
   const imp = cfg.impairment;
   if (!plain(imp)) err('config.impairment required');
   else {
@@ -188,6 +198,19 @@ function validateLocalWan(m, c, err, res) {
     err('recovery drill must observe >= 1 failed probe while node is down');
   if (!intIn(met.replayRejected, 1, 1000))
     err('replay drill must reject >= 1 replayed frame');
+  const fc = met.failureClasses;
+  const fcKeys = ['simulated-drop-exhausted','timeout','connect-error',
+    'rejected','node-unavailable'];
+  if (!plain(fc) || fcKeys.some((k) => !intIn(fc[k], 0, 1_000_000)) ||
+      Object.keys(fc).length !== fcKeys.length ||
+      fcKeys.reduce((a,k) => a + fc[k], 0) !== met.probeTotal - met.probeOk)
+    err('metrics.failureClasses must classify every failed probe');
+  if (met.corruptedBytes !== 0) err('metrics.corruptedBytes must be 0');
+  if (met.recoveryPeersTotal !== cfg.nodes - 1 ||
+      met.recoveryPeersOk !== met.recoveryPeersTotal ||
+      met.recoveryComplete !== true ||
+      led?.[1]?.probeOk !== led?.[1]?.probeTotal)
+    err('recovery after victim restart must be complete for every peer');
   // Pre-fixed thresholds (config may only have tightened them).
   const thr = plain(t) ? t : {};
   const check = (name, ok) => { if (!ok) err(`metrics check failed: ${name}`); };
