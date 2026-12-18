@@ -46,11 +46,17 @@ const metrics = {
   dropOrIpChangeDrills: 0, dropOrIpChangeRecovered: 0, unauthenticatedAdmitted: 0,
   probes: 0, probeErrors: 0, reconnects: 0, ipChanges: 0, latencyMs: [], trafficBytes: 0, trafficCapBytes, hubSpokeDeclared: Boolean(hub), renderExistingWorkspace: Boolean(hub), newAccountCreated: false,
 };
+const keepaliveMin = Math.min(10, Math.max(5, Number(args['keepalive-min'] ?? 7)));
 const log = (event, extra = {}) => {
   const row = { ts: new Date().toISOString(), role, event, ...extra };
   fs.appendFileSync(out, `${JSON.stringify(row)}\n`);
   console.log(JSON.stringify(row));
 };
+if (hub && role.startsWith('node1')) {
+  const health = hub.replace(/^wss:/, 'https:').replace(/\/canary$/, '/healthz');
+  const ping = async () => { try { const r = await fetch(health); metrics.trafficBytes += 200; log('render-keepalive', { status: r.status, keepaliveMin }); } catch (e) { log('render-keepalive-error', { error: String(e?.message ?? e) }); } };
+  ping(); setInterval(ping, keepaliveMin * 60000).unref?.();
+}
 const sign = (body) => crypto.createHmac('sha256', token).update(body).digest('hex');
 const fragment = (seq) => {
   const payload = crypto.createHash('sha256').update(`${role}:${seq}`).digest();

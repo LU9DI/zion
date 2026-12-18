@@ -81,7 +81,8 @@ export function evaluateZeroCostCanary(m = {}) {
     hours,
     restrictions: [
       'node3-render-free-existing-workspace-hub-and-spoke-not-direct-mesh',
-      'render-free-sleeps-15min-idle-probes-keep-awake-shared-750h-5gb',
+      'render-free-sleeps-15min-idle-node1-keepalive-7min-shared-750h-5gb-no-disk',
+      'render-restart-spindown-recorded-as-gap-recovery-required-100',
       'accumulated-hours-are-not-continuous-hours',
       'phone-carrier-nat-and-battery',
       'residential-pc-uptime',

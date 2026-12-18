@@ -17,17 +17,17 @@ com data/hora. Conta separada para fugir de limite: proibido.
 ## Teto duro R$0
 
 - Render free: 0,1 CPU, 512 MB, 750 h/mês/workspace, 5 GB banda,
-  dorme após 15 min sem entrada (probes a cada 30 s mantêm acordado;
+  dorme após 15 min sem entrada (keepalive do nó 1 a cada 7 min em `/healthz` + probes mantêm acordado;
   72h = 72 das 750 h compartilhadas — confirmar folga do Filtra).
 - Script aborta ao passar **500 MB** de tráfego acumulado (hub e cada
   cliente), muito abaixo dos 5 GB: mesmo se o workspace tiver cartão,
   não há cobrança. Conferir cartão/horas/banda antes do H0.
-- Estimativa 72h: ~26 MB total. Custo esperado: R$0 exato.
+- Estimativa 72h: ~26 MB total, teto de desenho <2 GB com folga dos 5 GB free; cap duro continua 500 MB. Custo esperado: R$0 exato.
 
 ## Preparação (só após aprovação final da janela)
 
 1. No workspace Render existente: New → Web Service → repo Zion,
-   plano Free, start command `node scripts/canary-render-hub.mjs`,
+   plano Free, sem disco persistente, `PORT` dinâmica do Render, start command `node scripts/canary-render-hub.mjs`,
    env `ZION_CANARY_TOKEN` (>=32 chars, fora de banda, nunca no Git).
    Não criar conta, não adicionar cartão.
 2. Nó 1 e Nó 2 (Node >=22; celular via Termux):
@@ -43,7 +43,7 @@ com data/hora. Conta separada para fugir de limite: proibido.
   Zero drills = reprovado.
 - Não autenticado admitido == 0; replay recusado (HMAC + seq).
 - Tráfego ≤500 MB; custo R$0; nenhuma conta criada; nenhum cartão.
-- Horas em dois números sempre: acumuladas E maior trecho contínuo,
+- Restart/spin-down do Render registrados como gap/sessão nova; recuperação pós-restart 100% exigida. Horas em dois números sempre: acumuladas E maior trecho contínuo,
   com sessões/gaps. Com Render+PC+celular ligados, 72h contínuas são
   possíveis; qualquer gap rebaixa o claim, sem inflar.
 - Parar na hora se: tráfego >500 MB, workspace sem horas/banda,
