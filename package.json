@@ -33,7 +33,8 @@
     "rig:plan": "node scripts/rig-plan.mjs",
     "rig:node": "node scripts/rig-node.mjs",
     "canary:fault-gate": "node scripts/canary-fault-gate.mjs",
-    "fingerprint:experiment": "node scripts/fingerprint-experiment.mjs"
+    "fingerprint:experiment": "node scripts/fingerprint-experiment.mjs",
+    "wan:local": "node scripts/local-wan.mjs"
   },
   "devDependencies": {
     "pg": "^8.23.1"
