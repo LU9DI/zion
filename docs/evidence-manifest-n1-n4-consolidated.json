@@ -1,0 +1,70 @@
+{
+  "schema": "evidence_manifest_consolidation/v1",
+  "runKind": "netns-netem-n1-n4",
+  "verdict": "pass-with-restrictions",
+  "status": "consolidated; per-stage rows live in the workflow artifact (retention 14 days), not fabricated here",
+  "source": {
+    "repository": "LU9DI/zion",
+    "pullRequest": 245,
+    "headSha": "76744436d3e843d3960271e7d7a23723743cce27",
+    "mergeSha": "f5719178ccc79df5f0edd9c00700ca2429990561",
+    "workflow": "netns-netem",
+    "verifiedGreenRunId": 50358530757,
+    "greenExecutionsReported": 2
+  },
+  "metrics": {
+    "corruptedBytes": 0,
+    "fragmentRecoveryAfterN4": 1.0,
+    "actualCostUsd": 0
+  },
+  "cost": {
+    "mode": "zero",
+    "budgetCapUsd": 0,
+    "actualCostUsd": 0,
+    "hardCeilingUsd": 60,
+    "paidModeRequiresExplicitOperatorApproval": true
+  },
+  "licenseSpdx": null,
+  "boundInputs": {
+    "commitSha": "f5719178ccc79df5f0edd9c00700ca2429990561",
+    "inputsSha256": "43ffbbeee5fa8d9e90903ba3da06776cd18579fad42e62ba514de9174f74b224",
+    "inputsNote": "sha256 over path+content of src/netns-netem.js, scripts/netns-netem.mjs, scripts/netns-node.mjs, package.json at mergeSha (the harness input set at that commit)",
+    "files": [
+      {
+        "path": "src/netns-netem.js",
+        "sha256": "5f4e43640e72a88106da7fa590526fff46dc01477d7c86ff0ee151adfc01103e",
+        "bytes": 4313
+      },
+      {
+        "path": "scripts/netns-netem.mjs",
+        "sha256": "7a7adda5e4fd38f77a10a12ee04fde16060e96469a0c745053262fa0ef863d16",
+        "bytes": 5910
+      },
+      {
+        "path": "scripts/netns-node.mjs",
+        "sha256": "260f6e95f57a7643acd220d256b74cc069c5a1ef5aa2f32466bb6e969c1aba3a",
+        "bytes": 3372
+      },
+      {
+        "path": "package.json",
+        "sha256": "d0e8e7a69c531d8083d61cda70fb4204047d65dda1a74c3cac17c7c14456408c",
+        "bytes": 2052
+      },
+      {
+        "path": ".github/workflows/netns-netem.yml",
+        "sha256": "e7f9bb881396ed02b35f2f45b2a05fb246326296bc89cb6ea1a79980cffc5f8b",
+        "bytes": 2134
+      }
+    ]
+  },
+  "validation": {
+    "validator": "src/evidence-manifest.js validateEvidenceManifest, runKind netns-netem",
+    "note": "harness script validates its own manifest and exits blocked on failure; local container cannot create netns (setns not permitted), so the binding run is CI"
+  },
+  "restrictions": [
+    "Single-host network namespaces do not prove distinct hosts, ISPs, NAT behaviour, or jurisdictions.",
+    "External 72h canary has not run; this evidence does not authorize spend, account creation, card use, or deploy.",
+    "licenseSpdx is null: no license text applied."
+  ],
+  "canary72hApproval": "docs/netns-netem-canary.md (approval packet; not launched)"
+}

@@ -30,6 +30,8 @@
 import { validateExternalCanaryConfig, evaluateExternalCanary72h }
   from './external-canary-72h.js';
 import { validateCanaryEvidenceLedger } from './canary-evidence-ledger.js';
+import { NETNS_PROFILES, NETNS_GATE, judgeNetnsRun, netnsArtifactDigest,
+  stableStringify } from './netns-netem.js';
 
 export const EVIDENCE_MANIFEST_SCHEMA = 'evidence_manifest/v1';
 export const EVIDENCE_MANIFEST_LIMITS = Object.freeze({
@@ -56,8 +58,12 @@ export const LOCAL_WAN_FORCED_RESTRICTIONS = Object.freeze([
   'does not prove NAT traversal, public reachability, or the 72h canary',
 ]);
 const TOP_KEYS = ['schema', 'runKind', 'runId', 'commitSha', 'createdAt',
-  'cost', 'provenance', 'config', 'ledger', 'metrics', 'artifacts',
-  'restrictionsDeclared'];
+  'cost', 'provenance', 'licenseSpdx', 'config', 'ledger', 'metrics',
+  'artifacts', 'restrictionsDeclared'];
+export const NETNS_FORCED_RESTRICTIONS = Object.freeze([
+  'netns-netem-single-host: distinct hosts/ISPs/NAT/jurisdictions not proven',
+  'external 72h canary not run; no spend/account/card/deploy authorized',
+]);
 const COST_KEYS = ['mode', 'budgetCapUsd', 'actualCostUsd',
   'spendApprovedByOperator'];
 const SECRET_KEY = /private[-_]?key|secret|password|token|credential/i;
@@ -235,6 +241,104 @@ function validateLocalWan(m, c, err, res) {
 }
 
 
+
+const NN_CFG_KEYS = ['scope','externalWanProven','nodes','mode','profiles'];
+const NN_STAGE_KEYS = ['id','seconds','probesOk','probesTotal',
+  'fragmentsRecovered','fragmentsTotal','corruptedBytes','partitionObserved'];
+const NN_MET_KEYS = ['stages','corruptedBytes','fragmentsRecovered',
+  'fragmentsTotal','actualCostUsd'];
+
+// Netns/netem N1-N4 sub-gate. Same porteira, own pre-fixed limits:
+// exactly zero cost, registered profiles only, ledger == metrics.stages
+// (anti cherry-picking), artifact hashes recomputed from the sections
+// they claim to bind, and pass-with-restrictions is the ceiling.
+function validateNetnsNetem(m, c, err, res) {
+  for (const r of NETNS_FORCED_RESTRICTIONS) res(r);
+  if (!plain(c) || c.mode !== 'zero' || c.budgetCapUsd !== 0 ||
+      c.actualCostUsd !== 0 || c.spendApprovedByOperator !== false)
+    err('netns-netem must be exactly zero-cost (mode zero, cap 0, actual 0, no spend approval)');
+  if (m.licenseSpdx !== null)
+    err('licenseSpdx must be null: no license text applied by this evidence');
+  const prov = m.provenance;
+  if (!plain(prov) || prov.dirty !== false ||
+      !/^[0-9a-f]{64}$/i.test(prov.inputsSha256 ?? '') ||
+      !plain(prov.environment) ||
+      ['node','platform','arch'].some((k) =>
+        typeof prov.environment[k] !== 'string' || !prov.environment[k]))
+    err('provenance required: dirty=false, inputsSha256, environment');
+  const cfg = m.config;
+  if (!plain(cfg)) { err('config required'); return null; }
+  for (const k of Reflect.ownKeys(cfg))
+    if (!NN_CFG_KEYS.includes(k)) err(`unknown config field: ${String(k)}`);
+  if (cfg.scope !== 'netns-netem-single-host')
+    err("config.scope must be exactly 'netns-netem-single-host'");
+  if (cfg.externalWanProven !== false)
+    err('config.externalWanProven must be false: namespaces prove no external WAN');
+  if (cfg.nodes !== NETNS_GATE.nodes)
+    err(`config.nodes must be ${NETNS_GATE.nodes}`);
+  if (!['ci-scaled','full'].includes(cfg.mode))
+    err("config.mode must be 'ci-scaled' or 'full'");
+  const wantProfiles = NETNS_PROFILES.map(({ id, label, netem }) =>
+    ({ id, label, netem }));
+  if (stableStringify(cfg.profiles) !== stableStringify(wantProfiles))
+    err('config.profiles must equal the pre-registered N1-N4 profiles');
+  const led = m.ledger;
+  if (!Array.isArray(led) || led.length !== NETNS_PROFILES.length)
+    err('ledger must be exactly the N1-N4 stage rows');
+  else led.forEach((row, i) => {
+    const prof = NETNS_PROFILES[i];
+    if (!plain(row)) { err(`ledger[${i}] must be an object`); return; }
+    for (const k of Reflect.ownKeys(row))
+      if (!NN_STAGE_KEYS.includes(k)) err(`unknown ledger field: ${String(k)}`);
+    if (row.id !== prof.id) err(`ledger[${i}].id must be ${prof.id}`);
+    const wantSeconds = cfg.mode === 'full' ? prof.fullSeconds : prof.ciSeconds;
+    if (row.seconds !== wantSeconds)
+      err(`ledger.${prof.id}.seconds ${row.seconds} != registered ${wantSeconds} for mode ${cfg.mode}`);
+    if (!intIn(row.probesTotal, 1, 1_000_000) ||
+        !intIn(row.probesOk, 0, row.probesTotal ?? -1))
+      err(`ledger.${prof.id}: 0 <= probesOk <= probesTotal required`);
+    if (!intIn(row.fragmentsTotal, 1, 1_000_000) ||
+        row.fragmentsRecovered !== row.fragmentsTotal)
+      err(`ledger.${prof.id}: fragment recovery must be 100%`);
+    if (row.corruptedBytes !== 0)
+      err(`ledger.${prof.id}: corruptedBytes must be 0`);
+    if (prof.id === 'N4' && row.partitionObserved !== true)
+      err('ledger.N4: partitionObserved must be true');
+    if (prof.id !== 'N4' && row.partitionObserved !== undefined)
+      err(`ledger.${prof.id}: partitionObserved is N4-only`);
+  });
+  const gate = judgeNetnsRun(Array.isArray(led) ? led : []);
+  for (const e of gate.errors) err(`netns gate: ${e}`);
+  const met = m.metrics;
+  if (!plain(met)) { err('metrics required'); return null; }
+  for (const k of Reflect.ownKeys(met))
+    if (!NN_MET_KEYS.includes(k)) err(`unknown metrics field: ${String(k)}`);
+  if (stableStringify(met.stages) !== stableStringify(led))
+    err('metrics.stages must equal ledger exactly (anti cherry-picking)');
+  if (Array.isArray(led)) {
+    const sum = (f) => led.reduce((a, r) => a + (num(r?.[f]) ? r[f] : NaN), 0);
+    for (const k of ['corruptedBytes','fragmentsRecovered','fragmentsTotal'])
+      if (met[k] !== sum(k)) err(`metrics.${k} ${met[k]} != ledger sum ${sum(k)}`);
+  }
+  if (met.actualCostUsd !== 0) err('metrics.actualCostUsd must be 0');
+  // Artifact hashes must recompute from the bound sections.
+  if (Array.isArray(m.artifacts))
+    for (const name of ['config','ledger','metrics']) {
+      const a = m.artifacts.find((x) => x?.name === name);
+      const want = netnsArtifactDigest(name, m[name]);
+      if (a && (a.sha256 !== want.sha256 || a.bytes !== want.bytes))
+        err(`artifact ${name}: sha256/bytes do not recompute from manifest section`);
+    }
+  const recoveryShare = met.fragmentsTotal > 0
+    ? met.fragmentsRecovered / met.fragmentsTotal : null;
+  return { nodes: cfg.nodes ?? null, mode: cfg.mode ?? null,
+    stages: Array.isArray(led) ? led.map((r) => r?.id) : null,
+    corruptedBytes: met.corruptedBytes ?? null,
+    fragmentsRecovered: met.fragmentsRecovered ?? null,
+    fragmentsTotal: met.fragmentsTotal ?? null,
+    fragmentRecoveryShare: recoveryShare, externalWanProven: false };
+}
+
 export function validateEvidenceManifest(m, limits = EVIDENCE_MANIFEST_LIMITS) {
   const errors = [], restrictions = [];
   const err = (s) => errors.push(s), res = (s) => restrictions.push(s);
@@ -251,7 +355,8 @@ export function validateEvidenceManifest(m, limits = EVIDENCE_MANIFEST_LIMITS) {
   if (m.schema !== EVIDENCE_MANIFEST_SCHEMA)
     err(`schema must be exactly '${EVIDENCE_MANIFEST_SCHEMA}'`);
   const localWan = m.runKind === 'local-wan';
-  if (m.runKind !== undefined && !localWan &&
+  const netnsNetem = m.runKind === 'netns-netem';
+  if (m.runKind !== undefined && !localWan && !netnsNetem &&
       m.runKind !== 'external-canary-72h')
     err(`unknown runKind: ${String(m.runKind)}`);
   if (typeof m.runId !== 'string' || !m.runId.trim() || /[<>]/.test(m.runId))
@@ -287,8 +392,11 @@ export function validateEvidenceManifest(m, limits = EVIDENCE_MANIFEST_LIMITS) {
   }
 
   // Sub-gates: config, ledger and metrics each fail closed on their own.
-  let cap, led, met, localSummary = null;
-  if (localWan) {
+  let cap, led, met, localSummary = null, netnsSummary = null;
+  if (netnsNetem) {
+    cap = 0;
+    netnsSummary = validateNetnsNetem(m, c, err, res);
+  } else if (localWan) {
     cap = 0;
     localSummary = validateLocalWan(m, c, err, res);
   } else {
@@ -351,7 +459,7 @@ export function validateEvidenceManifest(m, limits = EVIDENCE_MANIFEST_LIMITS) {
   }
 
   // Near-threshold margins: passing, but only just -> restriction.
-  if (!errors.length && !localWan) {
+  if (!errors.length && !localWan && !netnsNetem) {
     const avail = Math.min(met.measured.control ?? 1, met.measured.probe ?? 1,
       led.summary?.worstRolling6h ?? 1);
     if (avail < 0.99 + limits.nearAvailabilityMargin)
@@ -366,6 +474,11 @@ export function validateEvidenceManifest(m, limits = EVIDENCE_MANIFEST_LIMITS) {
     if (c?.mode === 'paid')
       res('paid run: verdict covers this run only, not a standing spend approval');
   }
+  if (netnsNetem) return done({ runId: m.runId ?? null,
+    commitSha: m.commitSha ?? null, runKind: 'netns-netem',
+    costMode: c?.mode ?? null, actualCostUsd: c?.actualCostUsd ?? null,
+    budgetCapUsd: 0, licenseSpdx: m.licenseSpdx ?? null,
+    ...(netnsSummary ?? { externalWanProven: false }) });
   if (localWan) return done({ runId: m.runId ?? null,
     commitSha: m.commitSha ?? null, runKind: 'local-wan',
     costMode: c?.mode ?? null, actualCostUsd: c?.actualCostUsd ?? null,

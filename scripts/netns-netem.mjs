@@ -9,6 +9,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { NETNS_PROFILES, buildNetnsManifest } from '../src/netns-netem.js';
+import { validateEvidenceManifest } from '../src/evidence-manifest.js';
 
 const full = process.argv.includes('--full');
 const outIdx = process.argv.indexOf('--out');
@@ -122,17 +123,19 @@ try {
   const commitSha = sh('git', ['rev-parse', 'HEAD']).trim();
   const dirty = sh('git', ['status', '--porcelain']).trim() !== '';
   const hash = createHash('sha256');
-  for (const f of ['src/netns-netem.js', 'scripts/netns-netem.mjs',
-    'scripts/netns-node.mjs', 'package.json'])
+  for (const f of ['src/netns-netem.js', 'src/evidence-manifest.js',
+    'scripts/netns-netem.mjs', 'scripts/netns-node.mjs', 'package.json'])
     hash.update(f).update(readFileSync(f));
   const result = buildNetnsManifest({ runId:
     `netns-netem-${new Date().toISOString().slice(0, 10)}`,
     commitSha, inputsSha256: hash.digest('hex'), dirty, stages,
     mode: full ? 'full' : 'ci-scaled' });
+  result.validation = validateEvidenceManifest(result.manifest);
   const body = JSON.stringify(result, null, 2);
   if (out) writeFileSync(out, body);
   console.log(body);
-  process.exitCode = result.gate.verdict === 'blocked' ? 1 : 0;
+  process.exitCode = result.gate.verdict === 'blocked' ||
+    result.validation.verdict === 'blocked' ? 1 : 0;
 } catch (e) {
   console.error(`netns-netem failed: ${e?.message ?? e}`);
   process.exitCode = 2;
