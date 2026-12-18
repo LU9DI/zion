@@ -1,5 +1,8 @@
 # Contributing
 
+**External code contributions are closed for now** to keep dual licensing clean. Bug reports and ideas via issues are welcome; please do not submit code/patches/PRs until this changes. Intended model: restrictive public license + paid commercial license; final text after legal validation.
+
+
 Zion is being engineered toward production-grade decentralized storage. Contributions must improve the implementation without overstating what is deployed or validated.
 
 ## Security and resource-safety invariants
