@@ -155,6 +155,7 @@ Duplicate announcement after completion sent no new `EPOCH_NACK` and
 re-emitted nothing; a duplicate `EPOCH_NACK` (6 seqs) retransmitted
 6 cells, all dropped as duplicates, still one delivery. Suites:
 `test/epoch-nack-wire.test.js` 4/4, `test/epoch-end-wire.test.js`
-4/4. Not wired into bootstrap-join by default; loopback proves the
+4/4, related transport/validator/traffic-shaping 98/98, full local
+suite 1868 pass / 2 skipped / 0 fail (1870 tests). Not wired into bootstrap-join by default; loopback proves the
 contract, not WAN/NAT/skew, and this does not replace the external
 72h canary (Lucas gate: hosts/cost/CA/genesis/TTL).
