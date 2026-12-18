@@ -58,9 +58,21 @@ const boundedInt = (v, name, lo, hi) => {
  * cooldowns are never evicted, so a flood of fresh identities cannot
  * wash out a failing relay's demotion, and dead identities cannot
  * permanently block health tracking for relays that arrive later.
+ *
+ * Opt-in aging (`staleAfterMs`, default off, docs/relay-health-aging.md):
+ * without it a failure streak and a stale EWMA demote a relay forever --
+ * cooldown expiry alone never rehabilitates it below a never-tried
+ * identity, and an old fast EWMA outranks fresh relays indefinitely.
+ * With it, an entry idle for at least staleAfterMs whose cooldown has
+ * expired reads as neutral (streak 0, no EWMA, `stale: true`; lifetime
+ * counts preserved) and the next record starts from that neutral state.
+ * Aging never shortens a live cooldown: staleAfterMs must be at least
+ * maxCooldownMs, a backwards/broken clock never ages an entry, and the
+ * health clock (not selectRelays' `now`) governs aging.
  */
 export function createRelayHealth(options = {}) {
-  const known = ['maxEntries', 'baseCooldownMs', 'maxCooldownMs', 'now'];
+  const known = ['maxEntries', 'baseCooldownMs', 'maxCooldownMs', 'now',
+    'staleAfterMs'];
   if (!options || typeof options !== 'object' || Array.isArray(options) ||
       Reflect.ownKeys(options).some(k => !known.includes(k))) {
     throw new TypeError('Unknown relay health option');
@@ -70,9 +82,16 @@ export function createRelayHealth(options = {}) {
     'baseCooldownMs', 100, 3_600_000);
   const maxCooldownMs = boundedInt(options.maxCooldownMs ?? 1_800_000,
     'maxCooldownMs', baseCooldownMs, 86_400_000);
+  const staleAfterMs = options.staleAfterMs === undefined ||
+      options.staleAfterMs === null ? null
+    : boundedInt(options.staleAfterMs, 'staleAfterMs',
+        maxCooldownMs, 30 * 86_400_000);
   const now = options.now ?? (() => Date.now());
   if (typeof now !== 'function') throw new TypeError('Invalid relay health clock');
   const entries = new Map(); // nodeId -> {ok, fail, streak, ewmaMs, cooldownUntil, lastAt}
+  const isStale = (e, at) => staleAfterMs !== null &&
+    Number.isSafeInteger(at) && at - e.lastAt >= staleAfterMs &&
+    e.cooldownUntil <= at;
   return Object.freeze({
     record(nodeId, { ok, latencyMs } = {}) {
       if (!NODE_ID.test(nodeId ?? '') || typeof ok !== 'boolean') {
@@ -101,6 +120,9 @@ export function createRelayHealth(options = {}) {
       } else {
         entries.delete(nodeId); // refresh LRU position on every record
         entries.set(nodeId, e);
+        if (isStale(e, at)) { // aged out: next result starts neutral
+          e.streak = 0; e.ewmaMs = null; e.cooldownUntil = 0;
+        }
       }
       e.lastAt = at;
       if (ok) {
@@ -118,9 +140,16 @@ export function createRelayHealth(options = {}) {
     snapshot(nodeId) {
       const e = entries.get(nodeId);
       if (!e) return null;
+      if (staleAfterMs === null) { // default off: exact legacy shape
+        return Object.freeze({ successes: e.ok, failures: e.fail,
+          failureStreak: e.streak, ewmaLatencyMs: e.ewmaMs,
+          cooldownUntil: e.cooldownUntil, lastAt: e.lastAt });
+      }
+      const stale = isStale(e, now());
       return Object.freeze({ successes: e.ok, failures: e.fail,
-        failureStreak: e.streak, ewmaLatencyMs: e.ewmaMs,
-        cooldownUntil: e.cooldownUntil, lastAt: e.lastAt });
+        failureStreak: stale ? 0 : e.streak,
+        ewmaLatencyMs: stale ? null : e.ewmaMs,
+        cooldownUntil: e.cooldownUntil, lastAt: e.lastAt, stale });
     },
     get size() { return entries.size; },
   });
