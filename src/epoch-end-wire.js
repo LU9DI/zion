@@ -18,8 +18,10 @@
 // signatures and pre-handshake frames are destroyed by the transport,
 // a wrong-peer or malformed frame is rejected here with receiver
 // state unchanged. An accepted announcement only *reports* missing
-// seqs (bounded <=64/round by nackThrough); it emits no frames, so
-// partial/duplicate emission stays impossible -- delivery still goes
+// seqs (bounded <=64/round by nackThrough); it emits no frames
+// itself -- the onNack callback may answer with EPOCH_NACK via
+// src/epoch-nack-wire.js (same allowEpochEnd opt-in) -- so
+// partial/duplicate emission stays impossible: delivery still goes
 // through the reorder receiver, and a duplicate announcement after
 // completion reports missing: [] (idempotent). A far-future endSeq
 // from the expected peer caps at 64 and fails closed at the sender

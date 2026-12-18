@@ -43,13 +43,20 @@ const RELAY_TYPES = ['RELAY_REGISTER', 'RELAY_REGISTERED', 'RELAY_SEND', 'RELAY_
 // Origin-signed gossip hints (peer/chunk transitions); opt-in both ends,
 // see gossip-mesh.js. Reveals chunk/peer hashes to connected peers.
 const GOSSIP_TYPES = ['GOSSIP_EVENT'];
-// Epoch-end announcement (endSeq for nackThrough tail-loss recovery,
-// src/epoch-end-wire.js); opt-in both ends and genesis-only, because
-// the contract is an authenticated, identity-bound session -- legacy
+// Epoch-end announcement + epoch-nack return (endSeq for
+// nackThrough tail-loss recovery and the missing-seqs answer,
+// src/epoch-end-wire.js + src/epoch-nack-wire.js); opt-in both ends
+// behind the same allowEpochEnd flag and genesis-only, because the
+// contract is an authenticated, identity-bound session -- legacy
 // mode has no session binding, so any self-signed identity could
-// announce. Default off: EPOCH_END is neither sent nor dispatched,
-// and the legacy/default wire is byte-identical.
-const EPOCH_END_TYPES = ['EPOCH_END'];
+// announce or nack. Default off: neither type is sent nor
+// dispatched, and the legacy/default wire is byte-identical.
+const EPOCH_END_TYPES = ['EPOCH_END', 'EPOCH_NACK'];
+// Exact EPOCH_NACK shape: seqs strictly increasing uint32, cap 64
+// (the nackThrough/sender nack cap), no duplicates.
+const validEpochNackSeqs = seqs => Array.isArray(seqs) &&
+  seqs.length <= 64 && seqs.every((seq, i) => Number.isInteger(seq) &&
+    seq >= 0 && seq <= 0xffffffff && (i === 0 || seq > seqs[i - 1]));
 
 /** Rate-limit bucket key for a peer address: IPv4 /24, IPv6 /64
  * (IPv4-mapped IPv6 collapses to its IPv4 /24). Null for anything that
@@ -1050,19 +1057,24 @@ export class PeerTransport {
         catch { socket.destroy(); }
         return;
       }
-      // EPOCH_END contract, fail-closed even if a caller smuggled the
-      // type into a custom allowedTypes: only an opted-in transport on
-      // a genesis-authenticated session bound to the signing identity,
-      // with the exact {type, endSeq:uint32} shape, may dispatch it.
-      // Pre-handshake frames already died above; this also fences
-      // legacy mode and malformed announcements in non-official mode.
-      if (checked.payload?.type === 'EPOCH_END' &&
+      // EPOCH_END/EPOCH_NACK contract, fail-closed even if a caller
+      // smuggled a type into a custom allowedTypes: only an opted-in
+      // transport on a genesis-authenticated session bound to the
+      // signing identity, with the exact shape ({type, endSeq:uint32}
+      // or {type, seqs:uint32[<=64] strictly increasing}), may
+      // dispatch it. Pre-handshake frames already died above; this
+      // also fences legacy mode and malformed frames in non-official
+      // mode.
+      if ((checked.payload?.type === 'EPOCH_END' ||
+           checked.payload?.type === 'EPOCH_NACK') &&
           (!this.allowEpochEnd || !this.genesis || !session?.authenticated ||
            session.boundNodeId !== checked.nodeId ||
            Reflect.ownKeys(checked.payload).length !== 2 ||
-           !Number.isInteger(checked.payload.endSeq) ||
-           checked.payload.endSeq < 0 ||
-           checked.payload.endSeq > 0xffffffff)) {
+           (checked.payload.type === 'EPOCH_END'
+             ? (!Number.isInteger(checked.payload.endSeq) ||
+                checked.payload.endSeq < 0 ||
+                checked.payload.endSeq > 0xffffffff)
+             : !validEpochNackSeqs(checked.payload.seqs)))) {
         socket.destroy(); return;
       }
       if (!this.allowedTypes.has(checked.payload?.type)) { socket.destroy(); return; }
@@ -1214,6 +1226,11 @@ export class PeerTransport {
          !Number.isInteger(payload.endSeq) || payload.endSeq < 0 ||
          payload.endSeq > 0xffffffff)) {
       throw new TypeError('EPOCH_END requires allowEpochEnd and an exact {type, endSeq:uint32} payload');
+    }
+    if (payload?.type === 'EPOCH_NACK' &&
+        (!this.allowEpochEnd || Reflect.ownKeys(payload).length !== 2 ||
+         !validEpochNackSeqs(payload.seqs))) {
+      throw new TypeError('EPOCH_NACK requires allowEpochEnd and an exact {type, seqs:uint32[<=64] strictly increasing} payload');
     }
     if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.type !== 'string' || !this.allowedTypes.has(payload.type)) throw new TypeError('Unsupported protocol message type');
     // One canonicalisation pass yields both the exact payload size and the signed frame. The size check keeps its

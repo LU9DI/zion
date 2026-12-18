@@ -1,6 +1,6 @@
 const HEX32 = /^[a-f0-9]{32}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
-const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT', 'CONTENT_REVOCATION', 'PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE', 'NAT_PROBE_REQUEST', 'NAT_PROBE_RESPONSE', 'GOSSIP_EVENT', 'EPOCH_END',
+const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT', 'CONTENT_REVOCATION', 'PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE', 'NAT_PROBE_REQUEST', 'NAT_PROBE_RESPONSE', 'GOSSIP_EVENT', 'EPOCH_END', 'EPOCH_NACK',
   'RELAY_REGISTER', 'RELAY_REGISTERED', 'RELAY_SEND', 'RELAY_DELIVER',
   'RELAY_RESULT', 'RELAY_KEY_QUERY', 'RELAY_KEY']);
 
@@ -249,6 +249,16 @@ export function validateProtocolOperation(payload, { genesis, now = Date.now() }
       return exactKeys(payload, ['type', 'endSeq']) &&
         int(payload.endSeq, 0, 0xffffffff)
         ? { ok: true } : fail('invalid-epoch-end');
+    case 'EPOCH_NACK':
+      // Shape only: opt-in (allowEpochEnd), genesis session binding,
+      // expected-peer and retransmit budget checks belong to the
+      // transport/epoch-nack-wire. Seqs strictly increasing (no
+      // duplicates), cap 64 (the nackThrough/sender nack cap).
+      return exactKeys(payload, ['type', 'seqs']) &&
+        Array.isArray(payload.seqs) && payload.seqs.length <= 64 &&
+        payload.seqs.every((seq, i) => int(seq, 0, 0xffffffff) &&
+          (i === 0 || seq > payload.seqs[i - 1]))
+        ? { ok: true } : fail('invalid-epoch-nack');
     case 'RELAY_REGISTER':
       return (exactKeys(payload, ['type', 'requestId']) ||
           exactKeys(payload, ['type', 'requestId', 'e2eKey'])) &&

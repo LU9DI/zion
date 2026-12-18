@@ -54,7 +54,8 @@ test('epoch-end is opt-in, genesis-only, shape-valid in official mode', () => {
   assert.equal(on.allowedTypes.has('EPOCH_END'), true);
   // Default/legacy types unchanged by the flag.
   assert.deepEqual([...off.allowedTypes].sort(),
-    [...on.allowedTypes].filter(t => t !== 'EPOCH_END').sort());
+    [...on.allowedTypes].filter(t => t !== 'EPOCH_END' &&
+      t !== 'EPOCH_NACK').sort());
   const genesis = { limits: { maxMessageBytes: 65536, maxTtlMs: 3600000 },
     replay: { maxClockSkewMs: 30000 } };
   assert.deepEqual(validateProtocolOperation(
