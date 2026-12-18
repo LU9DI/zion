@@ -1,0 +1,61 @@
+# Zion canary cloud-only: 2 GitHub Actions runners (peers) + Render Free hub.
+# No Lucas PC/phone. 72h ACCUMULATED in <=5h windows, never continuous.
+# R$0: public repo included minutes + Render Free existing workspace.
+# Requires repo secret ZION_CANARY_TOKEN (same value as Render env, set by Lucas).
+name: Zion canary cloud window (72h accumulated)
+on:
+  workflow_dispatch:
+    inputs:
+      duration_min:
+        description: Window minutes (max 295)
+        required: true
+        default: "295"
+  schedule:
+    - cron: "7 */5 * * *"
+permissions:
+  contents: read
+concurrency:
+  group: zion-canary-cloud-window
+  cancel-in-progress: false
+jobs:
+  peer:
+    strategy:
+      fail-fast: false
+      matrix:
+        role: [node3-actions-a, node3-actions-b]
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run canary peer window via Render hub
+        env:
+          ZION_CANARY_TOKEN: ${{ secrets.ZION_CANARY_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$ZION_CANARY_TOKEN" || { echo "missing repo secret ZION_CANARY_TOKEN"; exit 2; }
+          DUR="${{ inputs.duration_min || '295' }}"
+          node scripts/canary-zero-cost-node.mjs --execute \
+            --role=${{ matrix.role }} \
+            --hub=wss://zion-canary-hub.onrender.com/canary \
+            --duration-min="$DUR" \
+            --interval-ms=30000 \
+            --distinct-asns=2 \
+            --run-id=cloud-${{ github.run_id }} \
+            --commit-sha=${{ github.sha }} \
+            --out=canary-${{ matrix.role }}.jsonl \
+            --manifest-out=evidence-manifest-${{ matrix.role }}.json
+      - name: Upload window evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zion-canary-cloud-${{ github.run_id }}-${{ matrix.role }}
+          path: |
+            canary-${{ matrix.role }}.jsonl
+            evidence-manifest-${{ matrix.role }}.json
+          if-no-files-found: warn
+          retention-days: 90
