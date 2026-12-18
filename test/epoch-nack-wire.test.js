@@ -336,3 +336,53 @@ test('forged / pre-handshake / wrong-peer / default-off are rejected', async t =
   await waitFor(() => legacySeen.length === 1);
   assert.deepEqual(legacySeen, ['PING']);
 });
+
+test('sendNack splits a uint32-wrap nackThrough report into wire runs', () => {
+  // Regression: nackThrough crossing the wrap yields non-increasing
+  // missing seqs; sendNack used to throw malformed, stalling tail-loss
+  // recovery exactly at the boundary. Wire frames stay strictly
+  // increasing, one per run.
+  const rx = createReorderReceiver({ enabled: true, seed: 7,
+    startSeq: 0xfffffffe });
+  const report = rx.nackThrough(2);
+  assert.deepEqual(report.missing, [0xfffffffe, 0xffffffff, 0, 1, 2]);
+  assert.equal(isValidNackSeqs(report.missing), false);
+  const fake = { allowEpochEnd: true, sent: [],
+    send(socket, payload) { this.sent.push(payload); return true; } };
+  const wire = new EpochNackWire({ transport: fake,
+    expectedPeerNodeId: createNodeIdentity().nodeId, enabled: true });
+  const results = wire.sendNack({}, report);
+  assert.deepEqual(fake.sent, [
+    { type: 'EPOCH_NACK', seqs: [0xfffffffe, 0xffffffff] },
+    { type: 'EPOCH_NACK', seqs: [0, 1, 2] }]);
+  assert.equal(results.length, 2);
+  assert.equal(wire.snapshot().nacksSent, 2);
+  // Buffered cells around the wrap: sparse missing still splits once.
+  wire.sendNack({}, [0xfffffff0, 5]);
+  assert.deepEqual(fake.sent[2], { type: 'EPOCH_NACK', seqs: [0xfffffff0] });
+  assert.deepEqual(fake.sent[3], { type: 'EPOCH_NACK', seqs: [5] });
+  // Non-wrap reorders/duplicates/oversize stay malformed, nothing sent.
+  const before = fake.sent.length;
+  for (const bad of [[5, 3], [9, 9], [0, 0x80000000],
+      Array.from({ length: 65 }, (_, i) => i), [1.5], [-1], 'x', null]) {
+    assert.throws(() => wire.sendNack({}, bad), /malformed/);
+  }
+  assert.equal(fake.sent.length, before);
+  // Sender side accepts each run and retransmits exactly those cells.
+  const tx = createRetransmitSender({ enabled: true,
+    maxRetainedCells: 256 });
+  const enc = createCellCodec({ enabled: true, seed: 7,
+    startSeq: 0xfffffffe });
+  const cells = [...enc.encode([new Uint8Array(20000).fill(3)]),
+    ...enc.flush()];
+  assert.deepEqual(cells.map(seqOf), report.missing);
+  cells.forEach(c => tx.record(c));
+  assert.throws(() => createCellCodec({ enabled: true, startSeq: -1 }),
+    /startSeq/);
+  const senderWire = new EpochNackWire({ transport: fake, sender: tx,
+    expectedPeerNodeId: wire.expectedPeerNodeId, enabled: true });
+  const got = fake.sent.slice(0, 2).flatMap(frame =>
+    senderWire.handleFrame(frame,
+      { fromNodeId: wire.expectedPeerNodeId }).cells.map(seqOf));
+  assert.deepEqual(got, report.missing);
+});

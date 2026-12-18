@@ -23,8 +23,10 @@
 // idempotent at delivery (the reorder receiver drops duplicate
 // cells); it still counts against the budget, and an empty seqs list
 // is an accepted no-op. Note: seqs must be strictly increasing, so a
-// nackThrough report crossing the uint32 wrap boundary must be split
-// by the caller into increasing runs before sendNack.
+// nackThrough report crossing the uint32 wrap boundary (missing seqs
+// like [4294967294, 4294967295, 0, 1]) is split by sendNack into
+// strictly increasing runs, one EPOCH_NACK frame each; the wire
+// format itself never carries a non-increasing list.
 const HASH = /^[a-f0-9]{64}$/;
 const KNOWN = ['transport', 'sender', 'expectedPeerNodeId',
   'onRetransmit', 'enabled', 'maxNackFramesPerWindow',
@@ -35,6 +37,29 @@ export function isValidNackSeqs(seqs) {
   return Array.isArray(seqs) && seqs.length <= MAX_EPOCH_NACK_SEQS &&
     seqs.every((seq, i) => Number.isInteger(seq) && seq >= 0 &&
       seq <= 0xffffffff && (i === 0 || seq > seqs[i - 1]));
+}
+
+/**
+ * Split a receiver nack report into wire-valid strictly increasing
+ * runs. A report is valid iff it is <=64 uint32 seqs in stream order:
+ * every step moves forward modulo 2^32 by 1..2^31-1 (so a descent is
+ * only the single uint32 wrap, never an arbitrary reorder like
+ * [5, 3], whose forward step is ~2^32). Returns null when malformed;
+ * [] splits to one empty run (the accepted no-op frame).
+ */
+export function splitNackSeqs(seqs) {
+  if (!Array.isArray(seqs) || seqs.length > MAX_EPOCH_NACK_SEQS ||
+      seqs.some(seq => !Number.isInteger(seq) || seq < 0 ||
+        seq > 0xffffffff)) return null;
+  if (seqs.length === 0) return [[]];
+  const runs = [[seqs[0]]];
+  for (let i = 1; i < seqs.length; i++) {
+    const step = (seqs[i] - seqs[i - 1]) >>> 0;
+    if (step === 0 || step > 0x7fffffff) return null;
+    if (seqs[i] < seqs[i - 1]) runs.push([]);
+    runs[runs.length - 1].push(seqs[i]);
+  }
+  return runs.length <= 2 ? runs : null;
 }
 
 export class EpochNackWire {
@@ -104,13 +129,20 @@ export class EpochNackWire {
       throw new Error('epoch-nack wire: disabled, refusing to nack');
     }
     const seqs = Array.isArray(nack) ? nack : nack?.missing;
-    if (!isValidNackSeqs(seqs)) {
+    const runs = splitNackSeqs(seqs);
+    if (!runs) {
       throw new RangeError('epoch-nack wire: malformed nack seqs');
     }
-    const result = this.transport.send(socket,
-      { type: 'EPOCH_NACK', seqs: [...seqs] });
-    this.stats.nacksSent++;
-    return result;
+    // One frame per increasing run (two only across the uint32 wrap).
+    // If a later run's send is refused, earlier runs already sent are
+    // safe: retransmission is idempotent and re-announcement retries.
+    const results = runs.map(run => {
+      const result = this.transport.send(socket,
+        { type: 'EPOCH_NACK', seqs: [...run] });
+      this.stats.nacksSent++;
+      return result;
+    });
+    return results.length === 1 ? results[0] : results;
   }
 
   /**

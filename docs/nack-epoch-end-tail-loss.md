@@ -127,9 +127,14 @@ default false). Contract, fail-closed at every layer:
   (no duplicates), cap 64 (the `nackThrough`/sender nack cap). The
   transport destroys inbound / refuses outbound `EPOCH_NACK` whenever
   the flag is off, even if the type is smuggled into a custom
-  `allowedTypes`; default/legacy wire is unchanged. A nackThrough
-  report crossing the uint32 wrap boundary must be split by the
-  caller into strictly increasing runs before `sendNack`.
+  `allowedTypes`; default/legacy wire is unchanged. A `nackThrough`
+  report crossing the uint32 wrap (missing `[4294967294, 4294967295,
+  0, 1]`) is split by `sendNack` into one strictly increasing frame
+  per run (`splitNackSeqs`); non-wrap reorders (e.g. `[5, 3]`) stay
+  malformed and send nothing. The cell codec encoder gained the
+  matching opt-in `startSeq` (default 0, byte-identical) so the wrap
+  is reachable/testable without 2^32 cells; seq increments wrap
+  modulo 2^32 like the receiver/decoder.
 - The sender bridge additionally requires the nacker to be the one
   expected peer for that sender: a forged frame (tampered after
   signing), a correctly signed pre-handshake frame, and a fully
