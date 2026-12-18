@@ -1,0 +1,65 @@
+# SPEC ONLY — not an active workflow. Copy to
+# .github/workflows/canary-zero-cost.yml only on Lucas approval
+# (the Muse GitHub app cannot push workflow files; GPT/Lucas can).
+# Node 3 = temporary client/relay-test only: no stable inbound address,
+# no secrets beyond the canary token passed as a repo secret by Lucas,
+# windows of at most 5h (timeout-minutes: 300, under the 6h Actions cap).
+# R$0 rule: run ONLY while the repository is on included/free Actions
+# minutes with no billing method charged; if a window would be billed,
+# do not dispatch it. Accumulated window hours are reported separately
+# from continuous hours in the manifest — never merged.
+name: Zero-cost canary node3 window (spec)
+on:
+  workflow_dispatch:
+    inputs:
+      duration_min:
+        description: Window length in minutes (max 300)
+        required: true
+        default: "300"
+      peers:
+        description: "Comma-separated host:port of node1/node2 (operator-supplied)"
+        required: true
+      run_id:
+        description: Canary run id shared by the three nodes
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: canary-zero-cost-node3
+  cancel-in-progress: false
+jobs:
+  node3-window:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run node3 client window (max 5h)
+        env:
+          ZION_CANARY_TOKEN: ${{ secrets.ZION_CANARY_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$ZION_CANARY_TOKEN"
+          node scripts/canary-zero-cost-node.mjs --execute \
+            --role=node3-actions \
+            --duration-min="${{ inputs.duration_min }}" \
+            --peers="${{ inputs.peers }}" \
+            --run-id="${{ inputs.run_id }}" \
+            --commit-sha="${{ github.sha }}" \
+            --distinct-asns=3 \
+            --out=canary-node3.jsonl \
+            --manifest-out=evidence-manifest.json
+      - name: Upload window evidence (JSONL + evidence_manifest/v1)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-zero-cost-${{ inputs.run_id }}-${{ github.run_id }}
+          path: |
+            canary-node3.jsonl
+            evidence-manifest.json
+          if-no-files-found: warn
+          retention-days: 30
