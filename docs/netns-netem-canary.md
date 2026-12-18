@@ -41,70 +41,84 @@ Run full profile via workflow_dispatch `full=true`, or locally:
 `sudo node scripts/netns-netem.mjs --full --out manifest.json`
 (cleanup of namespaces/bridge always runs).
 
-## External 72h canary: approval packet (Lucas gate, NOT launched)
+## External canary: 100% R$0 architecture (Lucas decision, NOT launched)
 
-Nothing here creates an account, registers a card, spends, or deploys.
-Zero cost is the default (`budgetCapUsd: 0`); the US$ 60 hard ceiling
-only enters with Lucas approving the exact amount, provider and
-window. Any card/upgrade/charge demand on the zero route = stop
-(kill criterion 10), never pay to keep a host alive.
+No card, no Oracle/GCP account, no cloud signup at all. Three real
+distinct networks/ASNs, absolute zero cost:
 
-Proposed topology (3 distinct networks, 72h):
-
-| node | host | network | target cost | confirm before H0 |
+| node | host | network | cost | notes |
 |---|---|---|---|---|
-| 1 | Lucas PC | residential ISP | 0 | on for 72h, NAT/IP, firewall peer port only to nodes 2–3 |
-| 2 | Oracle Always Free | Oracle cloud | 0 | account already exists? signup may demand a card; capacity/region; idle reclaim |
-| 3a | GCP e2-micro free tier | Google cloud | 0 | account already exists? signup may demand a card; eligible region; external IPv4/egress may leave the free quota |
-| 3b | phone on 4G/5G (alternative to 3a) | mobile carrier, distinct ASN | 0 | battery, data, carrier NAT; shorter run or declared restriction |
+| 1 | Lucas PC | residential fiber/Wi-Fi | R$0 | listen + probe; peer port firewalled to nodes 2-3 |
+| 2 | phone/device on 4G/5G, Wi-Fi OFF | mobile carrier, distinct ASN | R$0 | light script (e.g. Termux + Node); battery/data declared |
+| 3 | GitHub Actions `ubuntu-latest` runner, windows <= 5h | runner network | R$0 | temporary client/relay-test only; OR a third PC on another network |
 
-If Oracle/GCP require a card to open the account and Lucas does not
-approve that exact step, the zero route is PC + phone + a volunteer
-machine in a third network, or the canary waits. Diversity is never
-relaxed to fit a free tier.
+Node 3 windows respect the 6h Actions job cap (`timeout-minutes: 300`).
+R$0 rule: dispatch a window only while it runs on included/free Actions
+minutes with nothing billed; if a window would be charged, do not run
+it — use the third-PC alternative or wait. Any card/charge demand
+anywhere = stop, never pay to keep the canary alive.
 
-CA and identity: root CA **offline**, off all 3 hosts, in Lucas
-custody; SHA-256 fingerprint recorded in the authorization before
-H0; per-host leaf >= 96h delivered out-of-band (never in git/chat);
-renewal started >= 24h before expiry; revocation via trust manifest;
-suspected root compromise = total kill + new CA for any rerun.
+### Light node script (nodes 1 and 2, also node 3 client)
 
-Kill criteria (response <= 15 min, kill-switch then shut down;
-evidence is never retroactively "fixed"): unauthenticated admission
->= 1; accepted manifest rollback; availability < 0.99 over a rolling
-6h window; suspected host compromise; suspected CA compromise;
-cost > 0 on the zero route (or > approved cap on a paid route);
-secret in log/evidence; `corruptedBytes > 0`; unrecovered fragment
-after a drill; machine owner revokes consent; card/upgrade demanded
-to keep a host alive. Full thresholds/drills: `docs/canary-runbook.md`,
-`docs/external-canary-72h.md`, `docs/canary-evidence-ledger.md`.
-
-**Do not expose `scripts/netns-node.mjs` externally.** It is an
-unauthenticated fragment probe for namespaces on one host (binds
-`0.0.0.0`, no peer identity); it is not the canary node. The external
-canary runs the authenticated relay-first node from the runbook,
-peer port firewalled to the other two hosts, health loopback-only
-via tunnel, hourly ledger 0..71, manifest re-issue <= 45 min.
-
-Per host, only after approval (placeholders, nothing executed):
+`scripts/canary-zero-cost-node.mjs` — zero dependencies, no heavy
+install. Dry-run by default (launches nothing); execution requires
+`--execute` plus `ZION_CANARY_TOKEN` (>= 32 chars, shared out-of-band,
+never committed). HMAC-authenticated messages, monotonic sequence per
+session (replay refused), bounded message size, fragment SHA-256
+integrity. Local JSONL log records latency, drops, reconnects with
+backoff, local-address (IP) changes, and fragment integrity; after a
+drop/IP change the same fragment is resent until acked (recovery).
+Gate logic in `src/canary-zero-cost.js`, tests
+`test/canary-zero-cost.test.js`.
 
 ```bash
-git clone <zion-repo> zion-canary && cd zion-canary
-git checkout <approved-full-sha>   # frozen, clean tree
-node --version                     # >= 20
-# identity/CA leaf arrives out-of-band; never via git/chat
-# start the authenticated canary node per docs/canary-runbook.md with
-# the approved runId, peers = the other two hosts, relay-first;
-# record H0, hourly ledger and cumulative cost (= 0 on zero route)
+# node 1 (PC) and node 2 (phone 4G/5G, Wi-Fi off) — only on Lucas go:
+ZION_CANARY_TOKEN=<out-of-band> node scripts/canary-zero-cost-node.mjs \
+  --execute --role=node1-pc --port=9472 --peers=<node2-host>:9472 \
+  --duration-min=<window> --distinct-asns=3 \
+  --out=canary-node1.jsonl --manifest-out=evidence-manifest.json
+# node 2: same with --role=node2-phone
 ```
 
-Emergency stop per host: stop the node process, close the peer port
-in the firewall, preserve logs/ledger for the final manifest.
+### Node 3 workflow specification
 
-Decisions only Lucas can make, in order: (1) topology 3a GCP vs 3b
-phone and the 72h window with the PC on; (2) Oracle/GCP accounts
-already exist, or approve opening one and any card registration, or
-keep the no-cloud zero route; (3) strict zero vs paid cap <= US$ 60
-(exact amount); (4) offline CA root custody + fingerprint for the
-authorization; (5) frozen canary SHA + runId; (6) license —
-`licenseSpdx` stays `null` until the final dual-license decision.
+`docs/canary-zero-cost-workflow.yml` is the reviewed specification
+(`workflow_dispatch`, `timeout-minutes: 300`, `ubuntu-latest`, node3
+client/relay-test only, uploads JSONL + `evidence_manifest/v1` artifact
+at the end of every window). It is intentionally NOT under
+`.github/workflows/` yet: the Muse GitHub app lacks Workflows
+permission, so activation is a Lucas/GPT copy step after approval.
+Nothing is dispatched by this document.
+
+### Blocking criteria (fail-closed, fixed before launch)
+
+- `corruptedBytes == 0` — a single corrupted byte fails the run.
+- Fragment recovery 100%: every fragment sent is recovered/acked,
+  including resends after drops.
+- Recovery after drop / 4G IP change 100%: every drill (real drop or
+  IP change, plus at least one deliberate drill per node pair)
+  recovers; zero drills recorded = fail (unproven, not passed).
+- Unauthenticated admitted == 0; replay refused.
+- Cost exactly R$0, no card used, no cloud account created.
+- Three distinct ASNs attested by the operator before H0.
+- Hours recorded honestly, always as two separate numbers:
+  accumulated hours across windows AND longest continuous hours, with
+  session count and gaps. "72h accumulated in windows" is a different
+  claim from "72h continuous" and is never reported as continuous
+  (`summarizeSessions` claim label enforces this; a mismatched claim
+  fails the gate). Reaching 72h accumulated via <= 5h Actions windows
+  takes at least 15 windows; continuous 72h requires nodes 1+2 (and a
+  third PC instead of Actions) actually up for 72h unbroken.
+
+Best possible verdict is `pass-with-restrictions` (Actions windows,
+phone carrier NAT/battery, residential uptime, `licenseSpdx: null`).
+Kill criteria from the previous packet still apply: unauthenticated
+admission, corrupted bytes, unrecovered fragment, secret in log,
+owner revokes consent, or any charge/card demand — stop first,
+preserve logs, never retroactively fix evidence.
+
+Decisions only Lucas can make: (1) launch window and node 2 device/
+data plan; (2) node 3 = Actions windows vs third PC, and confirming
+Actions minutes are free for this repo; (3) token custody out-of-band;
+(4) frozen canary SHA + runId; (5) license — `licenseSpdx` stays
+`null` until the final dual-license decision.
