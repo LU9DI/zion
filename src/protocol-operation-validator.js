@@ -1,6 +1,6 @@
 const HEX32 = /^[a-f0-9]{32}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
-const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT', 'CONTENT_REVOCATION', 'PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE', 'NAT_PROBE_REQUEST', 'NAT_PROBE_RESPONSE', 'GOSSIP_EVENT', 'EPOCH_END', 'EPOCH_NACK',
+const TYPES = new Set(['PING', 'PONG', 'STORE_CHUNK', 'GET_CHUNK', 'CHUNK_DATA', 'MANIFEST', 'STORE_REQUEST', 'STORE_RECEIPT', 'STORE_REJECTED', 'HAVE_CHUNK', 'HAVE_CHUNK_RESULT', 'CONTENT_REVOCATION', 'PEER_ANNOUNCE', 'PEER_EXCHANGE_REQUEST', 'PEER_EXCHANGE_RESPONSE', 'NAT_PROBE_REQUEST', 'NAT_PROBE_RESPONSE', 'GOSSIP_EVENT', 'EPOCH_END', 'EPOCH_NACK', 'EPOCH_CELL',
   'RELAY_REGISTER', 'RELAY_REGISTERED', 'RELAY_SEND', 'RELAY_DELIVER',
   'RELAY_RESULT', 'RELAY_KEY_QUERY', 'RELAY_KEY']);
 
@@ -259,6 +259,19 @@ export function validateProtocolOperation(payload, { genesis, now = Date.now() }
         payload.seqs.every((seq, i) => int(seq, 0, 0xffffffff) &&
           (i === 0 || seq > payload.seqs[i - 1]))
         ? { ok: true } : fail('invalid-epoch-nack');
+    case 'EPOCH_CELL': {
+      // Shape only: opt-in (allowEpochCells), genesis session binding,
+      // expected-peer and cell budget checks belong to the
+      // transport/epoch-cell-wire; CRC/seq/stream validation belongs
+      // to the reorder receiver. One fixed 4096 B shaped cell,
+      // canonical base64, magic/version pinned.
+      if (!exactKeys(payload, ['type', 'cell']) ||
+          !canonicalBase64(payload.cell)) return fail('invalid-epoch-cell');
+      const bytes = Buffer.from(payload.cell, 'base64');
+      return bytes.length === 4096 && bytes[0] === 0x5a &&
+        bytes[1] === 0x43 && bytes[2] === 1
+        ? { ok: true } : fail('invalid-epoch-cell');
+    }
     case 'RELAY_REGISTER':
       return (exactKeys(payload, ['type', 'requestId']) ||
           exactKeys(payload, ['type', 'requestId', 'e2eKey'])) &&
