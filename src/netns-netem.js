@@ -24,11 +24,16 @@ export const NETNS_GATE = Object.freeze({
   nodes: 3, costUsd: 0,
 });
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
-const stable = (v) => Array.isArray(v)
-  ? `[${v.map(stable).join(',')}]`
+/** Digest binding one manifest section (config/ledger/metrics). */
+export function netnsArtifactDigest(name, value) {
+  const body = stableStringify(value);
+  return { name, sha256: sha256(body), bytes: Buffer.byteLength(body) };
+}
+export const stableStringify = (v) => Array.isArray(v)
+  ? `[${v.map(stableStringify).join(',')}]`
   : v && typeof v === 'object'
     ? `{${Object.keys(v).sort().map((k) =>
-        `${JSON.stringify(k)}:${stable(v[k])}`).join(',')}}`
+        `${JSON.stringify(k)}:${stableStringify(v[k])}`).join(',')}}`
     : JSON.stringify(v);
 
 /** Judge one N1-N4 run. Fail-closed: any missing stage blocks. */
@@ -67,7 +72,7 @@ export function buildNetnsManifest({ runId, commitSha, inputsSha256,
     throw new TypeError('provenance {dirty:false, inputsSha256} required');
   const gate = judgeNetnsRun(stages);
   const config = { scope: 'netns-netem-single-host', externalWanProven: false,
-    nodes: NETNS_GATE.nodes, mode: mode ?? 'ci',
+    nodes: NETNS_GATE.nodes, mode: mode === 'full' ? 'full' : 'ci-scaled',
     profiles: NETNS_PROFILES.map(({ id, label, netem }) =>
       ({ id, label, netem })) };
   const metrics = { stages,
@@ -76,8 +81,7 @@ export function buildNetnsManifest({ runId, commitSha, inputsSha256,
       a + (s.fragmentsRecovered ?? 0), 0),
     fragmentsTotal: stages.reduce((a, s) => a + (s.fragmentsTotal ?? 0), 0),
     actualCostUsd: 0 };
-  const artifact = (name, value) => ({ name,
-    sha256: sha256(stable(value)), bytes: Buffer.byteLength(stable(value)) });
+  const ledger = stages;
   return { manifest: { schema: 'evidence_manifest/v1',
       runKind: 'netns-netem', runId, commitSha,
       createdAt: new Date().toISOString(),
@@ -86,7 +90,14 @@ export function buildNetnsManifest({ runId, commitSha, inputsSha256,
       provenance: { dirty: false, inputsSha256: inputsSha256.toLowerCase(),
         environment: { node: process.version, platform: process.platform,
           arch: process.arch } },
-      config, metrics,
-      artifacts: [artifact('config', config), artifact('metrics', metrics)] },
+      licenseSpdx: null,
+      config, ledger, metrics,
+      restrictionsDeclared: [
+        'single host, 3 namespaces: no distinct host/ISP/NAT/jurisdiction proven',
+        'external 72h canary not run; this evidence authorizes no spend, account, card or deploy',
+        'licenseSpdx is null: no license text applied'],
+      artifacts: [netnsArtifactDigest('config', config),
+        netnsArtifactDigest('ledger', ledger),
+        netnsArtifactDigest('metrics', metrics)] },
     gate };
 }

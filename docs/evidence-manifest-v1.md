@@ -35,3 +35,17 @@ pública nem o canário 72h, e essas restrições são forçadas pelo
 validador. Claim externo, bind fora de `127.0.0.1`, modo pago ou
 limiar afrouxado ⇒ `blocked`. `pass` continua reservado ao manifesto
 limpo do canário externo.
+
+## runKind netns-netem (mesma porteira, teto de veredito)
+
+`runKind: 'netns-netem'` (docs/netns-netem-canary.md, estágios
+N1–N4 em 3 namespaces + `tc netem` num único host) passa por este
+mesmo validador: custo exatamente zero, perfis/durações exatamente
+os pré-registrados, `ledger` idêntico a `metrics.stages` (anti
+cherry-picking), hashes de `config`/`ledger`/`metrics` recalculados
+das seções amarradas, `corruptedBytes` 0, recuperação de fragmentos
+100% em todo estágio, partição N4 observada, `licenseSpdx: null` e
+restrições forçadas pelo validador — teto é
+`pass-with-restrictions`, nunca `pass`: namespaces num host não
+provam hosts/ISP/NAT/jurisdições distintos nem o canário externo
+72h, e essa evidência não autoriza gasto, conta, cartão ou deploy.
