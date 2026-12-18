@@ -18,6 +18,15 @@
 //   'pass'                  zero errors AND zero restrictions.
 // A restriction can never be silently upgraded to pass, and a blocked
 // manifest can never be downgraded to restrictions.
+//
+// runKind 'local-wan' (order: stabilization -> local WAN -> 72h canary)
+// goes through this same gate with its own pre-fixed limits below, but
+// it can NEVER earn a plain 'pass': loopback + simulated impairment
+// does not prove external WAN, NAT traversal, public reachability or
+// the 72h canary, so those restrictions are forced by the validator
+// itself (not merely declared), cost must be exactly zero, and any
+// external-WAN claim or non-loopback bind is blocked. Plain 'pass'
+// remains reserved for a clean external-canary manifest.
 import { validateExternalCanaryConfig, evaluateExternalCanary72h }
   from './external-canary-72h.js';
 import { validateCanaryEvidenceLedger } from './canary-evidence-ledger.js';
@@ -31,8 +40,24 @@ export const EVIDENCE_MANIFEST_LIMITS = Object.freeze({
   nearLatencyShare: 0.9,         // above 90% of a latency ceiling
   lowCostHeadroomShare: 0.1,     // headroom below 10% of cap
 });
-const TOP_KEYS = ['schema', 'runId', 'commitSha', 'createdAt', 'cost',
-  'config', 'ledger', 'metrics', 'artifacts', 'restrictionsDeclared'];
+// Pre-fixed local-WAN limits, set before any run: a config may tighten
+// a threshold, never loosen it. Latency/error ceilings mirror the
+// canary's so local evidence is comparable, not easier.
+export const LOCAL_WAN_LIMITS = Object.freeze({
+  minNodes: 3, maxNodes: 9, minProbesPerLink: 5, maxProbesPerLink: 100,
+  maxErrorRate: 0.01, minDeliveryShare: 0.99,
+  maxLatencyP50Ms: 250, maxLatencyP95Ms: 750, maxLatencyP99Ms: 1_500,
+  maxRecoveryMs: 15_000, maxUnauthenticatedAdmitted: 0,
+  maxBudgetCapUsd: 0, // local WAN is zero-cost by definition
+});
+export const LOCAL_WAN_FORCED_RESTRICTIONS = Object.freeze([
+  'local-loopback-only: external WAN not proven',
+  'simulated impairment (in-process delay/drop), not a real LAN/WAN path',
+  'does not prove NAT traversal, public reachability, or the 72h canary',
+]);
+const TOP_KEYS = ['schema', 'runKind', 'runId', 'commitSha', 'createdAt',
+  'cost', 'config', 'ledger', 'metrics', 'artifacts',
+  'restrictionsDeclared'];
 const COST_KEYS = ['mode', 'budgetCapUsd', 'actualCostUsd',
   'spendApprovedByOperator'];
 const SECRET_KEY = /private[-_]?key|secret|password|token|credential/i;
@@ -47,6 +72,145 @@ function scanSecrets(v, path, err) {
     scanSecrets(v[k], `${path}.${String(k)}`, err);
   }
 }
+
+const LW_CFG_KEYS = ['scope','externalWanProven','bindHost','nodes',
+  'probesPerLink','impairment','thresholds'];
+const LW_IMP_KEYS = ['baseDelayMs','jitterMs','dropEvery','seed','maxAttempts'];
+const LW_THR_KEYS = ['maxErrorRate','minDeliveryShare','maxLatencyP50Ms',
+  'maxLatencyP95Ms','maxLatencyP99Ms','maxRecoveryMs'];
+const LW_LED_KEYS = ['phase','probeOk','probeTotal',
+  'unauthenticatedAdmitted','cumulativeCostUsd'];
+const LW_MET_KEYS = ['probeOk','probeTotal','attempts','simulatedDrops',
+  'retries','errorRate','deliveryShare','latencyP50Ms','latencyP95Ms',
+  'latencyP99Ms','recoveryMs','recoveryProbeFailures',
+  'unauthenticatedAdmitted','replayRejected','actualCostUsd'];
+const intIn = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
+
+// Local-WAN sub-gate. Fail-closed; every claim beyond loopback blocks.
+function validateLocalWan(m, c, err, res) {
+  const L = LOCAL_WAN_LIMITS;
+  for (const r of LOCAL_WAN_FORCED_RESTRICTIONS) res(r);
+  if (!plain(c) || c.mode !== 'zero' || c.budgetCapUsd !== 0 ||
+      c.actualCostUsd !== 0)
+    err('local-wan must be exactly zero-cost (mode zero, cap 0, actual 0)');
+  const cfg = m.config;
+  if (!plain(cfg)) { err('config required'); return null; }
+  for (const k of Reflect.ownKeys(cfg))
+    if (!LW_CFG_KEYS.includes(k)) err(`unknown config field: ${String(k)}`);
+  if (cfg.scope !== 'loopback-simulated-wan')
+    err("config.scope must be exactly 'loopback-simulated-wan'");
+  if (cfg.externalWanProven !== false)
+    err('config.externalWanProven must be false: local run proves no external WAN');
+  if (cfg.bindHost !== '127.0.0.1')
+    err("config.bindHost must be '127.0.0.1' (loopback only)");
+  if (!intIn(cfg.nodes, L.minNodes, L.maxNodes))
+    err(`config.nodes must be an integer in [${L.minNodes}, ${L.maxNodes}]`);
+  if (!intIn(cfg.probesPerLink, L.minProbesPerLink, L.maxProbesPerLink))
+    err(`config.probesPerLink must be an integer in [${L.minProbesPerLink}, ${L.maxProbesPerLink}]`);
+  const imp = cfg.impairment;
+  if (!plain(imp)) err('config.impairment required');
+  else {
+    for (const k of Reflect.ownKeys(imp))
+      if (!LW_IMP_KEYS.includes(k)) err(`unknown impairment field: ${String(k)}`);
+    if (!num(imp.baseDelayMs) || imp.baseDelayMs < 0 || imp.baseDelayMs > 200)
+      err('impairment.baseDelayMs must be in [0, 200]');
+    if (!num(imp.jitterMs) || imp.jitterMs < 0 || imp.jitterMs > 200)
+      err('impairment.jitterMs must be in [0, 200]');
+    if (!(imp.dropEvery === 0 || intIn(imp.dropEvery, 3, 1000)))
+      err('impairment.dropEvery must be 0 (none) or an integer >= 3');
+    if (!Number.isInteger(imp.seed)) err('impairment.seed (integer) required');
+    if (!intIn(imp.maxAttempts, 1, 5))
+      err('impairment.maxAttempts must be an integer in [1, 5]');
+    if (imp.baseDelayMs === 0 && imp.jitterMs === 0 && imp.dropEvery === 0)
+      res('no impairment simulated: clean loopback only');
+  }
+  const t = cfg.thresholds;
+  if (!plain(t)) err('config.thresholds required');
+  else {
+    for (const k of Reflect.ownKeys(t))
+      if (!LW_THR_KEYS.includes(k)) err(`unknown threshold: ${String(k)}`);
+    for (const k of LW_THR_KEYS) {
+      if (!num(t[k])) { err(`thresholds.${k} required (number)`); continue; }
+      if (k.startsWith('min') ? t[k] < L[k] : t[k] > L[k])
+        err(`thresholds.${k} ${t[k]} loosens pre-fixed limit ${L[k]}`);
+    }
+  }
+  // Ledger: exactly baseline + recovery rows, zero cost throughout.
+  const led = m.ledger;
+  if (!Array.isArray(led) || led.length !== 2 ||
+      led[0]?.phase !== 'baseline' || led[1]?.phase !== 'recovery')
+    err("ledger must be exactly [{phase:'baseline'},{phase:'recovery'}]");
+  else for (const row of led) {
+    if (!plain(row)) { err('ledger row must be an object'); continue; }
+    for (const k of Reflect.ownKeys(row))
+      if (!LW_LED_KEYS.includes(k)) err(`unknown ledger field: ${String(k)}`);
+    if (!intIn(row.probeTotal, 1, 1_000_000) ||
+        !intIn(row.probeOk, 0, row.probeTotal ?? -1))
+      err(`ledger.${row.phase}: 0 <= probeOk <= probeTotal required`);
+    if (row.unauthenticatedAdmitted !== 0)
+      err(`ledger.${row.phase}: unauthenticatedAdmitted must be 0`);
+    if (row.cumulativeCostUsd !== 0)
+      err(`ledger.${row.phase}: cumulativeCostUsd must be 0`);
+  }
+  if (Array.isArray(led) && intIn(cfg.nodes, L.minNodes, L.maxNodes) &&
+      intIn(cfg.probesPerLink, L.minProbesPerLink, L.maxProbesPerLink)) {
+    const want = cfg.nodes * (cfg.nodes - 1) * cfg.probesPerLink;
+    if (led[0]?.probeTotal !== want)
+      err(`ledger.baseline.probeTotal ${led[0]?.probeTotal} != nodes*(nodes-1)*probesPerLink ${want}`);
+    if (!(led[1]?.probeTotal >= cfg.nodes - 1))
+      err('ledger.recovery.probeTotal must cover every peer of the restarted node');
+  }
+  const met = m.metrics;
+  if (!plain(met)) { err('metrics required'); return null; }
+  for (const k of Reflect.ownKeys(met))
+    if (!LW_MET_KEYS.includes(k)) err(`unknown metrics field: ${String(k)}`);
+  // Cross-consistency: aggregates are exactly the ledger sums.
+  if (Array.isArray(led)) {
+    const sum = (f) => led.reduce((a, r) => a + (num(r?.[f]) ? r[f] : NaN), 0);
+    for (const k of ['probeOk','probeTotal','unauthenticatedAdmitted'])
+      if (met[k] !== sum(k)) err(`metrics.${k} ${met[k]} != ledger sum ${sum(k)}`);
+  }
+  if (num(met.probeOk) && num(met.probeTotal) && met.probeTotal > 0) {
+    const share = met.probeOk / met.probeTotal;
+    if (!num(met.deliveryShare) || Math.abs(met.deliveryShare - share) > 1e-9)
+      err('metrics.deliveryShare inconsistent with probeOk/probeTotal');
+    if (!num(met.errorRate) || Math.abs(met.errorRate - (1 - share)) > 1e-9)
+      err('metrics.errorRate inconsistent with probeOk/probeTotal');
+  } else err('metrics.probeOk/probeTotal required');
+  if (!intIn(met.attempts, 0, 10_000_000) ||
+      !intIn(met.simulatedDrops, 0, met.attempts ?? -1) ||
+      met.retries !== met.attempts - met.probeTotal)
+    err('metrics attempts/simulatedDrops/retries inconsistent');
+  if (met.actualCostUsd !== 0) err('metrics.actualCostUsd must be 0');
+  if (met.unauthenticatedAdmitted !== L.maxUnauthenticatedAdmitted)
+    err('metrics.unauthenticatedAdmitted must be 0');
+  if (!intIn(met.recoveryProbeFailures, 1, 1000))
+    err('recovery drill must observe >= 1 failed probe while node is down');
+  if (!intIn(met.replayRejected, 1, 1000))
+    err('replay drill must reject >= 1 replayed frame');
+  // Pre-fixed thresholds (config may only have tightened them).
+  const thr = plain(t) ? t : {};
+  const check = (name, ok) => { if (!ok) err(`metrics check failed: ${name}`); };
+  check('errorRate', num(met.errorRate) &&
+    met.errorRate <= Math.min(L.maxErrorRate, thr.maxErrorRate ?? Infinity));
+  check('deliveryShare', num(met.deliveryShare) &&
+    met.deliveryShare >= Math.max(L.minDeliveryShare, thr.minDeliveryShare ?? 0));
+  for (const [k, lim] of [['latencyP50Ms','maxLatencyP50Ms'],
+      ['latencyP95Ms','maxLatencyP95Ms'],['latencyP99Ms','maxLatencyP99Ms']])
+    check(k, num(met[k]) && met[k] >= 0 &&
+      met[k] <= Math.min(L[lim], thr[lim] ?? Infinity));
+  if (num(met.latencyP50Ms) && num(met.latencyP95Ms) && num(met.latencyP99Ms) &&
+      !(met.latencyP50Ms <= met.latencyP95Ms &&
+        met.latencyP95Ms <= met.latencyP99Ms))
+    err('latency percentiles must satisfy p50 <= p95 <= p99');
+  check('recoveryMs', num(met.recoveryMs) && met.recoveryMs >= 0 &&
+    met.recoveryMs <= Math.min(L.maxRecoveryMs, thr.maxRecoveryMs ?? Infinity));
+  return { nodes: cfg.nodes ?? null, errorRate: met.errorRate ?? null,
+    deliveryShare: met.deliveryShare ?? null,
+    latencyP95Ms: met.latencyP95Ms ?? null,
+    recoveryMs: met.recoveryMs ?? null, externalWanProven: false };
+}
+
 
 export function validateEvidenceManifest(m, limits = EVIDENCE_MANIFEST_LIMITS) {
   const errors = [], restrictions = [];
@@ -63,6 +227,10 @@ export function validateEvidenceManifest(m, limits = EVIDENCE_MANIFEST_LIMITS) {
     if (!TOP_KEYS.includes(k)) err(`unknown field: ${String(k)}`);
   if (m.schema !== EVIDENCE_MANIFEST_SCHEMA)
     err(`schema must be exactly '${EVIDENCE_MANIFEST_SCHEMA}'`);
+  const localWan = m.runKind === 'local-wan';
+  if (m.runKind !== undefined && !localWan &&
+      m.runKind !== 'external-canary-72h')
+    err(`unknown runKind: ${String(m.runKind)}`);
   if (typeof m.runId !== 'string' || !m.runId.trim() || /[<>]/.test(m.runId))
     err('runId required (non-placeholder)');
   if (!/^[0-9a-f]{40}$/i.test(m.commitSha ?? ''))
@@ -96,34 +264,40 @@ export function validateEvidenceManifest(m, limits = EVIDENCE_MANIFEST_LIMITS) {
   }
 
   // Sub-gates: config, ledger and metrics each fail closed on their own.
-  const cfg = validateExternalCanaryConfig(m.config);
-  if (!cfg.ok) cfg.errors.forEach((e) => err(`config: ${e}`));
-  if (plain(m.config) && m.config.runId !== m.runId)
-    err('runId mismatch manifest vs config');
-  if (plain(c) && plain(m.config) && c.budgetCapUsd !== m.config.budgetCapUsd)
-    err('budgetCapUsd mismatch manifest cost vs config');
-  const cap = plain(m.config) ? m.config.budgetCapUsd : undefined;
-  const led = validateCanaryEvidenceLedger(m.ledger, cap);
-  if (!led.ok) led.errors.forEach((e) => err(`ledger: ${e}`));
-  const met = evaluateExternalCanary72h(m.metrics, cap);
-  if (!met.pass)
-    for (const [k, v] of Object.entries(met.checks))
-      if (!v) err(`metrics check failed: ${k}`);
+  let cap, led, met, localSummary = null;
+  if (localWan) {
+    cap = 0;
+    localSummary = validateLocalWan(m, c, err, res);
+  } else {
+    const cfg = validateExternalCanaryConfig(m.config);
+    if (!cfg.ok) cfg.errors.forEach((e) => err(`config: ${e}`));
+    if (plain(m.config) && m.config.runId !== m.runId)
+      err('runId mismatch manifest vs config');
+    if (plain(c) && plain(m.config) && c.budgetCapUsd !== m.config.budgetCapUsd)
+      err('budgetCapUsd mismatch manifest cost vs config');
+    cap = plain(m.config) ? m.config.budgetCapUsd : undefined;
+    led = validateCanaryEvidenceLedger(m.ledger, cap);
+    if (!led.ok) led.errors.forEach((e) => err(`ledger: ${e}`));
+    met = evaluateExternalCanary72h(m.metrics, cap);
+    if (!met.pass)
+      for (const [k, v] of Object.entries(met.checks))
+        if (!v) err(`metrics check failed: ${k}`);
 
-  // Cross-consistency: aggregates must be exactly the ledger's sums,
-  // so a good aggregate cannot hide a bad hour (or vice versa).
-  if (Array.isArray(m.ledger) && plain(m.metrics)) {
-    const sum = (f) => m.ledger.reduce((s, r) => s + (num(r?.[f]) ? r[f] : NaN), 0);
-    const pairs = [['controlOk', sum('controlOk')], ['controlTotal', sum('controlTotal')],
-      ['probeOk', sum('probeOk')], ['probeTotal', sum('probeTotal')],
-      ['unauthenticatedAdmitted', sum('unauthenticatedAdmitted')]];
-    for (const [k, v] of pairs)
-      if (m.metrics[k] !== v) err(`metrics.${k} ${m.metrics[k]} != ledger sum ${v}`);
-    const finalCost = m.ledger.at(-1)?.cumulativeCostUsd;
-    if (num(finalCost) && m.metrics.actualCostUsd !== finalCost)
-      err(`metrics.actualCostUsd ${m.metrics.actualCostUsd} != ledger final cost ${finalCost}`);
-    if (plain(c) && num(finalCost) && c.actualCostUsd !== finalCost)
-      err(`cost.actualCostUsd ${c.actualCostUsd} != ledger final cost ${finalCost}`);
+    // Cross-consistency: aggregates must be exactly the ledger's sums,
+    // so a good aggregate cannot hide a bad hour (or vice versa).
+    if (Array.isArray(m.ledger) && plain(m.metrics)) {
+      const sum = (f) => m.ledger.reduce((s, r) => s + (num(r?.[f]) ? r[f] : NaN), 0);
+      const pairs = [['controlOk', sum('controlOk')], ['controlTotal', sum('controlTotal')],
+        ['probeOk', sum('probeOk')], ['probeTotal', sum('probeTotal')],
+        ['unauthenticatedAdmitted', sum('unauthenticatedAdmitted')]];
+      for (const [k, v] of pairs)
+        if (m.metrics[k] !== v) err(`metrics.${k} ${m.metrics[k]} != ledger sum ${v}`);
+      const finalCost = m.ledger.at(-1)?.cumulativeCostUsd;
+      if (num(finalCost) && m.metrics.actualCostUsd !== finalCost)
+        err(`metrics.actualCostUsd ${m.metrics.actualCostUsd} != ledger final cost ${finalCost}`);
+      if (plain(c) && num(finalCost) && c.actualCostUsd !== finalCost)
+        err(`cost.actualCostUsd ${c.actualCostUsd} != ledger final cost ${finalCost}`);
+    }
   }
 
   // Artifacts: the three evidence pieces must be present and hashed;
@@ -154,7 +328,7 @@ export function validateEvidenceManifest(m, limits = EVIDENCE_MANIFEST_LIMITS) {
   }
 
   // Near-threshold margins: passing, but only just -> restriction.
-  if (!errors.length) {
+  if (!errors.length && !localWan) {
     const avail = Math.min(met.measured.control ?? 1, met.measured.probe ?? 1,
       led.summary?.worstRolling6h ?? 1);
     if (avail < 0.99 + limits.nearAvailabilityMargin)
@@ -169,6 +343,10 @@ export function validateEvidenceManifest(m, limits = EVIDENCE_MANIFEST_LIMITS) {
     if (c?.mode === 'paid')
       res('paid run: verdict covers this run only, not a standing spend approval');
   }
+  if (localWan) return done({ runId: m.runId ?? null,
+    commitSha: m.commitSha ?? null, runKind: 'local-wan',
+    costMode: c?.mode ?? null, actualCostUsd: c?.actualCostUsd ?? null,
+    budgetCapUsd: 0, ...(localSummary ?? { externalWanProven: false }) });
   return done({ runId: m.runId ?? null, commitSha: m.commitSha ?? null,
     costMode: c?.mode ?? null, actualCostUsd: c?.actualCostUsd ?? null,
     budgetCapUsd: cap ?? null, availability: led.summary?.availability ?? null,

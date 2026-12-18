@@ -24,3 +24,14 @@ Restrição nunca sobe para pass em silêncio; bloqueado nunca desce para
 restrição. Um passe (com ou sem restrição) é evidência para decisão do
 operador sobre alpha fechado; não autoriza gasto futuro, não prova NAT
 direto e não torna modo público padrão.
+
+## runKind local-wan (mesma porteira, teto de veredito)
+
+`runKind: 'local-wan'` (docs/local-wan.md) passa por este mesmo
+validador com limiares pré-fixados próprios (`LOCAL_WAN_LIMITS`,
+custo exatamente zero), mas **nunca** recebe `pass` limpo: loopback +
+impairment simulado não prova WAN externa, NAT, alcançabilidade
+pública nem o canário 72h, e essas restrições são forçadas pelo
+validador. Claim externo, bind fora de `127.0.0.1`, modo pago ou
+limiar afrouxado ⇒ `blocked`. `pass` continua reservado ao manifesto
+limpo do canário externo.
