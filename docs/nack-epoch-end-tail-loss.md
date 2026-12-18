@@ -111,3 +111,50 @@ Suite: `test/epoch-end-wire.test.js` 4/4. Not wired into
 bootstrap-join by default; loopback proves the contract, not
 WAN/NAT/skew, and this does not replace the external 72h canary
 (Lucas gate: hosts/cost/CA/genesis/TTL).
+
+## Authenticated epoch-nack return wire (opt-in flag, default off)
+
+`EPOCH_NACK {seqs:uint32[<=64]}` closes the loop the endSeq wire left
+open: `EpochEndWire.onNack` produced a `nackThrough` report on the
+receiver with no wire back to the sender. It rides the same
+`allowEpochEnd` opt-in (default off, both ends, genesis required --
+legacy mode has no session binding, so any self-signed identity could
+nack), wired by `src/epoch-nack-wire.js` (`EpochNackWire`, `enabled`
+default false). Contract, fail-closed at every layer:
+
+- Exact shape inbound, outbound and in the official-mode operation
+  validator: only `{type, seqs}`, seqs strictly increasing uint32
+  (no duplicates), cap 64 (the `nackThrough`/sender nack cap). The
+  transport destroys inbound / refuses outbound `EPOCH_NACK` whenever
+  the flag is off, even if the type is smuggled into a custom
+  `allowedTypes`; default/legacy wire is unchanged. A nackThrough
+  report crossing the uint32 wrap boundary must be split by the
+  caller into strictly increasing runs before `sendNack`.
+- The sender bridge additionally requires the nacker to be the one
+  expected peer for that sender: a forged frame (tampered after
+  signing), a correctly signed pre-handshake frame, and a fully
+  authenticated wrong-peer nack are all rejected before
+  `createRetransmitSender.handleNack`, sender state unchanged.
+- Only retained cells are retransmitted: a seq never retained or
+  already evicted fails the whole nack closed atomically (no partial
+  retransmit) and consumes no budget. Anti-amplification: accepted
+  nacks are bounded per peer by a frame+cell budget per window
+  (defaults 32 frames / 1024 cells / 60 s, configurable); over-budget
+  nacks are rejected before `handleNack`, state unchanged. A
+  duplicate nack retransmits the same retained cells and the reorder
+  receiver drops every duplicate (idempotent delivery, still counted
+  against the budget); an empty seqs list is an accepted no-op.
+
+Measured (loopback genesis sessions, deterministic): 300000 B frame
+= 74 cells, last 70 withheld, `nack()` blind, no partial emission;
+round 1 `EPOCH_END` -> `EPOCH_NACK` 64 seqs (`complete:false`) ->
+64 cells retransmitted, still no emission; round 2 re-announce ->
+`EPOCH_NACK` 6 seqs (`complete:true`) -> recovered byte-exact
+exactly once (70 cells retransmitted total, exact withheld seqs).
+Duplicate announcement after completion sent no new `EPOCH_NACK` and
+re-emitted nothing; a duplicate `EPOCH_NACK` (6 seqs) retransmitted
+6 cells, all dropped as duplicates, still one delivery. Suites:
+`test/epoch-nack-wire.test.js` 4/4, `test/epoch-end-wire.test.js`
+4/4. Not wired into bootstrap-join by default; loopback proves the
+contract, not WAN/NAT/skew, and this does not replace the external
+72h canary (Lucas gate: hosts/cost/CA/genesis/TTL).
