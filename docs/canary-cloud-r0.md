@@ -26,3 +26,8 @@ deliberado no meio da janela, sessões por conexão e gate pelo ASN
 declarado, teto `pass-with-restrictions` mantido. Anotações Node 20
 das actions v4 são só aviso; atualizar actions exige permissão
 Workflows (via GPT).
+
+## Agregação das janelas
+Manifestos dos artefatos são somados por `scripts/canary-aggregate-manifests.mjs`
+(união de horas, gaps, corrompidos, recovery, drills, tráfego, R$0, teto
+2 ASN, fail-closed) — ver `docs/canary-manifest-aggregator.md`.
