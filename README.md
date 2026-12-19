@@ -38,6 +38,21 @@ cargo test --locked
 
 Run these commands on a clean checkout and retain the CI results for the exact commit being evaluated. The repository commits `package-lock.json` and `Cargo.lock`; the Rust sidecar is tested locally and through CI, but application-level quota accounting is not the same as an OS-enforced quota. Unix directory sync and bounded reads improve local crash behavior; they do not certify cross-platform power-loss durability or resistance to coordinated distributed attacks.
 
+### Test-speed protocol (canary validation ladder)
+
+`tools/test-speed/` holds the local validation-ladder protocol for the
+72h canary (pre-flight → 5 min smoke → ~45 min short window → 295 min
+window), with early-stop checkpoints, safe cache reuse, and cheap
+premise estimators. **Triage/smoke always credits 0h** (rule of
+2026-12-19, protecting the 72h counter): no triage stage ever adds
+hours; only the valid-window aggregator sums, recomputing from raw
+metrics, and only for a complete valid canary window with the
+structural gate open. That gate remains **BLOCKED** (worst-case
+exposure 5.75% vs the 1.0% ceiling, premises unmeasured) and the
+canary stands at **0/72h**; this protocol triggers no cloud smoke,
+workflow, or deploy. Details and tests: [tools/test-speed/README.md](tools/test-speed/README.md)
+(`python3 -m unittest` there; also covered by `npm test`).
+
 Install/use steps and the pre-launch checklist: [docs/LAUNCH_CHECKLIST.md](docs/LAUNCH_CHECKLIST.md). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [pesquisa/auditorias/AUDIT_CURRENT_ZION.md](pesquisa/auditorias/AUDIT_CURRENT_ZION.md) for architecture, contribution rules, security assumptions, known gaps, and release gates.
 
 Consumer apps can call `ZionClient.upload()` and `ZionClient.download()` instead of orchestrating encryption and chunking directly. The client screens input locally, encrypts chunks with AES-256-GCM before passing them to a pluggable storage adapter, and keeps the file key outside the manifest. Do not use the in-memory adapter for real data. Production use requires a configured, integrated, and independently verified storage path and key-management flow.

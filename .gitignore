@@ -12,3 +12,4 @@ coverage/
 *.pem
 *.key
 !test/fixtures/**/*.pem
+__pycache__/
