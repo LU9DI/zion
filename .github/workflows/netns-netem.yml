@@ -64,7 +64,7 @@ jobs:
 
       - name: Upload evidence manifest
         if: always() && hashFiles('netns-netem-manifest.json') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: netns-netem-manifest-${{ github.run_id }}
           path: netns-netem-manifest.json
