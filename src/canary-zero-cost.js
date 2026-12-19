@@ -54,7 +54,12 @@ export function evaluateZeroCostCanary(m = {}) {
   const hours = summarizeSessions(m.sessions ?? []);
   const checks = {
     zeroCost: m.costBrl === 0 && m.cardUsed === false && m.cloudAccountCreated === false,
-    distinctNetworks: Number(m.distinctAsns) >= 3,
+    // Cloud-only topology declares 2 ASNs (Actions + Render) in its design
+    // doc and caps verdict at pass-with-restrictions; PC/phone topology
+    // declares 3. Gate checks the declared count is met, never silently
+    // upgrades a 2-ASN window to a 3-network claim.
+    distinctNetworks: Number(m.distinctAsns) >= 2
+      && Number(m.distinctAsns) >= Number(m.expectedDistinctAsns ?? 3),
     corruptedBytesZero: m.corruptedBytes === 0,
     fragmentRecovery100: m.fragmentsSent > 0 && m.fragmentsRecovered === m.fragmentsSent,
     recoveryAfterDropOrIpChange:
