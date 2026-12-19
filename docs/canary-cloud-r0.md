@@ -15,3 +15,14 @@ Repo GitHub → Settings → Secrets and variables → Actions → New repositor
 
 ## Critérios bloqueantes
 0 bytes corrompidos; recuperação peer-ack 100%; drill de queda por janela (restart de peer entre janelas conta como gap+recuperação, registrado); tráfego ≤500 MB; custo R$0 exato; claim acumulado ≠ contínuo.
+
+## Falha da janela 1 (run 50373562906) e correção
+Ambos os peers rodaram os 295 min completos e saíram com exit 1 no fim:
+um único probe perdido condenava `fragmentsRecovered == fragmentsSent`
+para sempre, janela limpa tinha zero drills (gate de recuperação
+impossível) e o gate exigia 3 ASNs contra os 2 declarados acima.
+Correção: retry com seq novo (hub recusa replay do mesmo seq), drill
+deliberado no meio da janela, sessões por conexão e gate pelo ASN
+declarado, teto `pass-with-restrictions` mantido. Anotações Node 20
+das actions v4 são só aviso; atualizar actions exige permissão
+Workflows (via GPT).
