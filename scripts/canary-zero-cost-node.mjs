@@ -44,7 +44,7 @@ const metrics = {
   costBrl: 0, cardUsed: false, cloudAccountCreated: false, distinctAsns: Number(args['distinct-asns'] ?? 0), // operator-attested, verified out-of-band
   corruptedBytes: 0, fragmentsSent: 0, fragmentsRecovered: 0,
   dropOrIpChangeDrills: 0, dropOrIpChangeRecovered: 0, unauthenticatedAdmitted: 0,
-  probes: 0, probeAttempts: 0, probeErrors: 0, reconnects: 0, deliberateDrills: 0,
+  probes: 0, probeAttempts: 0, probeErrors: 0, probesPeerEnded: 0, reconnects: 0, deliberateDrills: 0,
   expectedDistinctAsns: Number(args['distinct-asns'] ?? 0), ipChanges: 0, latencyMs: [], trafficBytes: 0, trafficCapBytes, hubSpokeDeclared: Boolean(hub), renderExistingWorkspace: Boolean(hub), newAccountCreated: false,
 };
 const keepaliveMin = Math.min(10, Math.max(5, Number(args['keepalive-min'] ?? 7)));
@@ -106,10 +106,33 @@ if (hub) {
   const sessions = [];
   let seq = 0; let backoffMs = 1000; let pendingDrill = false;
   const drillAtMs = startedMs + (durationMin * 60000) / 2;
+  // Stop probing a tail before the deadline so the last probe can finish
+  // and the manifest is written inside the window. The outer reconnect
+  // loop must use the same bound: with the raw deadline it busy-reconnected
+  // thousands of times in the tail (zero-length sessions, ~400 KB traffic
+  // in a 1-min local window, manifests the aggregator rejects).
+  const probeDeadline = deadline - Math.min(20000, durationMin * 15000);
+  // A no-peer reply is instant, so retrying immediately burns every
+  // attempt in milliseconds while the other peer is still starting or
+  // reconnecting after the simultaneous drill drop (short window
+  // 50423157647: both peers exit 1). Retry the logical probe, with a
+  // pause between attempts, for a bounded budget inside the interval;
+  // a peer absent past the budget still fails the probe honestly.
+  const retryBudgetMs = Math.min(60000, Math.max(6000, intervalMs - 5000));
+  // Matrix peers start seconds apart, so the later peer would probe
+  // after the earlier peer's window ended and fail on no-peer through
+  // no network fault. A bye fragment (sentinel seq, relayed opaquely
+  // by the unchanged hub, acked like any fragment, never counted as a
+  // probe) tells the other peer this window ended; a probe already in
+  // flight then is logged and excluded via probesPeerEnded instead of
+  // poisoning fragment recovery. A peer that dies without bye still
+  // fails probes honestly.
+  const BYE_SEQ = Number.MAX_SAFE_INTEGER;
+  let peerEnded = false;
   let deliberateDrillDone = false;
   const accountTraffic = (n) => { metrics.trafficBytes += n;
     if (metrics.trafficBytes > trafficCapBytes) { log('traffic-cap-exceeded-aborting', { trafficBytes: metrics.trafficBytes }); process.exit(3); } };
-  while (Date.now() < deadline) {
+  while (Date.now() < probeDeadline && !peerEnded) {
     const session = crypto.randomUUID();
     const ws = new WebSocket(hub);
     const pending = new Map();
@@ -122,6 +145,7 @@ if (hub) {
       const { mac, ...rest } = msg;
       if (!mac || sign(JSON.stringify(rest)) !== mac) { log('bad-mac-refused', {}); return; }
       if (msg.type === 'relayed-fragment') {
+        if (msg.seq === BYE_SEQ) { peerEnded = true; log('peer-window-ended', { from: msg.from ?? null }); }
         const body = Buffer.from(msg.payloadB64 ?? '', 'base64');
         const sha = crypto.createHash('sha256').update(body).digest('hex');
         const ok = sha === msg.sha256;
@@ -132,7 +156,7 @@ if (hub) {
         // input; never dispatch through it unchecked. Only a validated
         // in-range integer seq may resolve a pending probe, and the
         // resolver is invoked as a plain local function reference.
-        if (Number.isSafeInteger(msg.seq) && msg.seq >= 0 && msg.seq <= seq) {
+        if (Number.isSafeInteger(msg.seq) && msg.seq >= 0 && (msg.seq <= seq || msg.seq === BYE_SEQ)) {
           const resolvePending = pending.get(msg.seq);
           pending.delete(msg.seq);
           if (typeof resolvePending === 'function') resolvePending(msg);
@@ -142,7 +166,12 @@ if (hub) {
     await new Promise((res) => { ws.onopen = () => { open = true; res(); };
       ws.onerror = () => res(); setTimeout(res, 15000); });
     if (!open) {
-      metrics.probeErrors += 1; metrics.dropOrIpChangeDrills += 1;
+      // One drill per outage episode, recoverable by the next peer-ack
+      // (pendingDrill): counting every failed reconnect with no pending
+      // flag made recovery mathematically impossible after a hub cold
+      // start, dooming an otherwise perfect window.
+      metrics.probeErrors += 1;
+      if (!pendingDrill) { metrics.dropOrIpChangeDrills += 1; pendingDrill = true; }
       log('hub-connect-failed', { backoffMs });
       await new Promise((r) => setTimeout(r, backoffMs));
       backoffMs = Math.min(backoffMs * 2, 60000); metrics.reconnects += 1;
@@ -154,7 +183,7 @@ if (hub) {
     log('hub-connected', { hub });
     let dropped = false;
     ws.onclose = () => { dropped = true; };
-    while (Date.now() < deadline - Math.min(20000, durationMin * 15000) && !dropped && ws.readyState === 1) {
+    while (Date.now() < probeDeadline && !dropped && !peerEnded && ws.readyState === 1) {
       // Deliberate mid-window drill: drop once, reconnect, and require a
       // later peer-ack to count recovery. Without it a clean window had
       // zero drills and failed the recovery gate by construction.
@@ -169,33 +198,63 @@ if (hub) {
       // Retry the SAME fragment: one lost/no-peer probe (e.g. startup
       // race before the other peer's hello) must not permanently doom a
       // 295-min window. Recovery counts once, attempts are logged.
-      let ack = null; let ok = false;
-      for (let attempt = 1; attempt <= 3 && !ok && !dropped && ws.readyState === 1; attempt += 1) {
+      let ack = null; let ok = false; let attempts = 0;
+      const retryUntil = Math.min(probeDeadline, Date.now() + retryBudgetMs);
+      for (let attempt = 1; !ok && !dropped && ws.readyState === 1; attempt += 1) {
+        attempts = attempt;
         metrics.probeAttempts += 1;
         // Fresh seq per attempt: hub replay protection refuses a resent
         // seq, so retrying the identical frame can never recover.
         const attemptSeq = seq; seq += 1;
         const attemptFrag = fragment(attemptSeq);
+        const ackTimeoutMs = Math.max(1000, Math.min(8000, retryUntil - Date.now()));
         const ackP = new Promise((res) => { pending.set(attemptSeq, res);
-          setTimeout(() => { pending.delete(attemptSeq); res(null); }, 8000); });
+          setTimeout(() => { pending.delete(attemptSeq); res(null); }, ackTimeoutMs); });
         send({ type: 'fragment', session, ...attemptFrag });
         ack = await ackP;
         frag.sha256 = attemptFrag.sha256;
         ok = ack?.type === 'peer-ack' && ack.ok === true && ack.sha256 === frag.sha256;
         if (!ok && ack?.type === 'peer-ack') metrics.corruptedBytes += 32;
         if (!ok) log('probe-attempt-failed', { seq: seq - 1, attempt, error: ack ? ack.type : 'timeout-or-no-peer' });
+        if (ok || dropped || peerEnded || ws.readyState !== 1 || Date.now() >= retryUntil) break;
+        // Pause so a starting/reconnecting peer can hello before the
+        // next attempt instead of exhausting retries in milliseconds.
+        await new Promise((r) => setTimeout(r, Math.min(1500, retryUntil - Date.now())));
       }
       const latencyMs = Date.now() - t0;
-      if (ok) { metrics.fragmentsRecovered += 1; if (pendingDrill) { metrics.dropOrIpChangeRecovered += 1; pendingDrill = false; log('drop-recovered', { seq }); } } else metrics.probeErrors += 1;
+      if (ok) { metrics.fragmentsRecovered += 1; if (pendingDrill) { metrics.dropOrIpChangeRecovered += 1; pendingDrill = false; log('drop-recovered', { seq }); } }
+      else if (peerEnded) {
+        // Peer announced its window ended while this probe was in
+        // flight: exclude it from the recovery denominator, loudly.
+        metrics.fragmentsSent -= 1; metrics.probes -= 1; metrics.probesPeerEnded += 1;
+        log('probe-excluded-peer-ended', { seq, attempts });
+      } else metrics.probeErrors += 1;
       metrics.latencyMs.push(latencyMs);
-      log('probe', { via: 'render-hub-wss', ok, latencyMs, seq, peer: ack?.from ?? null, error: ok ? null : 'unrecovered-after-retries' });
+      log('probe', { via: 'render-hub-wss', ok, latencyMs, seq, attempts, peer: ack?.from ?? null, error: ok ? null : 'unrecovered-after-retries' });
       connSession.endMs = Date.now();
-      const wait = Math.min(intervalMs, Math.max(0, deadline - Date.now()));
-      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      // Interruptible interval wait: a bye must not leave this peer
+      // connected (and accruing session time) for a whole interval
+      // after the other window already ended.
+      const waitUntil = Date.now() + Math.min(intervalMs, Math.max(0, deadline - Date.now()));
+      while (Date.now() < waitUntil && !dropped && !peerEnded) {
+        await new Promise((r) => setTimeout(r, Math.min(250, waitUntil - Date.now())));
+      }
+    }
+    if (!dropped && !peerEnded && ws.readyState === 1 && Date.now() >= probeDeadline) {
+      // Drain briefly so an in-flight peer probe still gets its ack,
+      // then announce window end; bye is never counted as a probe.
+      await new Promise((r) => setTimeout(r, 1000));
+      if (ws.readyState === 1 && !peerEnded) {
+        const byeAckP = new Promise((res) => { pending.set(BYE_SEQ, res);
+          setTimeout(() => { pending.delete(BYE_SEQ); res(null); }, 3000); });
+        send({ type: 'fragment', session, ...fragment(BYE_SEQ) });
+        const byeAck = await byeAckP;
+        log('peer-bye-sent', { acked: byeAck?.type === 'peer-ack' });
+      }
     }
     connSession.endMs = Date.now();
     try { ws.close(); } catch {}
-    if (Date.now() < deadline - Math.min(20000, durationMin * 15000)) {
+    if (Date.now() < probeDeadline && !peerEnded) {
       // Deliberate drill already counted at drop time; only an unexpected
       // drop counts here. Near deadline, stop instead of churn-reconnecting.
       if (!pendingDrill) { metrics.dropOrIpChangeDrills += 1; pendingDrill = true; }
@@ -204,21 +263,30 @@ if (hub) {
       await new Promise((r) => setTimeout(r, backoffMs));
     }
   }
+  // A connection that never lived long enough to probe is not evidence:
+  // drop zero-length sessions instead of emitting a manifest the
+  // aggregator must reject as session-interval invalid.
+  for (let i = sessions.length - 1; i >= 0; i -= 1) {
+    if (!(sessions[i].endMs > sessions[i].startMs)) sessions.splice(i, 1);
+  }
   const sorted = [...metrics.latencyMs].sort((a, b) => a - b);
   const pct = (q) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : null);
   const summary = { ...metrics, latencyMs: undefined, latencyP50Ms: pct(0.5), latencyP95Ms: pct(0.95), sessions };
   log('summary', summary);
+  const manifest = buildZeroCostManifest({ runId: String(args['run-id'] ?? `${role}-${startedMs}`),
+    commitSha: String(args['commit-sha'] ?? ''), metrics: { ...summary }, sessions });
+  manifest.metrics.claim = manifest.hours.claim;
+  manifest.evaluation = buildZeroCostManifest({ runId: manifest.runId, commitSha: manifest.commitSha,
+    metrics: manifest.metrics, sessions }).evaluation;
+  manifest.verdict = manifest.evaluation.verdict;
   if (manifestOut) {
-    const manifest = buildZeroCostManifest({ runId: String(args['run-id'] ?? `${role}-${startedMs}`),
-      commitSha: String(args['commit-sha'] ?? ''), metrics: { ...summary }, sessions });
-    manifest.metrics.claim = manifest.hours.claim;
-    manifest.evaluation = buildZeroCostManifest({ runId: manifest.runId, commitSha: manifest.commitSha,
-      metrics: manifest.metrics, sessions }).evaluation;
-    manifest.verdict = manifest.evaluation.verdict;
     fs.writeFileSync(manifestOut, `${JSON.stringify(manifest, null, 2)}\n`);
     log('manifest-written', { manifestOut, verdict: manifest.verdict, claim: manifest.hours.claim });
   }
-  process.exit(metrics.corruptedBytes === 0 && metrics.fragmentsRecovered === metrics.fragmentsSent ? 0 : 1);
+  // Exit follows the verdict, not fragment equality alone: hub down the
+  // whole window has fragmentsSent === fragmentsRecovered === 0 and used
+  // to exit 0 (green CI) with verdict fail.
+  process.exit(manifest.verdict === 'pass-with-restrictions' ? 0 : 1);
 }
 
 // Client side: probe each peer, reconnect with backoff, resend the same
