@@ -158,3 +158,13 @@ test('CLI: exit 0 in-progress, 2 on unreadable/invalid file', () => {
   const none = spawnSync(process.execPath, [cli], { encoding: 'utf8' });
   assert.equal(none.status, 2);
 });
+
+test('future-dated sessions are invalid: hours cannot be pre-claimed', () => {
+  const now = Date.now();
+  const future = manifest({ runId: 'cloud-future', startMs: now + H });
+  const agg = aggregateCanaryManifests([future], now);
+  assert.equal(agg.valid, false);
+  assert.equal(agg.verdict, 'fail');
+  assert.ok(agg.invalid[0].errors.includes('session-in-future'));
+  assert.equal(agg.totals.accumulatedHours, 0);
+});

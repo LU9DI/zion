@@ -27,6 +27,36 @@ declarado, teto `pass-with-restrictions` mantido. Anotações Node 20
 das actions v4 são só aviso; atualizar actions exige permissão
 Workflows (via GPT).
 
+## Falha da janela curta (run 50423157647) e correção
+Janela de 10 min pós-PR #249: ambos os peers exit 1. Causas reproduzidas
+localmente (hub + 2 peers, token sintético): (1) resposta `no-peer` é
+instantânea, então os 3 retries sem pausa queimavam em milissegundos
+enquanto o outro peer ainda subia ou reconectava do drill simultâneo;
+(2) o loop de reconexão usava o deadline cru e churnava milhares de
+sessões zero-length na cauda da janela (~400 KB de tráfego numa janela
+local de 1 min, manifesto rejeitado pelo agregador como
+`session-interval`); (3) o peer que começa depois sondava após o fim da
+janela do outro. Correção só no cliente (hub Render inalterado): retry
+do probe lógico com pausa e orçamento limitado dentro do intervalo,
+bound único de fim de sondagem, fragmento `bye` (seq sentinela, nunca
+contado como probe) com drain curto e exclusão explícita
+(`probesPeerEnded`) de probe em voo no fim da janela do peer, e descarte
+de sessões zero-length. Peer ausente a janela toda continua `fail`
+(controle negativo local). Horas acumuladas válidas até aqui: **0** —
+nenhuma janela passou; tempo de parede das runs falhas/cancelada não
+conta como evidência.
+
+Auditoria rodada 35 sobre essa correção achou e corrigiu mais três
+defeitos (testes de regressão locais hub+2 peers): hub fora a janela
+toda saía com exit 0 (CI verde) apesar do verdict `fail`
+(`fragmentsSent === fragmentsRecovered === 0`) — exit agora segue o
+verdict; cada reconexão falha contava um drill sem flag pendente,
+tornando a recuperação após cold start do hub matematicamente
+impossível — agora é um drill recuperável por episódio de queda; e o
+agregador aceitava sessões datadas no futuro — agora inválidas
+(`session-in-future`, tolerância de relógio de 5 min), horas não são
+pré-reivindicáveis. Horas válidas seguem **0**.
+
 ## Agregação das janelas
 Manifestos dos artefatos são somados por `scripts/canary-aggregate-manifests.mjs`
 (união de horas, gaps, corrompidos, recovery, drills, tráfego, R$0, teto

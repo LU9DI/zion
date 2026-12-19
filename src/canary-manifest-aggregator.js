@@ -44,7 +44,7 @@ const isObj = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 const round4 = (n) => Math.round(n * 10000) / 10000;
 const hoursOf = (ms) => round4(ms / 3600000);
 
-function validateManifest(m) {
+function validateManifest(m, nowMs) {
   const errors = [];
   if (!isObj(m)) return ['manifest-not-an-object'];
   if (m.schema !== 'evidence_manifest/v1') errors.push('schema');
@@ -83,6 +83,8 @@ function validateManifest(m) {
     if (!isObj(s) || !Number.isFinite(s.startMs) || !Number.isFinite(s.endMs)
       || s.endMs <= s.startMs) { errors.push('session-interval'); break; }
     if (s.endMs - s.startMs > CANARY_MAX_SESSION_MS) { errors.push('session-too-long'); break; }
+    // Hours cannot be claimed before they happen (5 min clock skew).
+    if (s.endMs > nowMs + 5 * 60000) { errors.push('session-in-future'); break; }
     if (prevEnd !== null && s.startMs < prevEnd) { errors.push('sessions-overlap-or-unordered'); break; }
     prevEnd = s.endMs;
   }
@@ -120,14 +122,14 @@ function unionSegments(sessions) {
   return segments;
 }
 
-export function aggregateCanaryManifests(manifests) {
+export function aggregateCanaryManifests(manifests, nowMs = Date.now()) {
   const list = Array.isArray(manifests) ? manifests : [];
   const invalid = [];
   const seen = new Set();
   const valid = [];
   let duplicatesIgnored = 0;
   list.forEach((m, index) => {
-    const errors = validateManifest(m);
+    const errors = validateManifest(m, nowMs);
     if (errors.length > 0) {
       invalid.push({ index, runId: isObj(m) && typeof m.runId === 'string' ? m.runId : null, errors });
       return;

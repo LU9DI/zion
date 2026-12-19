@@ -119,6 +119,33 @@ test('peer abuse guard rejects new identities after bounded peer table fills', (
   assert.equal(guard.reserve(id(), 10).reason, 'peer-capacity-or-identity-limit');
 });
 
+test('peer abuse guard reclaims old-day settled peers instead of locking out new peers forever', () => {
+  let now = 5 * 86_400_000;
+  const guard = new PeerAbuseGuard({ maxPeers: 3, now: () => now });
+  for (let i = 0; i < 3; i++) guard.reserve(id(), 10).commit();
+  // Same day: no eviction of today's entries.
+  assert.equal(guard.reserve(id(), 10).reason, 'peer-capacity-or-identity-limit');
+  // Next day (and far later): settled old-day entries are reclaimed.
+  now = 6 * 86_400_000;
+  assert.equal(guard.reserve(id(), 10).ok, true);
+});
+
+test('peer abuse guard never prunes an active reservation or under clock rollback', () => {
+  let now = 5 * 86_400_000;
+  const guard = new PeerAbuseGuard({ maxPeers: 1, maxDailyBytesPerPeer: 100, now: () => now });
+  const held = guard.reserve(id(), 80);
+  assert.equal(held.ok, true);
+  now = 6 * 86_400_000; // active reservation crosses midnight: not prunable
+  assert.equal(guard.reserve(id(), 10).reason, 'peer-capacity-or-identity-limit');
+  held.commit();
+  assert.equal(guard.reserve(id(), 10).ok, true);
+  // Rollback: entries recorded on a later day keep their quota/table slot.
+  const rolled = new PeerAbuseGuard({ maxPeers: 1, now: () => now });
+  assert.equal(rolled.reserve(id(), 10).ok, true);
+  now = 4 * 86_400_000;
+  assert.equal(rolled.reserve(id(), 10).reason, 'peer-capacity-or-identity-limit');
+});
+
 test('coordinator rejects uploads before contacting peers when fair-share quota is exhausted', async () => {
   const { ReplicationCoordinator } = await import('../src/replication-coordinator.js');
   const identity = createNodeIdentity();

@@ -109,7 +109,18 @@ export class PeerAbuseGuard {
     if (!NODE_ID.test(nodeId ?? '')) return null;
     const day = Math.floor(this.now() / DAY_MS); let state = this.peers.get(nodeId);
     if (!state) {
-      if (this.peers.size >= this.maxPeers) return null;
+      if (this.peers.size >= this.maxPeers) {
+        // Mirror PersistentPeerAbuseGuard: reclaim only old-day entries
+        // with no live reservation, or maxPeers Sybil identities seen on
+        // one day would lock out every new peer forever. Entries from
+        // today, with active reservations, or ahead of a rolled-back
+        // clock (state.day > day) are never pruned. Only on the full
+        // path, so normal reserves stay O(1).
+        for (const [knownId, known] of this.peers) {
+          if (known.day < day && known.active === 0) this.peers.delete(knownId);
+        }
+        if (this.peers.size >= this.maxPeers) return null;
+      }
       state = { day, bytes: 0, requests: 0, active: 0 }; this.peers.set(nodeId, state);
     }
     // A backward clock adjustment must not grant a fresh daily allowance.
