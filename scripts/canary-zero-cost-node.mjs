@@ -44,7 +44,8 @@ const metrics = {
   costBrl: 0, cardUsed: false, cloudAccountCreated: false, distinctAsns: Number(args['distinct-asns'] ?? 0), // operator-attested, verified out-of-band
   corruptedBytes: 0, fragmentsSent: 0, fragmentsRecovered: 0,
   dropOrIpChangeDrills: 0, dropOrIpChangeRecovered: 0, unauthenticatedAdmitted: 0,
-  probes: 0, probeErrors: 0, reconnects: 0, ipChanges: 0, latencyMs: [], trafficBytes: 0, trafficCapBytes, hubSpokeDeclared: Boolean(hub), renderExistingWorkspace: Boolean(hub), newAccountCreated: false,
+  probes: 0, probeAttempts: 0, probeErrors: 0, reconnects: 0, deliberateDrills: 0,
+  expectedDistinctAsns: Number(args['distinct-asns'] ?? 0), ipChanges: 0, latencyMs: [], trafficBytes: 0, trafficCapBytes, hubSpokeDeclared: Boolean(hub), renderExistingWorkspace: Boolean(hub), newAccountCreated: false,
 };
 const keepaliveMin = Math.min(10, Math.max(5, Number(args['keepalive-min'] ?? 7)));
 const log = (event, extra = {}) => {
@@ -102,8 +103,10 @@ if (!hub && !role.startsWith('node3')) {
 // Recovered counts ONLY on peer-ack relayed through the hub, never hub ack.
 if (hub) {
   if (typeof WebSocket === 'undefined') { console.error('Node >=22 global WebSocket required for --hub'); process.exit(2); }
-  const sessions = [{ startMs: startedMs, endMs: startedMs }];
+  const sessions = [];
   let seq = 0; let backoffMs = 1000; let pendingDrill = false;
+  const drillAtMs = startedMs + (durationMin * 60000) / 2;
+  let deliberateDrillDone = false;
   const accountTraffic = (n) => { metrics.trafficBytes += n;
     if (metrics.trafficBytes > trafficCapBytes) { log('traffic-cap-exceeded-aborting', { trafficBytes: metrics.trafficBytes }); process.exit(3); } };
   while (Date.now() < deadline) {
@@ -146,37 +149,61 @@ if (hub) {
       continue;
     }
     backoffMs = 1000;
+    const connSession = { startMs: Date.now(), endMs: Date.now() }; sessions.push(connSession);
     send({ type: 'hello', role, session });
     log('hub-connected', { hub });
     let dropped = false;
     ws.onclose = () => { dropped = true; };
-    while (Date.now() < deadline && !dropped && ws.readyState === 1) {
+    while (Date.now() < deadline - Math.min(20000, durationMin * 15000) && !dropped && ws.readyState === 1) {
+      // Deliberate mid-window drill: drop once, reconnect, and require a
+      // later peer-ack to count recovery. Without it a clean window had
+      // zero drills and failed the recovery gate by construction.
+      if (!deliberateDrillDone && Date.now() >= drillAtMs) {
+        deliberateDrillDone = true; metrics.deliberateDrills += 1;
+        metrics.dropOrIpChangeDrills += 1; metrics.reconnects += 1; pendingDrill = true;
+        log('deliberate-drill-drop', { seq });
+        break;
+      }
       const frag = fragment(seq); const t0 = Date.now();
       metrics.probes += 1; metrics.fragmentsSent += 1;
-      const ackP = new Promise((res) => { pending.set(seq, res);
-        setTimeout(() => { if (pending.delete(seq)) res(null); }, 15000); });
-      send({ type: 'fragment', session, ...frag });
-      const ack = await ackP;
+      // Retry the SAME fragment: one lost/no-peer probe (e.g. startup
+      // race before the other peer's hello) must not permanently doom a
+      // 295-min window. Recovery counts once, attempts are logged.
+      let ack = null; let ok = false;
+      for (let attempt = 1; attempt <= 3 && !ok && !dropped && ws.readyState === 1; attempt += 1) {
+        metrics.probeAttempts += 1;
+        // Fresh seq per attempt: hub replay protection refuses a resent
+        // seq, so retrying the identical frame can never recover.
+        const attemptSeq = seq; seq += 1;
+        const attemptFrag = fragment(attemptSeq);
+        const ackP = new Promise((res) => { pending.set(attemptSeq, res);
+          setTimeout(() => { pending.delete(attemptSeq); res(null); }, 8000); });
+        send({ type: 'fragment', session, ...attemptFrag });
+        ack = await ackP;
+        frag.sha256 = attemptFrag.sha256;
+        ok = ack?.type === 'peer-ack' && ack.ok === true && ack.sha256 === frag.sha256;
+        if (!ok && ack?.type === 'peer-ack') metrics.corruptedBytes += 32;
+        if (!ok) log('probe-attempt-failed', { seq: seq - 1, attempt, error: ack ? ack.type : 'timeout-or-no-peer' });
+      }
       const latencyMs = Date.now() - t0;
-      const ok = ack?.type === 'peer-ack' && ack.ok === true && ack.sha256 === frag.sha256;
-      if (!ok && ack?.type === 'peer-ack') metrics.corruptedBytes += 32;
       if (ok) { metrics.fragmentsRecovered += 1; if (pendingDrill) { metrics.dropOrIpChangeRecovered += 1; pendingDrill = false; log('drop-recovered', { seq }); } } else metrics.probeErrors += 1;
       metrics.latencyMs.push(latencyMs);
-      log('probe', { via: 'render-hub-wss', ok, latencyMs, seq, peer: ack?.from ?? null, error: ack ? null : 'timeout-or-no-peer' });
-      seq += 1; sessions[0].endMs = Date.now();
+      log('probe', { via: 'render-hub-wss', ok, latencyMs, seq, peer: ack?.from ?? null, error: ok ? null : 'unrecovered-after-retries' });
+      connSession.endMs = Date.now();
       const wait = Math.min(intervalMs, Math.max(0, deadline - Date.now()));
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
     }
+    connSession.endMs = Date.now();
     try { ws.close(); } catch {}
-    if (Date.now() < deadline) {
-      // A drop mid-run is a drill only if a later probe recovers; counted
-      // when the next session's first probe succeeds (see reconnect log).
-      metrics.dropOrIpChangeDrills += 1; metrics.reconnects += 1; pendingDrill = true;
+    if (Date.now() < deadline - Math.min(20000, durationMin * 15000)) {
+      // Deliberate drill already counted at drop time; only an unexpected
+      // drop counts here. Near deadline, stop instead of churn-reconnecting.
+      if (!pendingDrill) { metrics.dropOrIpChangeDrills += 1; pendingDrill = true; }
+      metrics.reconnects += 1;
       log('hub-drop-reconnecting', { backoffMs });
       await new Promise((r) => setTimeout(r, backoffMs));
     }
   }
-  sessions[0].endMs = Date.now();
   const sorted = [...metrics.latencyMs].sort((a, b) => a - b);
   const pct = (q) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : null);
   const summary = { ...metrics, latencyMs: undefined, latencyP50Ms: pct(0.5), latencyP95Ms: pct(0.95), sessions };

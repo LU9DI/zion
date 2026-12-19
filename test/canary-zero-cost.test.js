@@ -31,3 +31,13 @@ test('blocking gates fail closed', () => {
   assert.equal(evaluateZeroCostCanary({...base, newAccountCreated:true}).pass, false);
   assert.equal(evaluateZeroCostCanary({...base, hubSpokeDeclared:false}).pass, false);
 });
+test('cloud-only 2-ASN declared topology passes restricted, 3-ASN claim does not', () => {
+  const cloud = {costBrl:0, cardUsed:false, cloudAccountCreated:false, distinctAsns:2, expectedDistinctAsns:2,
+    corruptedBytes:0, fragmentsSent:10, fragmentsRecovered:10,
+    dropOrIpChangeDrills:1, dropOrIpChangeRecovered:1, unauthenticatedAdmitted:0,
+    sessions:[{startMs:0,endMs:5*H}], claim:'below-72h', trafficBytes:1000, trafficCapBytes:500_000_000,
+    renderExistingWorkspace:true, newAccountCreated:false, hubSpokeDeclared:true};
+  assert.equal(evaluateZeroCostCanary(cloud).verdict, 'pass-with-restrictions');
+  assert.equal(evaluateZeroCostCanary({...cloud, expectedDistinctAsns:3}).pass, false);
+  assert.equal(evaluateZeroCostCanary({...cloud, dropOrIpChangeDrills:0, dropOrIpChangeRecovered:0}).pass, false);
+});
