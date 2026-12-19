@@ -27,7 +27,7 @@ jobs:
       - name: Run read-only Gemini CLI review (primary)
         id: gemini_primary
         continue-on-error: true
-        uses: google-github-actions/run-gemini-cli@07d4f8d2ee4a891b5e2541e0ea2c78536ed7147d
+        uses: google-github-actions/run-gemini-cli@9cf9fde495d46c76c738de06b5dcbc322260e65b
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_CLI_TRUST_WORKSPACE: "true"
@@ -49,7 +49,7 @@ jobs:
         id: gemini_retry
         if: steps.gemini_primary.outcome == 'failure'
         continue-on-error: true
-        uses: google-github-actions/run-gemini-cli@07d4f8d2ee4a891b5e2541e0ea2c78536ed7147d
+        uses: google-github-actions/run-gemini-cli@9cf9fde495d46c76c738de06b5dcbc322260e65b
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_CLI_TRUST_WORKSPACE: "true"
@@ -71,7 +71,7 @@ jobs:
         id: gemini_fallback
         if: steps.gemini_primary.outcome == 'failure' && steps.gemini_retry.outcome == 'failure'
         continue-on-error: true
-        uses: google-github-actions/run-gemini-cli@07d4f8d2ee4a891b5e2541e0ea2c78536ed7147d
+        uses: google-github-actions/run-gemini-cli@9cf9fde495d46c76c738de06b5dcbc322260e65b
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_CLI_TRUST_WORKSPACE: "true"
