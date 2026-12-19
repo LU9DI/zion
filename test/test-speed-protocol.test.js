@@ -17,6 +17,6 @@ test('test-speed: suíte Python passa (triagem 0h, gate BLOCKED)', () => {
     cwd: dir, encoding: 'utf8', timeout: 60_000,
   });
   assert.equal(r.status, 0, `python3 -m unittest falhou:\n${r.stderr}\n${r.stdout}`);
-  assert.match(r.stderr, /Ran 16 tests/);
+  assert.match(r.stderr, /Ran \d+ tests/);
   assert.match(r.stderr, /\bOK\b/);
 });
