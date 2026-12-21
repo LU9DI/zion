@@ -73,5 +73,5 @@ sem ordem.
 3. CA/root: quem custodia, fingerprint.
 4. Aceitar que exposição <1% precisa ser medida nos domínios reais antes
    de religar canary — simulação (D 0,52%) não basta.
-5. PR desta fatia (preflight+plano) no LU9DI/zion: aprovar abertura; merge
-   só com CI verde + aprovação. Nada foi aberto ainda.
+5. PR desta fatia (preflight+plano) aberto em 2026-12-21 por ordem de
+   Lucas ("Prossiga com o zion"); merge só com CI verde.
