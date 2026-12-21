@@ -1,0 +1,32 @@
+Zion Dual License Notice
+
+Copyright (c) the anonymous Zion rights holder. All rights reserved.
+No author, owner, legal name, or company registration is stated
+publicly in this repository.
+
+This project's own code is dual-licensed:
+
+1. Restrictive public license. The source is visible for evaluation,
+   research, and non-commercial experimentation. No commercial use,
+   hosted service, redistribution for consideration, or incorporation
+   into a paid product or service is granted under this public license.
+   Copyright and license notices must be preserved. No warranty is
+   provided, to the extent permitted by law.
+
+2. Paid commercial license. Commercial use requires a separate written
+   commercial license from the rights holder. No commercial rights are
+   granted by repository access, by this notice, or by any public
+   artifact.
+
+External code contributions are closed; only bug reports and ideas are
+accepted, so the rights holder's own code remains clean for dual
+licensing.
+
+Third-party material is never relicensed. Model weights, datasets, and
+dependencies remain under their own licenses with notices preserved.
+
+LEGAL VALIDATION CAVEAT: this notice records the owner's chosen dual
+licensing model. The final public license text is pending legal
+validation and may be replaced by counsel-validated terms. Until that
+validation is complete, no broader rights than those expressly stated
+above are granted, and nothing here is legal advice.
