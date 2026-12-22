@@ -105,3 +105,143 @@ test('pq gate: PQ transport accepts hybrid peer, drops classical peer', skipWith
     await server.close();
   }
 });
+
+// Issue #262: ML-KEM-768 encapsulation bound to the genesis handshake,
+// and the official/public profile forcing requirePostQuantum.
+
+const pqGenesis = () => ({
+  schemaVersion: 1, networkName: 'Zion PQ test', protocolMajor: 1,
+  genesisTime: 1800000000, serialization: 'canonical-json-v1',
+  crypto: { identity: 'Ed25519', signature: 'Ed25519', hash: 'SHA-256', aead: 'AES-256-GCM' },
+  contentAddress: { algorithm: 'SHA-256', encoding: 'lowercase-hex' },
+  erasureCoding: { algorithm: 'Reed-Solomon', dataShards: 10, parityShards: 20 },
+  limits: { maxFrameBytes: 262144, maxMessageBytes: 262144, maxTtlMs: 600000, maxHops: 16 },
+  replay: { maxClockSkewMs: 120000, nonceBytes: 32, retentionMs: 120000 },
+  rules: { gossipIsDiscoveryOnly: true, localResourceLimitsAreAuthoritative: true, breakingChangesRequireNewNetwork: true },
+});
+const pqGuard = () => ({ async checkHealthy() {}, assertHealthy() {} });
+
+test('pq kem: encap/decap derive the same session key; tamper fails closed', skipWithoutPq, async () => {
+  const { encapsulateMlKemHandshake, decapsulateMlKemHandshake } =
+    await import('../src/peer-security.js');
+  const sender = createDualNodeIdentity();
+  const recipient = createDualNodeIdentity();
+  const transcript = { networkId: 'zion:test', senderNodeId: sender.nodeId,
+    recipientNodeId: recipient.nodeId, senderNonce: 'a'.repeat(64),
+    recipientNonce: 'b'.repeat(64), channelBinding: null,
+    senderMlKemKeyId: sender.mlKemKeyId,
+    recipientMlKemKeyId: recipient.mlKemKeyId };
+  const enc = encapsulateMlKemHandshake({
+    recipientMlKemPublicKeyPem: recipient.mlKemPublicKeyPem, transcript });
+  const dec = decapsulateMlKemHandshake({ identity: recipient,
+    ciphertext: enc.ciphertext, confirmation: enc.confirmation, transcript });
+  assert.equal(dec.ok, true, dec.reason);
+  assert.equal(Buffer.compare(dec.sessionKey, enc.sessionKey), 0);
+  // Tampered ciphertext: implicit rejection -> confirmation mismatch.
+  const bad = Buffer.from(enc.ciphertext, 'base64'); bad[0] ^= 1;
+  assert.equal(decapsulateMlKemHandshake({ identity: recipient,
+    ciphertext: bad.toString('base64'), confirmation: enc.confirmation,
+    transcript }).ok, false);
+  // Missing encapsulation and wrong recipient never yield a key.
+  assert.equal(decapsulateMlKemHandshake({ identity: recipient,
+    transcript }).reason, 'pq-kem-missing');
+  assert.equal(decapsulateMlKemHandshake({ identity: sender,
+    ciphertext: enc.ciphertext, confirmation: enc.confirmation,
+    transcript }).ok, false);
+  // Transcript substitution (different nonce) breaks confirmation.
+  assert.equal(decapsulateMlKemHandshake({ identity: recipient,
+    ciphertext: enc.ciphertext, confirmation: enc.confirmation,
+    transcript: { ...transcript, recipientNonce: 'c'.repeat(64) } }).ok, false);
+});
+
+test('pq kem: genesis handshake establishes matching ML-KEM session both sides', skipWithoutPq, async () => {
+  const genesis = pqGenesis();
+  const serverIdentity = createDualNodeIdentity();
+  const clientIdentity = createDualNodeIdentity();
+  const received = [];
+  const server = new PeerTransport({ identity: serverIdentity,
+    networkMode: 'official', protocolGenesis: genesis,
+    integrityGuard: pqGuard(), requirePostQuantum: true,
+    trustedPeerIds: [clientIdentity.nodeId],
+    onMessage: async ({ payload }) => { received.push(payload); } });
+  const client = new PeerTransport({ identity: clientIdentity,
+    networkMode: 'official', protocolGenesis: genesis,
+    integrityGuard: pqGuard(), requirePostQuantum: true,
+    trustedPeerIds: [serverIdentity.nodeId] });
+  const address = await server.listen();
+  try {
+    const socket = await client.connect('127.0.0.1', address.port);
+    assert.equal(await client.waitAuthenticated(socket, { timeoutMs: 3000 }), true);
+    // Both encapsulation directions must land; fingerprints must match.
+    let serverFingerprint = null;
+    for (let i = 0; i < 100 && !serverFingerprint; i++) {
+      serverFingerprint = [...server.connections]
+        .map(s => server.pqSessionFingerprint(s)).find(Boolean) ?? null;
+      if (!serverFingerprint) await new Promise(r => setTimeout(r, 20));
+    }
+    assert.match(serverFingerprint ?? '', /^[a-f0-9]{64}$/);
+    assert.equal(client.pqSessionFingerprint(socket), serverFingerprint);
+    client.send(socket, { type: 'PING', nonce: 'e'.repeat(64) });
+    await new Promise(r => setTimeout(r, 300));
+    assert.deepEqual(received, [{ type: 'PING', nonce: 'e'.repeat(64) }]);
+    socket.destroy();
+  } finally { await client.close(); await server.close(); }
+});
+
+test('pq kem: tampered or missing ML-KEM ACK never authenticates', skipWithoutPq, async () => {
+  const { encapsulateMlKemHandshake } = await import('../src/peer-security.js');
+  const { calculateNetworkId } = await import('../src/protocol-genesis.js');
+  const genesis = pqGenesis();
+  const networkId = calculateNetworkId(genesis);
+  for (const mode of ['tampered', 'missing']) {
+    const serverIdentity = createDualNodeIdentity();
+    const peer = createDualNodeIdentity();
+    const server = new PeerTransport({ identity: serverIdentity,
+      networkMode: 'official', protocolGenesis: genesis,
+      integrityGuard: pqGuard(), requirePostQuantum: true,
+      trustedPeerIds: [peer.nodeId] });
+    const address = await server.listen();
+    try {
+      const peerNonce = 'd'.repeat(64);
+      await new Promise(resolve => {
+        const raw = createConnection(address.port, '127.0.0.1', () => {
+          const hello = signPeerMessageDual(peer, { type: 'ZION_HANDSHAKE',
+            networkId, protocolMajor: 1, nonce: peerNonce, channelBinding: null });
+          raw.write(`${JSON.stringify(hello)}\n`);
+        });
+        let buffer = '';
+        raw.on('data', chunk => {
+          buffer += chunk;
+          const line = buffer.split('\n')[0];
+          if (!line) return;
+          buffer = '';
+          const serverHello = JSON.parse(line);
+          const serverNonce = serverHello.payload.nonce;
+          const ackPayload = { type: 'ZION_HANDSHAKE_ACK', networkId,
+            protocolMajor: 1, nonce: peerNonce, echo: serverNonce,
+            channelBinding: null };
+          if (mode === 'tampered') {
+            const enc = encapsulateMlKemHandshake({
+              recipientMlKemPublicKeyPem: serverIdentity.mlKemPublicKeyPem,
+              transcript: { networkId, senderNodeId: peer.nodeId,
+                recipientNodeId: serverIdentity.nodeId,
+                senderNonce: peerNonce, recipientNonce: serverNonce,
+                channelBinding: null, senderMlKemKeyId: peer.mlKemKeyId,
+                recipientMlKemKeyId: serverIdentity.mlKemKeyId } });
+            const bad = Buffer.from(enc.ciphertext, 'base64'); bad[0] ^= 1;
+            ackPayload.mlKemCiphertext = bad.toString('base64');
+            ackPayload.mlKemConfirmation = enc.confirmation;
+          }
+          raw.write(`${JSON.stringify(signPeerMessageDual(peer, ackPayload))}\n`);
+          setTimeout(() => { raw.destroy(); resolve(); }, 400);
+        });
+        raw.on('close', resolve);
+        raw.on('error', resolve);
+        setTimeout(() => { raw.destroy(); resolve(); }, 3000);
+      });
+      const authenticated = [...server.connections]
+        .some(s => s.__zionSession?.authenticated);
+      assert.equal(authenticated, false, mode);
+    } finally { await server.close(); }
+  }
+});

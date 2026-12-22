@@ -1,8 +1,8 @@
 import { createServer as createTcpServer, createConnection } from 'node:net';
 import { createServer as createTlsServer, connect as createTlsConnection } from 'node:tls';
 import { isIP as netIsIpAddress } from 'node:net';
-import { randomBytes } from 'node:crypto';
-import { signPeerFrame, signPeerFrameDual, verifyPeerMessage, isHybridNodeIdentity, requireMlDsaSupport, requireMlKemSupport, ReplayGuard, PeerRateLimiter } from './peer-security.js';
+import { randomBytes, createHash } from 'node:crypto';
+import { signPeerFrame, signPeerFrameDual, verifyPeerMessage, isHybridNodeIdentity, requireMlDsaSupport, requireMlKemSupport, encapsulateMlKemHandshake, decapsulateMlKemHandshake, ReplayGuard, PeerRateLimiter } from './peer-security.js';
 import { calculateNetworkId, validateGenesisDocument } from './protocol-genesis.js';
 import { validateProtocolOperation } from './protocol-operation-validator.js';
 import { assessTlsMaterial, normalizeTlsFingerprint, peerCertificateFingerprint, peerCertificateNodeId } from './tls-identity.js';
@@ -773,6 +773,23 @@ export class PeerTransport {
     });
   }
 
+  /**
+   * SHA-256 fingerprint of the ML-KEM-768 session keys established by
+   * this socket's genesis handshake (both encapsulation directions,
+   * ordered by sender nodeId), or null until both directions complete.
+   * Lets operators/tests confirm both sides derived the same secret
+   * without exposing key material. Null in legacy/classical mode.
+   */
+  pqSessionFingerprint(socket) {
+    const session = socket?.__zionSession;
+    if (!session?.pqSessionKeys || session.pqSessionKeys.size !== 2) return null;
+    const hash = createHash('sha256').update(`zion-mlkem768-session-fingerprint:${this.networkId}:`);
+    for (const sender of [...session.pqSessionKeys.keys()].sort()) {
+      hash.update(sender).update(session.pqSessionKeys.get(sender));
+    }
+    return hash.digest('hex');
+  }
+
   #channelBinding(socket) {
     // TLS exporter material is unique to this TLS session and matches at both endpoints.
     // Binding it into the signed challenge-response prevents replaying a valid handshake
@@ -954,12 +971,56 @@ export class PeerTransport {
           session.lastAdmissionCheckAt = this.now();
           if (session.admittedViaController) { this.admittedPeerIds.add(checked.nodeId); this.#ensureAdmissionRecheckTimer(); }
           session.remoteNonce = payload.nonce;
-          this.#sendHandshake(socket, { type: 'ZION_HANDSHAKE_ACK', networkId: this.networkId, protocolMajor: this.genesis.protocolMajor, nonce: session.localNonce, echo: session.remoteNonce });
+          const ack = { type: 'ZION_HANDSHAKE_ACK', networkId: this.networkId, protocolMajor: this.genesis.protocolMajor, nonce: session.localNonce, echo: session.remoteNonce };
+          if (this.requirePostQuantum) {
+            // ML-KEM-768 encapsulation to the peer's bound key (issue
+            // #262): the ciphertext + transcript confirmation ride in
+            // the dual-signed ACK. The peer must decapsulate and match
+            // the confirmation before it authenticates us; we do the
+            // same with its ACK. No classical fallback either way.
+            try {
+              const enc = encapsulateMlKemHandshake({
+                recipientMlKemPublicKeyPem: message.mlKemPublicKeyPem,
+                transcript: { networkId: this.networkId,
+                  senderNodeId: this.identity.nodeId,
+                  recipientNodeId: checked.nodeId,
+                  senderNonce: session.localNonce,
+                  recipientNonce: session.remoteNonce,
+                  channelBinding: this.#channelBinding(socket),
+                  senderMlKemKeyId: this.identity.mlKemKeyId,
+                  recipientMlKemKeyId: checked.mlKemKeyId } });
+              ack.mlKemCiphertext = enc.ciphertext;
+              ack.mlKemConfirmation = enc.confirmation;
+              (session.pqSessionKeys ??= new Map())
+                .set(this.identity.nodeId, enc.sessionKey);
+            } catch { socket.destroy(); return; }
+          }
+          this.#sendHandshake(socket, ack);
           return;
         }
         if (payload?.type === 'ZION_HANDSHAKE_ACK' && payload.networkId === this.networkId &&
             payload.channelBinding === this.#channelBinding(socket) && payload.protocolMajor === this.genesis.protocolMajor && payload.echo === session.localNonce &&
             typeof payload.nonce === 'string' && payload.nonce === session.remoteNonce) {
+          if (this.requirePostQuantum) {
+            // Fail closed: a PQ ACK without a valid ML-KEM-768
+            // encapsulation to our bound key (missing, malformed, or
+            // tampered ciphertext / confirmation) never authenticates.
+            const dec = decapsulateMlKemHandshake({
+              identity: this.identity,
+              ciphertext: payload.mlKemCiphertext,
+              confirmation: payload.mlKemConfirmation,
+              transcript: { networkId: this.networkId,
+                senderNodeId: checked.nodeId,
+                recipientNodeId: this.identity.nodeId,
+                senderNonce: payload.nonce,
+                recipientNonce: payload.echo,
+                channelBinding: payload.channelBinding ?? null,
+                senderMlKemKeyId: checked.mlKemKeyId,
+                recipientMlKemKeyId: this.identity.mlKemKeyId } });
+            if (!dec.ok) { socket.destroy(); return; }
+            (session.pqSessionKeys ??= new Map())
+              .set(checked.nodeId, dec.sessionKey);
+          }
           // A live allowlist revocation during the awaited rate/admission
           // work must fence authentication here too. With a controller,
           // the update sweep already moved the bound session under
