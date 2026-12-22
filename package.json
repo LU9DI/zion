@@ -8,7 +8,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "bash -c 'set +e; node --test --test-concurrency=4 test/*.test.js > /tmp/test.log 2>&1; code=$?; grep -E \"^\u2716|^test at\" /tmp/test.log | head -40 | while IFS= read -r line; do echo \"::error::FAILLINE $line\"; done; tail -20 /tmp/test.log; exit $code'",
+    "test": "bash -c 'set +e; node --test --test-concurrency=4 test/*.test.js > /tmp/test.log 2>&1; code=$?; grep -A25 \"^\u2716 failing\" /tmp/test.log | head -60 | while IFS= read -r line; do echo \"::error::FAILDETAIL $line\"; done; exit $code'",
     "demo": "node src/demo.js",
     "check": "node scripts/check-syntax.js",
     "manifest:sign": "node scripts/create-release-manifest.js",
