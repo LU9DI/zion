@@ -248,3 +248,64 @@ application frames (mTLS remains transport encryption; frame AEAD is
 a separate slice), DKG stale-share replay remains open (the three
 old seeds are not in the repo), canary remains 0/72h NO-GO, and no
 soak/promotion follows from this change.
+
+## Cycle 2 follow-up 3 — frame AEAD keyed by ML-KEM (2026-12-22, issue #262)
+
+The ML-KEM-768 session secret now encrypts post-auth frames on every
+genesis + `requirePostQuantum` session (official mode always
+qualifies). Decisions that were open in the design, resolved:
+
+1. **Algorithm: AES-256-GCM**, not negotiated — the genesis document
+   already pins `crypto.aead: 'AES-256-GCM'`, and the rest of the
+   codebase (crypto-store, file-key sharing, relay wrapping) uses it.
+2. **TLS exporter: already mixed, exactly once.** The session key's
+   HKDF salt is the hash of the handshake transcript, which includes
+   the TLS exporter channel binding; the AEAD key/nonce-prefix
+   derivation does not re-mix it.
+3. **Size: the sealed frame must fit the existing `maxFrameBytes`.**
+   Sealing adds base64 expansion (~4/3) plus a 16-byte tag and a
+   small JSON envelope, checked before a sequence number is consumed;
+   an oversize send throws `Protocol frame too large` and writes
+   nothing. Effective payload capacity shrinks accordingly (the
+   128 KiB storage part size still fits the 256 KiB genesis frame
+   limit); raising the limit is a genesis change, not done here.
+
+Wire and rules:
+
+- Handshake and ACK payloads carry the signed capability list
+  `capabilities: ['aead-v1']` inside the dual-signed envelope, so it
+  cannot be stripped by a third party. A peer that does not advertise
+  it (pre-AEAD build) never authenticates in AEAD-required mode:
+  refused, not downgraded. **This is a breaking change for mixed
+  fleets** — merge/deploy timing is Lucas's gate.
+- Each encapsulation direction keys one AEAD channel
+  (encapsulator -> decapsulator): HKDF-derived key and 4-byte nonce
+  prefix, GCM nonce = prefix || uint64BE(seq), seq from 0, capped at
+  2^32-1 per direction (reconnect + fresh KEM secret beyond that,
+  never wrap). AAD binds protocol, network, sender, recipient and
+  seq, so frames cannot be reflected or moved across sessions.
+- The dual-signed envelope travels inside the AEAD plaintext
+  unchanged; application frames and the store lease receipt are
+  sealed. A clear frame after auth, a sealed frame before auth (or
+  in legacy/classical mode), a tampered/replayed frame, or a missing
+  channel all destroy the socket with no fallback. Receivers keep a
+  1024-frame anti-replay window and mark a seq only after the GCM tag
+  verifies, so forged frames cannot burn sequence numbers.
+- Session keys and AEAD channels are zeroized on socket close.
+- Legacy mode and classical genesis (PQ not required) are
+  byte-identical: no capability field, no sealing. A
+  `requirePostQuantum` transport without genesis has no handshake
+  secret and keeps the hybrid envelope only, as before.
+
+Locked by `test/peer-frame-aead.test.js` (12 tests: channel
+roundtrip/tamper/reflection/replay-window/malformed/zeroize, sealed
+wire both directions, clear-post-auth destroy, replay/tamper destroy,
+missing capability in handshake and ACK, sealed oversize, sealed
+lease receipt, zeroize on close, legacy/classical unchanged).
+
+Residuals, honestly: ML-DSA KAT remains open, DKG stale-share replay
+remains open (the three old seeds are not in the repo; the honest
+path is declaring the loss and pre-declaring a fresh round with a
+manifest + hash), canary remains 0/72h NO-GO, and no soak/promotion
+follows from this change. Frame AEAD complements mTLS; it is not a
+WAN or soak claim.

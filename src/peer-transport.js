@@ -2,7 +2,7 @@ import { createServer as createTcpServer, createConnection } from 'node:net';
 import { createServer as createTlsServer, connect as createTlsConnection } from 'node:tls';
 import { isIP as netIsIpAddress } from 'node:net';
 import { randomBytes, createHash } from 'node:crypto';
-import { signPeerFrame, signPeerFrameDual, verifyPeerMessage, isHybridNodeIdentity, requireMlDsaSupport, requireMlKemSupport, encapsulateMlKemHandshake, decapsulateMlKemHandshake, ReplayGuard, PeerRateLimiter } from './peer-security.js';
+import { signPeerFrame, signPeerFrameDual, verifyPeerMessage, isHybridNodeIdentity, requireMlDsaSupport, requireMlKemSupport, encapsulateMlKemHandshake, decapsulateMlKemHandshake, PeerFrameAeadChannel, PEER_FRAME_AEAD_CAPABILITY, PEER_FRAME_AEAD_PREFIX, ReplayGuard, PeerRateLimiter } from './peer-security.js';
 import { calculateNetworkId, validateGenesisDocument } from './protocol-genesis.js';
 import { validateProtocolOperation } from './protocol-operation-validator.js';
 import { assessTlsMaterial, normalizeTlsFingerprint, peerCertificateFingerprint, peerCertificateNodeId } from './tls-identity.js';
@@ -73,6 +73,15 @@ const validEpochCell = cell => {
 const validEpochNackSeqs = seqs => Array.isArray(seqs) &&
   seqs.length <= 64 && seqs.every((seq, i) => Number.isInteger(seq) &&
     seq >= 0 && seq <= 0xffffffff && (i === 0 || seq > seqs[i - 1]));
+// Signed handshake capability list (issue #262 frame AEAD): bounded,
+// string-only, and the AEAD capability must be present. The list rides
+// inside the dual-signed handshake payload, so a third party cannot
+// strip it to force cleartext; a peer that does not advertise it is a
+// pre-AEAD build and is refused in AEAD-required mode, not downgraded.
+const advertisesFrameAead = payload => Array.isArray(payload?.capabilities) &&
+  payload.capabilities.length >= 1 && payload.capabilities.length <= 8 &&
+  payload.capabilities.every(c => typeof c === 'string' && c.length <= 32) &&
+  payload.capabilities.includes(PEER_FRAME_AEAD_CAPABILITY);
 
 /** Rate-limit bucket key for a peer address: IPv4 /24, IPv6 /64
  * (IPv4-mapped IPv6 collapses to its IPv4 /24). Null for anything that
@@ -670,6 +679,14 @@ export class PeerTransport {
     });
     socket.on('error', () => {});
     socket.on('close', () => {
+      // Zeroize ML-KEM session keys and derived AEAD channels with the
+      // session; key material must not outlive the socket.
+      session.aeadOut?.zeroize();
+      session.aeadIn?.zeroize();
+      if (session.pqSessionKeys) {
+        for (const key of session.pqSessionKeys.values()) key.fill(0);
+        session.pqSessionKeys.clear();
+      }
       this.connections.delete(socket);
       // Socket IDs are unique per connection; release their bucket immediately instead of
       // retaining churned connections until the limiter's idle TTL expires.
@@ -819,9 +836,34 @@ export class PeerTransport {
       : signPeerFrame(this.identity, payload, options);
   }
 
+  // Frame AEAD (issue #262) applies exactly where an ML-KEM session
+  // secret exists: a genesis handshake under requirePostQuantum
+  // (official mode always qualifies). Legacy and genesis-classical
+  // wire stays byte-identical; a PQ transport without genesis has no
+  // handshake secret and keeps the hybrid envelope only.
+  #frameAeadRequired() {
+    return Boolean(this.genesis && this.requirePostQuantum);
+  }
+
+  // Seal a signed frame for an authenticated AEAD session. Returns
+  // null when sealing is impossible or the sealed frame would exceed
+  // the frame limit; callers fail closed, never write cleartext.
+  #sealFrame(socket, frame) {
+    const channel = socket.__zionSession?.aeadOut;
+    if (!channel) return null;
+    const plaintext = frame.subarray(0, frame.length - 1);
+    if (channel.sealedLength(plaintext.length) > this.maxFrameBytes) {
+      return null;
+    }
+    try { return channel.seal(plaintext); } catch { return null; }
+  }
+
   #sendHandshake(socket, payload) {
     const boundPayload = payload?.type === 'ZION_HANDSHAKE' || payload?.type === 'ZION_HANDSHAKE_ACK'
-      ? { ...payload, channelBinding: this.#channelBinding(socket) } : payload;
+      ? { ...payload, channelBinding: this.#channelBinding(socket),
+          ...(this.#frameAeadRequired()
+            ? { capabilities: [PEER_FRAME_AEAD_CAPABILITY] } : {}) }
+      : payload;
     let handshakePayload = boundPayload?.type === 'ZION_HANDSHAKE' && this.admissionVouchers.length
       ? { ...boundPayload, vouchers: this.admissionVouchers } : boundPayload;
     if (boundPayload?.type === 'ZION_HANDSHAKE_ACK' && this.storeVoucherRedemption) {
@@ -873,12 +915,26 @@ export class PeerTransport {
     // Integrity checks may yield while close() or quarantine destroys the socket.
     // Do not spend CPU parsing/verifying a frame whose connection is no longer live.
     if (socket.destroyed) return;
+    const session = socket.__zionSession;
+    // Frame AEAD fence (issue #262): on an authenticated AEAD-required
+    // session every frame must arrive sealed; a clear frame after auth
+    // is a downgrade attempt and destroys the socket, no fallback. A
+    // sealed frame anywhere else (pre-auth, legacy, classical genesis)
+    // is equally illegitimate. Unsealing happens only after the cheap
+    // socket/subnet/global budgets above, before signature work.
+    const sealedFrame = frame.subarray(0, PEER_FRAME_AEAD_PREFIX.length)
+      .toString('utf8') === PEER_FRAME_AEAD_PREFIX;
+    if (this.#frameAeadRequired() && session?.authenticated) {
+      if (!sealedFrame) { socket.destroy(); return; }
+      const plaintext = session.aeadIn?.open(frame);
+      if (!plaintext) { socket.destroy(); return; }
+      frame = plaintext;
+    } else if (sealedFrame) { socket.destroy(); return; }
     let message;
     try { message = JSON.parse(frame.toString('utf8')); }
     catch { socket.destroy(); return; }
     const checked = verifyPeerMessage(message, { now: this.now(), maxBytes: this.maxFrameBytes, requirePostQuantum: this.requirePostQuantum });
     if (!checked.ok) { socket.destroy(); return; }
-    const session = socket.__zionSession;
     const trustedByAllowlist = !this.trustedPeerIds || this.trustedPeerIds.has(checked.nodeId);
     if (!trustedByAllowlist && !this.admissionController) { socket.destroy(); return; }
     if (!this.#peerAdmitted(checked.nodeId)) { socket.destroy(); return; }
@@ -940,6 +996,7 @@ export class PeerTransport {
         const payload = checked.payload;
         if (payload?.type === 'ZION_HANDSHAKE' && payload.networkId === this.networkId &&
             payload.channelBinding === this.#channelBinding(socket) && payload.protocolMajor === this.genesis.protocolMajor && typeof payload.nonce === 'string' && /^[a-f0-9]{64}$/.test(payload.nonce) &&
+            (!this.#frameAeadRequired() || advertisesFrameAead(payload)) &&
             payload.nonce !== session.localNonce && (!session.remoteNonce || session.remoteNonce === payload.nonce)) {
           // Admission state is only needed for a new handshake. Avoid a remote/transactional
           // store read for every authenticated application frame from an already connected peer.
@@ -1004,8 +1061,16 @@ export class PeerTransport {
                   recipientMlKemKeyId: checked.mlKemKeyId } });
               ack.mlKemCiphertext = enc.ciphertext;
               ack.mlKemConfirmation = enc.confirmation;
+              session.pqSessionKeys?.get(this.identity.nodeId)?.fill(0);
               (session.pqSessionKeys ??= new Map())
                 .set(this.identity.nodeId, enc.sessionKey);
+              // Outbound AEAD direction keyed by our encapsulation:
+              // the peer derives the same channel when it decapsulates.
+              session.aeadOut?.zeroize();
+              session.aeadOut = new PeerFrameAeadChannel({
+                sessionKey: enc.sessionKey, networkId: this.networkId,
+                senderNodeId: this.identity.nodeId,
+                recipientNodeId: checked.nodeId });
             } catch { socket.destroy(); return; }
           }
           this.#sendHandshake(socket, ack);
@@ -1013,6 +1078,7 @@ export class PeerTransport {
         }
         if (payload?.type === 'ZION_HANDSHAKE_ACK' && payload.networkId === this.networkId &&
             payload.channelBinding === this.#channelBinding(socket) && payload.protocolMajor === this.genesis.protocolMajor && payload.echo === session.localNonce &&
+            (!this.#frameAeadRequired() || advertisesFrameAead(payload)) &&
             typeof payload.nonce === 'string' && payload.nonce === session.remoteNonce) {
           if (this.requirePostQuantum) {
             // Fail closed: a PQ ACK without a valid ML-KEM-768
@@ -1031,8 +1097,18 @@ export class PeerTransport {
                 senderMlKemKeyId: checked.mlKemKeyId,
                 recipientMlKemKeyId: this.identity.mlKemKeyId } });
             if (!dec.ok) { socket.destroy(); return; }
+            session.pqSessionKeys?.get(checked.nodeId)?.fill(0);
             (session.pqSessionKeys ??= new Map())
               .set(checked.nodeId, dec.sessionKey);
+            // Inbound AEAD direction keyed by the peer's encapsulation.
+            // Wire order (HANDSHAKE, ACK, sealed frames) plus per-socket
+            // serialized processing guarantee this channel exists before
+            // the first sealed frame is examined.
+            session.aeadIn?.zeroize();
+            session.aeadIn = new PeerFrameAeadChannel({
+              sessionKey: dec.sessionKey, networkId: this.networkId,
+              senderNodeId: checked.nodeId,
+              recipientNodeId: this.identity.nodeId });
           }
           // A live allowlist revocation during the awaited rate/admission
           // work must fence authentication here too. With a controller,
@@ -1120,7 +1196,13 @@ export class PeerTransport {
               const { frame } = this.#signFrame(
                 { type: 'ZION_STORE_LEASE_RECEIPT', receipt }, { now: this.now() });
               if (frame.length > this.maxFrameBytes) { socket.destroy(); return; }
-              socket.write(frame);
+              // The lease receipt is a post-auth frame: sealed like any
+              // application frame in AEAD-required mode, never clear.
+              if (this.#frameAeadRequired()) {
+                const sealed = this.#sealFrame(socket, frame);
+                if (!sealed) { socket.destroy(); return; }
+                socket.write(sealed);
+              } else socket.write(frame);
             } catch { socket.destroy(); return; }
           }
           return;
@@ -1369,8 +1451,17 @@ export class PeerTransport {
       if (!operation.ok) throw new TypeError(`Invalid official protocol operation: ${operation.reason}`);
     }
     if (frame.length > this.maxFrameBytes) throw new RangeError('Protocol frame too large');
-    if (this.transferScheduler) return this.transferScheduler.enqueue(socket, frame);
-    return socket.write(frame);
+    // Post-auth frames on an AEAD-required session are sealed with the
+    // ML-KEM session key; the sealed length (base64 + tag + envelope)
+    // must fit the same frame limit, checked before a seq is consumed.
+    // No channel or no room means no write: never a cleartext fallback.
+    let wireFrame = frame;
+    if (this.#frameAeadRequired()) {
+      wireFrame = this.#sealFrame(socket, frame);
+      if (!wireFrame) throw new RangeError('Protocol frame too large');
+    }
+    if (this.transferScheduler) return this.transferScheduler.enqueue(socket, wireFrame);
+    return socket.write(wireFrame);
   }
 
   #isolateForIntegrityFailure(_reason) {
