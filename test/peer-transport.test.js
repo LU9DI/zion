@@ -7,8 +7,19 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createNodeIdentity, signPeerMessage, PeerRateLimiter } from '../src/peer-security.js';
+import { createNodeIdentity as createClassicalNodeIdentity, createDualNodeIdentity, signPeerMessage, signPeerMessageDual, PeerRateLimiter } from '../src/peer-security.js';
 import { PeerTransport } from '../src/peer-transport.js';
+import { skipWithoutPq } from './helpers/pq-support.js';
+
+// Official mode is post-quantum by construction (issue #262 follow-up):
+// direct official PeerTransport construction now requires a complete
+// hybrid identity. Test identities are therefore hybrid whenever the
+// runtime supports PQ; legacy transports still sign classical v1
+// frames with them, so legacy assertions are unchanged. On a runtime
+// without PQ, identities stay classical and official-mode tests skip
+// via skipWithoutPq instead of failing construction.
+const createNodeIdentity = () => skipWithoutPq.skip
+  ? createClassicalNodeIdentity() : createDualNodeIdentity();
 
 function waitFor(predicate, timeoutMs = 1500, message = 'Timed out waiting for peer message') {
   return new Promise((resolve, reject) => {
@@ -59,7 +70,7 @@ test('transport defaults to loopback and bounds frames', async t => {
   await server.close();
 });
 
-test('listen does not start a server if close races with an asynchronous integrity check', async () => {
+test('listen does not start a server if close races with an asynchronous integrity check', skipWithoutPq, async () => {
   const identity = createNodeIdentity();
   let releaseHealthCheck;
   const healthCheck = new Promise(resolve => { releaseHealthCheck = resolve; });
@@ -273,7 +284,7 @@ test('genesis-enabled peers cannot send application messages before handshake', 
 });
 
 
-test('official network mode requires genesis and applies genesis message limits', async () => {
+test('official network mode requires genesis and applies genesis message limits', skipWithoutPq, async () => {
   assert.throws(() => new PeerTransport({ identity: createNodeIdentity(), networkMode: 'official' }), /requires a reviewed protocol genesis/);
   const genesis = testGenesis();
   assert.throws(() => new PeerTransport({ identity: createNodeIdentity(), networkMode: 'official', protocolGenesis: genesis, maxFrameBytes: genesis.limits.maxFrameBytes + 1 }), /exceeds protocol genesis/);
@@ -284,7 +295,7 @@ test('official network mode requires genesis and applies genesis message limits'
   await transport.close();
 });
 
-test('official mode rejects malformed application operations before sending', async () => {
+test('official mode rejects malformed application operations before sending', skipWithoutPq, async () => {
   const integrityGuard = { async checkHealthy() {}, assertHealthy() {} };
   const transport = new PeerTransport({ identity: createNodeIdentity(), protocolGenesis: testGenesis(), networkMode: 'official', integrityGuard });
   const socket = { destroyed: false, writable: true, __zionSession: { authenticated: true }, write() { throw new Error('invalid operation must not be sent'); } };
@@ -293,7 +304,7 @@ test('official mode rejects malformed application operations before sending', as
   await transport.close();
 });
 
-test('official transport immediately closes peer sessions and stops listening on integrity quarantine', async t => {
+test('official transport immediately closes peer sessions and stops listening on integrity quarantine', skipWithoutPq, async t => {
   const listeners = new Set();
   const integrityGuard = {
     status: { verified: true, quarantined: false, reason: null },
@@ -315,7 +326,7 @@ test('official transport immediately closes peer sessions and stops listening on
   assert.throws(() => transport.send(socket, { type: 'PING', nonce: 'after-quarantine' }), /ZION_INTEGRITY_QUARANTINED|not writable|quarantined/);
 });
 
-test('restarted official transport restores integrity quarantine notifications', async t => {
+test('restarted official transport restores integrity quarantine notifications', skipWithoutPq, async t => {
   const listeners = new Set();
   const integrityGuard = {
     status: { verified: true, quarantined: false, reason: null },
@@ -342,7 +353,7 @@ test('restarted official transport restores integrity quarantine notifications',
   assert.equal(transport.started, false);
 });
 
-test('three-node isolation quarantines only the compromised node while healthy peers continue communicating', async t => {
+test('three-node isolation quarantines only the compromised node while healthy peers continue communicating', skipWithoutPq, async t => {
   const makeGuard = () => {
     const listeners = new Set();
     return {
@@ -574,7 +585,7 @@ test('outbound TLS handshake timeout closes an unresponsive peer', { skip: !open
   await client.close();
 });
 
-test('official transport admits an unknown peer only when its signed handshake carries valid invite vouchers', async t => {
+test('official transport admits an unknown peer only when its signed handshake carries valid invite vouchers', skipWithoutPq, async t => {
   const { calculateNetworkId } = await import('../src/protocol-genesis.js');
   const { createPeerIntroductionVoucher } = await import('../src/peer-introduction-vouchers.js');
   const { PeerAdmissionController } = await import('../src/peer-admission-controller.js');
@@ -638,7 +649,7 @@ test('official transport admits an unknown peer only when its signed handshake c
   await waitFor(() => !server.admittedPeerIds.has(newcomer.nodeId));
 });
 
-test('official transport rejects an unknown peer with no valid invite vouchers', async t => {
+test('official transport rejects an unknown peer with no valid invite vouchers', skipWithoutPq, async t => {
   const { PeerAdmissionController } = await import('../src/peer-admission-controller.js');
   const genesis = {
     schemaVersion: 1, networkName: 'Zion Invite Reject Test', protocolMajor: 1, genesisTime: 1_800_000_000,
@@ -831,7 +842,7 @@ test('closed sockets release their pre-verification limiter buckets so connectio
 });
 
 
-test('pre-handshake rate limiting happens before the admission backend is queried', async t => {
+test('pre-handshake rate limiting happens before the admission backend is queried', skipWithoutPq, async t => {
   const genesis = testGenesis();
   const seed = createNodeIdentity();
   const newcomer = createNodeIdentity();
@@ -876,7 +887,7 @@ test('queued frame bytes are bounded before rate-limited processing can catch up
   releaseHandler();
 });
 
-test('socket budget runs before the official integrity guard and JSON/signature processing', async t => {
+test('socket budget runs before the official integrity guard and JSON/signature processing', skipWithoutPq, async t => {
   const genesis = testGenesis();
   const identity = createNodeIdentity();
   let guardChecks = 0;
@@ -923,7 +934,7 @@ test('closing a throttled peer cancels its pending refill wait', async t => {
   assert.ok(Date.now() - started < 500, 'closing the peer should not wait for the 5-second refill timeout');
 });
 
-test('socket destroyed during immediate budget admission skips official integrity work', async t => {
+test('socket destroyed during immediate budget admission skips official integrity work', skipWithoutPq, async t => {
   const genesis = testGenesis();
   const identity = createNodeIdentity();
   const clientIdentity = createNodeIdentity();
@@ -938,7 +949,7 @@ test('socket destroyed during immediate budget admission skips official integrit
   });
   const address = await server.listen();
   t.after(() => server.close());
-  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis });
+  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis, networkMode: 'official', integrityGuard });
   const socket = await client.connect('127.0.0.1', address.port);
   t.after(() => { socket.destroy(); client.close(); });
   await waitFor(() => server.connections.size === 1 &&
@@ -952,7 +963,7 @@ test('socket destroyed during immediate budget admission skips official integrit
   assert.equal(guardChecks, 0, 'a destroyed socket must not trigger official integrity checks');
 });
 
-test('destroyed socket stops frame processing after an asynchronous integrity check', async t => {
+test('destroyed socket stops frame processing after an asynchronous integrity check', skipWithoutPq, async t => {
   const genesis = testGenesis();
   const serverIdentity = createNodeIdentity();
   const clientIdentity = createNodeIdentity();
@@ -981,7 +992,7 @@ test('destroyed socket stops frame processing after an asynchronous integrity ch
   });
   const address = await server.listen();
   t.after(async () => { releaseBlockedCheck(); await server.close(); });
-  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis });
+  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis, networkMode: 'official', integrityGuard });
   t.after(() => client.close());
   const clientSocket = await client.connect('127.0.0.1', address.port);
   await waitFor(() => clientSocket.__zionSession?.authenticated &&
@@ -999,7 +1010,7 @@ test('destroyed socket stops frame processing after an asynchronous integrity ch
   assert.equal(handled, 0, 'a frame must not be processed after its socket is destroyed during an awaited health check');
 });
 
-test('authenticated application frames do not query the admission backend again', async t => {
+test('authenticated application frames do not query the admission backend again', skipWithoutPq, async t => {
   const genesis = testGenesis();
   const serverIdentity = createNodeIdentity(); const clientIdentity = createNodeIdentity();
   let admissionReads = 0; let handled = 0;
@@ -1014,7 +1025,7 @@ test('authenticated application frames do not query the admission backend again'
     onMessage: async () => { handled += 1; },
   });
   const addr = await server.listen(); t.after(() => server.close());
-  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis });
+  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis, networkMode: 'official', integrityGuard });
   const socket = await client.connect('127.0.0.1', addr.port); t.after(() => { socket.destroy(); client.close(); });
   await waitFor(() => socket.__zionSession?.authenticated && [...server.connections][0]?.__zionSession?.authenticated);
   const readsAfterHandshake = admissionReads;
@@ -1067,7 +1078,7 @@ test('concurrent close calls share one shutdown operation and remain idempotent'
 });
 
 
-test('integrity quarantine during startup prevents the transport from listening or restarting', async t => {
+test('integrity quarantine during startup prevents the transport from listening or restarting', skipWithoutPq, async t => {
   const genesis = testGenesis();
   const identity = createNodeIdentity();
   let releaseHealth;
@@ -1241,7 +1252,7 @@ test('frames split across small writes are assembled without quadratic copying',
 });
 
 
-test('concurrent copies of one envelope charge the pre-handshake identity tier only once', async t => {
+test('concurrent copies of one envelope charge the pre-handshake identity tier only once', skipWithoutPq, async t => {
   const victim = createNodeIdentity();
   const genesis = testGenesis();
   let blockChecks = false;
@@ -1285,7 +1296,7 @@ test('concurrent copies of one envelope charge the pre-handshake identity tier o
   // Hold both frames at the same asynchronous integrity check so each reaches the
   // replay membership check before either can finish rate admission.
   blockChecks = true;
-  const captured = Buffer.from(`${JSON.stringify(signPeerMessage(victim, {
+  const captured = Buffer.from(`${JSON.stringify(signPeerMessageDual(victim, {
     type: 'PING', nonce: 'a'.repeat(64),
   }))}\n`);
   first.write(captured);
@@ -1389,7 +1400,7 @@ test('mutual TLS rejects a captured signed handshake payload replayed on a diffe
   );
 });
 
-test('an admitted peer cannot send application frames under a different identity on its session', async t => {
+test('an admitted peer cannot send application frames under a different identity on its session', skipWithoutPq, async t => {
   const { createPeerIntroductionVoucher } = await import('../src/peer-introduction-vouchers.js');
   const { PeerAdmissionController } = await import('../src/peer-admission-controller.js');
   const genesis = testGenesis('Zion Identity Binding Test');
@@ -1427,7 +1438,7 @@ test('an admitted peer cannot send application frames under a different identity
   assert.equal(received.some(message => message.nodeId === sybil.nodeId), false);
 });
 
-test('rejected invite peers do not consume replay-cache capacity', async t => {
+test('rejected invite peers do not consume replay-cache capacity', skipWithoutPq, async t => {
   const { PeerAdmissionController } = await import('../src/peer-admission-controller.js');
   const genesis = testGenesis('Zion Replay Admission Test');
   const guard = { status: { quarantined: false }, checkHealthy: async () => {}, assertHealthy: () => {}, addQuarantineListener: () => () => {} };
@@ -1476,7 +1487,7 @@ test('a trickled incomplete frame is closed by the absolute assembly deadline', 
   assert.ok(Date.now() - started < 2000, 'incomplete frame must not outlive its assembly deadline');
 });
 
-test('revoked admitted peer loses its active session at the next admission re-check', async t => {
+test('revoked admitted peer loses its active session at the next admission re-check', skipWithoutPq, async t => {
   const genesis = testGenesis();
   const serverIdentity = createNodeIdentity(); const clientIdentity = createNodeIdentity();
   let admitted = true; let handled = 0;
@@ -1491,7 +1502,7 @@ test('revoked admitted peer loses its active session at the next admission re-ch
     onMessage: async () => { handled += 1; },
   });
   const addr = await server.listen(); t.after(() => server.close());
-  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis });
+  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis, networkMode: 'official', integrityGuard });
   const socket = await client.connect('127.0.0.1', addr.port); t.after(() => { socket.destroy(); client.close(); });
   await waitFor(() => socket.__zionSession?.authenticated && [...server.connections][0]?.__zionSession?.authenticated);
   client.send(socket, { type: 'PING', nonce: 'before-revocation' });
@@ -1508,7 +1519,7 @@ test('revoked admitted peer loses its active session at the next admission re-ch
   assert.equal(server.admittedPeerIds.has(clientIdentity.nodeId), false);
 });
 
-test('revoked admitted peer receives no outbound payload and its quiet session is torn down', async t => {
+test('revoked admitted peer receives no outbound payload and its quiet session is torn down', skipWithoutPq, async t => {
   const genesis = testGenesis();
   const serverIdentity = createNodeIdentity(); const clientIdentity = createNodeIdentity();
   let admitted = true; let clientHandled = 0;
@@ -1523,7 +1534,7 @@ test('revoked admitted peer receives no outbound payload and its quiet session i
     onMessage: async () => {},
   });
   const addr = await server.listen(); t.after(() => server.close());
-  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis, onMessage: async () => { clientHandled += 1; } });
+  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis, networkMode: 'official', integrityGuard, onMessage: async () => { clientHandled += 1; } });
   const socket = await client.connect('127.0.0.1', addr.port); t.after(() => { socket.destroy(); client.close(); });
   await waitFor(() => socket.__zionSession?.authenticated && [...server.connections][0]?.__zionSession?.authenticated);
   const serverSocket = [...server.connections][0];
@@ -1606,7 +1617,7 @@ test('updateTrustedPeerIds validates input and keeps the old allowlist on failur
   assert.deepEqual([...remote.trustedPeerIds], [peer.nodeId]);
 });
 
-test('bootstrap peer also admitted by the controller survives allowlist removal under periodic re-check', async t => {
+test('bootstrap peer also admitted by the controller survives allowlist removal under periodic re-check', skipWithoutPq, async t => {
   const genesis = testGenesis();
   const serverIdentity = createNodeIdentity(); const clientIdentity = createNodeIdentity();
   let admitted = true; let handled = 0;
@@ -1621,7 +1632,7 @@ test('bootstrap peer also admitted by the controller survives allowlist removal 
     onMessage: async () => { handled += 1; },
   });
   const addr = await server.listen(); t.after(() => server.close());
-  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis });
+  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis, networkMode: 'official', integrityGuard });
   const socket = await client.connect('127.0.0.1', addr.port);
   t.after(() => { socket.destroy(); client.close(); });
   await waitFor(() => socket.__zionSession?.authenticated && [...server.connections][0]?.__zionSession?.authenticated);
@@ -1643,7 +1654,7 @@ test('bootstrap peer also admitted by the controller survives allowlist removal 
   assert.equal(server.admittedPeerIds.has(clientIdentity.nodeId), false);
 });
 
-test('bootstrap peer not admitted by the controller is disconnected on live allowlist removal', async t => {
+test('bootstrap peer not admitted by the controller is disconnected on live allowlist removal', skipWithoutPq, async t => {
   const genesis = testGenesis();
   const serverIdentity = createNodeIdentity(); const clientIdentity = createNodeIdentity();
   const integrityGuard = { async checkHealthy() {}, assertHealthy() {} };
@@ -1656,7 +1667,7 @@ test('bootstrap peer not admitted by the controller is disconnected on live allo
     trustedPeerIds: [clientIdentity.nodeId], admissionController, admissionRecheckIntervalMs: 50,
   });
   const addr = await server.listen(); t.after(() => server.close());
-  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis });
+  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis, networkMode: 'official', integrityGuard });
   const socket = await client.connect('127.0.0.1', addr.port);
   t.after(() => { socket.destroy(); client.close(); });
   await waitFor(() => socket.__zionSession?.authenticated && [...server.connections][0]?.__zionSession?.authenticated);
@@ -1702,7 +1713,7 @@ test('live allowlist revocation also tears down legacy and outbound sessions', a
   assert.throws(() => genesisClient.send(genesisSocket, { type: 'PING', nonce: 'x' }), /not writable|allowlist/);
 });
 
-test('allowlist revocation during an in-flight handshake fences authentication', async t => {
+test('allowlist revocation during an in-flight handshake fences authentication', skipWithoutPq, async t => {
   const genesis = testGenesis();
   const serverIdentity = createNodeIdentity(); const clientIdentity = createNodeIdentity();
   let releaseAdmissionRead;
@@ -1718,7 +1729,7 @@ test('allowlist revocation during an in-flight handshake fences authentication',
     trustedPeerIds: [clientIdentity.nodeId], admissionController,
   });
   const addr = await server.listen(); t.after(() => server.close());
-  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis });
+  const client = new PeerTransport({ identity: clientIdentity, protocolGenesis: genesis, networkMode: 'official', integrityGuard });
   const socket = await client.connect('127.0.0.1', addr.port);
   t.after(() => { socket.destroy(); client.close(); });
   // Wait until the server is parked inside the admission read for the

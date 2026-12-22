@@ -1,4 +1,4 @@
-import { createNodeIdentity } from '../../src/peer-security.js';
+import { createDualNodeIdentity } from '../../src/peer-security.js';
 import { PeerTransport } from '../../src/peer-transport.js';
 
 const listeners = new Set();
@@ -29,8 +29,9 @@ const genesis = {
 };
 
 const received = [];
+// Official mode requires a complete hybrid identity (PQ fail-closed).
 const transport = new PeerTransport({
-  identity: createNodeIdentity(), protocolGenesis: genesis, networkMode: 'official', integrityGuard: guard,
+  identity: createDualNodeIdentity(), protocolGenesis: genesis, networkMode: 'official', integrityGuard: guard,
   onMessage: async message => {
     received.push(message.payload);
     if (process.send) process.send({ event: 'received', payload: message.payload, nodeId: message.nodeId });
