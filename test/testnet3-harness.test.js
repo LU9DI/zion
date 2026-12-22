@@ -3,6 +3,7 @@
 // epochs, provider-correlation (rho) stress, stranger and
 // post-revocation dials refused. Loopback only (docs/testnet3-harness.md).
 import test from 'node:test';
+import { skipWithoutPq } from './helpers/pq-support.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { runTestnet3Harness, simulateProviderCorrelation, summarizeMs }
@@ -53,7 +54,7 @@ test('official validator accepts relay frame shapes, refuses smuggled', () => {
 });
 
 test('testnet3: 3 public + 2 NAT processes pass every gate',
-  { skip: !openssl, timeout: 90_000 }, async () => {
+  { skip: !openssl || skipWithoutPq.skip, timeout: 90_000 }, async () => {
     const report = await runTestnet3Harness({
       handshakeRounds: 2, directMessages: 10, relayMessages: 10,
       payloadBytes: 256, soakEpochs: 3 });

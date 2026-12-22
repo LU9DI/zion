@@ -9,7 +9,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createNodeIdentity } from '../src/peer-security.js';
+import { createNodeIdentity, createDualNodeIdentity } from '../src/peer-security.js';
+import { skipWithoutPq } from './helpers/pq-support.js';
 import { createPeerAnnouncement } from '../src/peer-discovery.js';
 import { createBootstrapManifest } from '../src/bootstrap-manifest.js';
 import { createTrustManifest } from '../src/trust-manifest.js';
@@ -50,7 +51,8 @@ function material(dir, nodeId) {
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'zion-hotapply-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const identity = createNodeIdentity();
+  // Official/public profile is post-quantum only (issue #262).
+  const identity = createDualNodeIdentity();
   const operator = createNodeIdentity();
   const seed = createNodeIdentity();
   const peerB = createNodeIdentity();
@@ -90,7 +92,7 @@ function fakeSession(transport, nodeId, tlsFingerprint = null) {
   return socket;
 }
 
-test('valid successor hot-applies: revocation drops session, allowlist/relay swap', { skip: !openssl }, t => {
+test('valid successor hot-applies: revocation drops session, allowlist/relay swap', { skip: !openssl || skipWithoutPq.skip }, t => {
   const { base, seed, peerB, peerC, trustFor } = fixture(t);
   const node = createPublicNetworkNode(base);
   const seedSocket = fakeSession(node.transport, seed.nodeId);
@@ -123,7 +125,7 @@ test('valid successor hot-applies: revocation drops session, allowlist/relay swa
   assert.equal(node.trustManifestState().sequence, 3);
 });
 
-test('invalid, replay, rollback and expired candidates keep previous manifest', { skip: !openssl }, t => {
+test('invalid, replay, rollback and expired candidates keep previous manifest', { skip: !openssl || skipWithoutPq.skip }, t => {
   const { base, identity, operator, seed, peerB, trustFor } = fixture(t);
   const node = createPublicNetworkNode(base);
   const before = node.trustManifestState();
@@ -163,7 +165,7 @@ test('invalid, replay, rollback and expired candidates keep previous manifest', 
   assert.equal(operator.nodeId.length, 64);
 });
 
-test('relay ids refused whole when relay disabled; expiry fences, successor recovers', { skip: !openssl }, t => {
+test('relay ids refused whole when relay disabled; expiry fences, successor recovers', { skip: !openssl || skipWithoutPq.skip }, t => {
   const { base, seed, peerB, trustFor, advance } = fixture(t);
   const noRelay = createPublicNetworkNode({ ...base, allowRelay: false,
     trustManifest: trustFor({ relayNodeIds: [] }) });

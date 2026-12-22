@@ -5,7 +5,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PeerTransport } from '../src/peer-transport.js';
-import { createNodeIdentity } from '../src/peer-security.js';
+import { createNodeIdentity, createDualNodeIdentity } from '../src/peer-security.js';
+import { skipWithoutPq } from './helpers/pq-support.js';
 import { createPeerAnnouncement } from '../src/peer-discovery.js';
 import { createBootstrapManifest } from '../src/bootstrap-manifest.js';
 import { createTrustManifest } from '../src/trust-manifest.js';
@@ -51,7 +52,8 @@ function material(dir, nodeId) {
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'zion-pubnet-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const identity = createNodeIdentity();
+  // Official/public profile is post-quantum only (issue #262).
+  const identity = createDualNodeIdentity();
   const operator = createNodeIdentity();
   const seed = createNodeIdentity();
   const g = genesis();
@@ -73,27 +75,31 @@ function fixture(t) {
   return { base, identity, operator, seed, dir, trustManifestFor };
 }
 
-test('valid profile forces official+mTLS binding and constructs without listening', { skip: !openssl }, t => {
+test('valid profile forces official+mTLS binding and constructs without listening', { skip: !openssl || skipWithoutPq.skip }, t => {
   const { base, seed } = fixture(t);
   const profile = validatePublicNetworkProfile(base);
   assert.equal(profile.networkMode, 'official');
   assert.equal(profile.requireTlsIdentityBinding, true);
+  assert.equal(profile.requirePostQuantum, true);
   assert.equal(profile.bootstrapAnnouncements[0].nodeId, seed.nodeId);
   assert.equal('key' in profile, false);
   const { transport, relayAuthorizeRegistration } =
     createPublicNetworkNode(base);
   assert.equal(transport.networkMode, 'official');
   assert.equal(transport.requireTlsIdentityBinding, true);
+  assert.equal(transport.requirePostQuantum, true);
   assert.equal(transport.allowRelay, false);
   assert.equal(transport.server, null); // constructed, not listening
   assert.equal(relayAuthorizeRegistration, null);
 });
 
-test('every downgrade is refused at construction', { skip: !openssl }, t => {
+test('every downgrade is refused at construction', { skip: !openssl || skipWithoutPq.skip }, t => {
   const { base, identity, seed, operator, trustManifestFor } = fixture(t);
   const bad = [
     [{ networkMode: 'legacy' }, /networkMode downgrade/],
     [{ requireTlsIdentityBinding: false }, /requireTlsIdentityBinding downgrade/],
+    [{ requirePostQuantum: false }, /requirePostQuantum downgrade/],
+    [{ identity: createNodeIdentity() }, /classical-only identity refused/],
     [{ protocolGenesis: null }, /protocolGenesis is required/],
     [{ protocolGenesis: { schemaVersion: 1 } }, /invalid protocolGenesis/],
     [{ integrityGuard: null }, /integrityGuard is required/],
@@ -135,7 +141,7 @@ test('every downgrade is refused at construction', { skip: !openssl }, t => {
   }
 });
 
-test('unbound cert, wrong-network manifest, untrusted seed fail closed', { skip: !openssl }, t => {
+test('unbound cert, wrong-network manifest, untrusted seed fail closed', { skip: !openssl || skipWithoutPq.skip }, t => {
   const { base, identity, operator, seed, dir } = fixture(t);
   assert.throws(() => validatePublicNetworkProfile(
     { ...base, tlsOptions: material(dir, null) }), /node-binding-mismatch/);
@@ -154,7 +160,7 @@ test('unbound cert, wrong-network manifest, untrusted seed fail closed', { skip:
   assert.equal(seed.nodeId.length, 64);
 });
 
-test('relay only for allowlisted nodeIds, E2E forced, overrides refused', { skip: !openssl }, t => {
+test('relay only for allowlisted nodeIds, E2E forced, overrides refused', { skip: !openssl || skipWithoutPq.skip }, t => {
   const { base, seed, operator, trustManifestFor } = fixture(t);
   const opts = { ...base, allowRelay: true,
     trustManifest: trustManifestFor({ relayNodeIds: [seed.nodeId] }) };
@@ -180,10 +186,11 @@ test('default loopback/dev transport is unchanged', () => {
   assert.equal(transport.host, '127.0.0.1');
   assert.equal(transport.networkMode, 'legacy');
   assert.equal(transport.requireTlsIdentityBinding, false);
+  assert.equal(transport.requirePostQuantum, false);
   assert.equal(transport.tlsOptions, null);
 });
 
-test('revocation seeds + subnet tier are construction-time, not post-listen', { skip: !openssl }, t => {
+test('revocation seeds + subnet tier are construction-time, not post-listen', { skip: !openssl || skipWithoutPq.skip }, t => {
   const { base, identity, operator, seed, trustManifestFor } = fixture(t);
   const stranger = createNodeIdentity();
   // Forced subnet tier by default; disabling it is a downgrade.
@@ -228,7 +235,7 @@ test('revocation seeds + subnet tier are construction-time, not post-listen', { 
   assert.equal(tightened.transport.replayGuard.maxEntriesPerPeer, 1024);
 });
 
-test('eclipse guard: multi-seed single-subnet manifest refused, diverse reported', { skip: !openssl }, t => {
+test('eclipse guard: multi-seed single-subnet manifest refused, diverse reported', { skip: !openssl || skipWithoutPq.skip }, t => {
   const { base, operator, seed, trustManifestFor } = fixture(t);
   const seed2 = createNodeIdentity();
   const mkManifest = host2 => createBootstrapManifest({

@@ -10,7 +10,8 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createNodeIdentity } from '../src/peer-security.js';
+import { createNodeIdentity, createDualNodeIdentity } from '../src/peer-security.js';
+import { skipWithoutPq } from './helpers/pq-support.js';
 import { createPeerAnnouncement } from '../src/peer-discovery.js';
 import { createIntegrityManifestCore } from '../src/integrity-guard.js';
 import { planRig } from '../src/rig-plan.js';
@@ -28,7 +29,7 @@ try { execFileSync('openssl', ['version'], { stdio: 'ignore' });
 const HOSTS = PUBLIC_HOSTS;
 function rigInputs(hosts = HOSTS) {
   const operator = createNodeIdentity();
-  const identities = hosts.map(() => createNodeIdentity());
+  const identities = hosts.map(() => createDualNodeIdentity());
   const nodes = identities.map((identity, i) => ({
     name: NAMES[i].replace('-relay', ''), host: hosts[i],
     port: 47471 + i,
@@ -37,7 +38,7 @@ function rigInputs(hosts = HOSTS) {
   return { operator, identities, nodes, genesis: testnet3Genesis() };
 }
 
-test('planRig: 3 distinct public hosts produce secret-free configs', () => {
+test('planRig: 3 distinct public hosts produce secret-free configs', skipWithoutPq, () => {
   const { operator, nodes, genesis } = rigInputs();
   const plan = planRig({ operatorIdentity: operator, genesis, nodes,
     releaseVersion: 'rig-test' });
@@ -49,7 +50,7 @@ test('planRig: 3 distinct public hosts produce secret-free configs', () => {
   }
 });
 
-test('planRig refuses <3 nodes, shared subnet, private host, mismatch', () => {
+test('planRig refuses <3 nodes, shared subnet, private host, mismatch', skipWithoutPq, () => {
   const { operator, nodes, genesis } = rigInputs();
   const plan = ns => planRig({ operatorIdentity: operator, genesis,
     nodes: ns, releaseVersion: 'rig-test' });
@@ -89,7 +90,7 @@ test('planRig refuses <3 nodes, shared subnet, private host, mismatch', () => {
     /expires before the manifest/);
 });
 
-test('validateRigConfig: closed schema, no inline secrets, pins required', () => {
+test('validateRigConfig: closed schema, no inline secrets, pins required', skipWithoutPq, () => {
   const { operator, nodes, genesis } = rigInputs();
   const [node] = planRig({ operatorIdentity: operator, genesis, nodes,
     releaseVersion: 'rig-test' });
@@ -102,7 +103,7 @@ test('validateRigConfig: closed schema, no inline secrets, pins required', () =>
 });
 
 test('loadRigNode from files validates profile; health serves loopback',
-  { skip: !openssl }, async t => {
+  { skip: !openssl || skipWithoutPq.skip }, async t => {
     const dir = mkdtempSync(join(tmpdir(), 'zion-rig-test-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const { operator, identities, nodes, genesis } = rigInputs();
@@ -125,6 +126,10 @@ test('loadRigNode from files validates profile; health serves loopback',
       typeof value === 'string' ? value : JSON.stringify(value),
       mode ? { mode } : undefined);
     write('identity.key', identities[0].privateKey.export(
+      { type: 'pkcs8', format: 'pem' }).toString(), 0o600);
+    write('identity-mldsa.key', identities[0].mlDsaPrivateKey.export(
+      { type: 'pkcs8', format: 'pem' }).toString(), 0o600);
+    write('identity-mlkem.key', identities[0].mlKemPrivateKey.export(
       { type: 'pkcs8', format: 'pem' }).toString(), 0o600);
     write('tls.key', tls[0].key, 0o600);
     write('tls.crt', tls[0].cert);
@@ -165,7 +170,7 @@ test('loadRigNode from files validates profile; health serves loopback',
   });
 
 test('rig bench: join, latency, throughput, one-node failure gates',
-  { skip: !openssl, timeout: 90_000 }, async () => {
+  { skip: !openssl || skipWithoutPq.skip, timeout: 90_000 }, async () => {
     const report = await runRigBench({ handshakeRounds: 2,
       directMessages: 10, throughputMessages: 50,
       throughputPayloadBytes: 16_384 });

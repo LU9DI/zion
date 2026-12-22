@@ -20,7 +20,7 @@ import { classifyHost } from './peer-discovery.js';
 import { calculateNetworkId, validateGenesisDocument }
   from './protocol-genesis.js';
 import { assessTlsMaterial, inspectCertificate, normalizeTlsFingerprint } from './tls-identity.js';
-import { PeerRateLimiter } from './peer-security.js';
+import { PeerRateLimiter, isHybridNodeIdentity } from './peer-security.js';
 
 const ID = /^[a-f0-9]{64}$/;
 // Raw trustedPeerIds/relayNodeIds/revokedNodeIds/tlsRevokedFingerprints
@@ -31,6 +31,7 @@ const KNOWN = ['identity', 'host', 'port', 'protocolGenesis',
   'integrityGuard', 'tlsOptions', 'trustManifest', 'trustMinSequence',
   'bootstrapManifest', 'pinnedOperatorNodeId', 'allowRelay',
   'allowPeerDiscovery', 'networkMode', 'requireTlsIdentityBinding',
+  'requirePostQuantum',
   'onMessage', 'maxConnections', 'now', 'subnetRateLimiter',
   'maxUnauthenticatedPerSubnet', 'replayMaxEntriesPerPeer',
   'bootstrapMinSequence'];
@@ -79,7 +80,8 @@ export function validatePublicNetworkProfile(options = {}) {
   const { identity, host, port, protocolGenesis, integrityGuard,
     tlsOptions, trustManifest, trustMinSequence, bootstrapManifest,
     pinnedOperatorNodeId, allowRelay = false, allowPeerDiscovery = false,
-    networkMode, requireTlsIdentityBinding, now, subnetRateLimiter,
+    networkMode, requireTlsIdentityBinding, requirePostQuantum,
+    now, subnetRateLimiter,
     maxUnauthenticatedPerSubnet = 8,
     // Forced per-peer replay cap: 16384 > authenticated rate budget over
     // the 120s replay TTL (100/s refill + 128 burst = 12128), so it never
@@ -94,12 +96,22 @@ export function validatePublicNetworkProfile(options = {}) {
       requireTlsIdentityBinding !== true) {
     fail('requireTlsIdentityBinding downgrade refused: binding is mandatory');
   }
+  // Official/public profile is post-quantum only (issue #262): the
+  // hybrid Ed25519+ML-DSA-65+ML-KEM-768 envelope plus ML-KEM-768
+  // handshake encapsulation are forced, and an explicit classical
+  // downgrade is refused at construction, before any socket opens.
+  if (requirePostQuantum !== undefined && requirePostQuantum !== true) {
+    fail('requirePostQuantum downgrade refused: official profile is post-quantum only');
+  }
   if (typeof allowRelay !== 'boolean' ||
       typeof allowPeerDiscovery !== 'boolean') {
     fail('allowRelay/allowPeerDiscovery must be boolean');
   }
   if (!identity?.privateKey || !ID.test(identity.nodeId ?? '')) {
     fail('a node identity with a SHA-256 nodeId is required');
+  }
+  if (!isHybridNodeIdentity(identity)) {
+    fail('a complete hybrid Ed25519+ML-DSA-65+ML-KEM-768 identity is required; classical-only identity refused');
   }
   if (now !== undefined && typeof now !== 'function') fail('now must be a function');
   const nowMs = now ? now() : Date.now();
@@ -211,7 +223,8 @@ export function validatePublicNetworkProfile(options = {}) {
   }
   return Object.freeze({
     profile: 'public-network', networkMode: 'official',
-    requireTlsIdentityBinding: true, host, port, networkId,
+    requireTlsIdentityBinding: true, requirePostQuantum: true,
+    host, port, networkId,
     nodeId: identity.nodeId, pinnedOperatorNodeId,
     trustedPeerIds: trusted, relayNodeIds: relayIds,
     allowRelay, allowPeerDiscovery,
@@ -273,7 +286,7 @@ export function createPublicNetworkNode(options = {}) {
     integrityGuard: options.integrityGuard,
     tlsOptions: { key: options.tlsOptions.key,
       cert: options.tlsOptions.cert, ca: options.tlsOptions.ca },
-    requireTlsIdentityBinding: true,
+    requireTlsIdentityBinding: true, requirePostQuantum: true,
     trustedPeerIds: [...profile.trustedPeerIds],
     // Expiry fence: once the applied manifest expires, no peer is
     // admitted (handshake/frame/send) until a successor is applied.

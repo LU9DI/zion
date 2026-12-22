@@ -149,3 +149,58 @@ gate statelessly. Default remains classical/legacy byte-identical;
 migration to hybrid identities is an operator decision, nodeId itself is
 unchanged). Locked in CI by `test/peer-pq-failclosed.test.js`
 (validate.yml, Node 24, `npm test`).
+
+## Cycle 2 follow-up — official profile PQ + ML-KEM encapsulation (2026-12-22, issue #262)
+
+Items 1+2 of issue #262, on top of the #261 fail-closed gate:
+
+1. **Official/public profile forces PQ.** `validatePublicNetworkProfile`
+   / `createPublicNetworkNode` (`src/public-network-profile.js`) now
+   force `requirePostQuantum: true`: an explicit
+   `requirePostQuantum: false` is a construction-time downgrade refusal,
+   and a classical-only identity is refused (complete hybrid
+   Ed25519+ML-DSA-65+ML-KEM-768 required). The profile descriptor and
+   the constructed transport both report `requirePostQuantum: true`.
+   Direct `PeerTransport` construction keeps its legacy default;
+   `networkMode: 'official'` alone still does not flip PQ on — the
+   public-network profile is the official construction path, and
+   flipping every direct official-mode test/deployment at once is a
+   separate migration decision.
+2. **ML-KEM-768 encapsulation bound to the genesis handshake.**
+   `encapsulateMlKemHandshake` / `decapsulateMlKemHandshake`
+   (`src/peer-security.js`): the HANDSHAKE_ACK sender encapsulates to
+   the peer's bound ML-KEM-768 key (1088-byte ciphertext) and proves
+   the derived session key with an HMAC confirmation over the
+   transcript (networkId, both nodeIds, both handshake nonces, TLS
+   channel binding, both ML-KEM key ids; HKDF-SHA256 session key).
+   Both directions encapsulate, so each side derives two session keys;
+   `PeerTransport.pqSessionFingerprint(socket)` exposes a SHA-256
+   fingerprint of both (ordered by sender nodeId) so operators/tests
+   can confirm both sides derived the same secret without exposing key
+   material. A PQ ACK with missing/malformed/tampered ciphertext or
+   confirmation never authenticates (ML-KEM implicit rejection makes
+   the confirmation mismatch); there is no classical fallback.
+   Encapsulation applies to the genesis handshake, which the official
+   profile always has; a `requirePostQuantum` transport without
+   genesis still requires the hybrid envelope per frame but has no
+   handshake to bind a KEM secret to.
+
+Locked by `test/peer-pq-failclosed.test.js` (encap/decap secret
+equality, tamper/missing/transcript-substitution rejection, genesis
+handshake fingerprint equality both sides, tampered/missing ACK never
+authenticates) and `test/public-network-profile.test.js` (profile
+forces PQ, downgrade + classical identity refused, legacy default
+unchanged).
+
+Residuals, honestly: the derived ML-KEM session keys are established
+and confirmed but not yet used to encrypt application frames (mTLS
+remains the transport encryption; frame-level AEAD keyed by the KEM
+secret is a separate slice). No official ML-KEM KAT vectors in-repo.
+Canary remains 0/72h NO-GO; no soak/promotion from this change.
+
+Rig/testnet3 migration note: the deployable rig node and the testnet3
+harness now load the complete hybrid identity (three owner-only
+private-key files for the rig; serialized hybrid identity over stdin
+for testnet3 children) and their transports run
+`requirePostQuantum: true`, so the official profile claim matches the
+live handshake, ML-KEM encapsulation included.

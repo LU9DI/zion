@@ -20,12 +20,13 @@ import { validatePublicNetworkProfile } from './public-network-profile.js';
 import { createBootstrapNode } from './bootstrap-join.js';
 import { createPeerAnnouncement } from './peer-discovery.js';
 import { IntegrityGuard } from './integrity-guard.js';
-import { PeerRateLimiter } from './peer-security.js';
+import { PeerRateLimiter, hybridIdentityFromPrivateKeyPems } from './peer-security.js';
 import { verifyTrustManifest } from './trust-manifest.js';
 import { normalizeTlsFingerprint } from './tls-identity.js';
 
 const ID = /^[a-f0-9]{64}$/;
-const FILE_KEYS = ['identityKey', 'tlsKey', 'tlsCert', 'tlsCa', 'genesis',
+const FILE_KEYS = ['identityKey', 'mlDsaIdentityKey', 'mlKemIdentityKey',
+  'tlsKey', 'tlsCert', 'tlsCa', 'genesis',
   'trustManifest', 'bootstrapManifest', 'integrityManifest',
   'integrityPublicKey'];
 const KEYS = ['schemaVersion', 'name', 'host', 'port', 'healthPort',
@@ -116,8 +117,13 @@ export function loadRigNode(config, { baseDir = process.cwd(),
   root = process.cwd() } = {}) {
   const cfg = validateRigConfig(config);
   const read = (k, opts) => readBounded(baseDir, cfg.files[k], opts);
-  const identity = identityFromPrivateKeyPem(
-    read('identityKey', { secret: true }));
+  // Official profile is post-quantum only (issue #262): the rig
+  // identity is the complete hybrid, loaded from three owner-only
+  // private-key files. A classical-only rig config fails closed here.
+  const identity = hybridIdentityFromPrivateKeyPems({
+    privateKeyPem: read('identityKey', { secret: true }),
+    mlDsaPrivateKeyPem: read('mlDsaIdentityKey', { secret: true }),
+    mlKemPrivateKeyPem: read('mlKemIdentityKey', { secret: true }) });
   const genesis = JSON.parse(read('genesis'));
   const trustManifest = JSON.parse(read('trustManifest'));
   const bootstrapManifest = JSON.parse(read('bootstrapManifest'));
@@ -155,7 +161,7 @@ export function loadRigNode(config, { baseDir = process.cwd(),
       networkMode: 'official', integrityGuard: guard,
       tlsOptions: { key: read('tlsKey', { secret: true }),
         cert: read('tlsCert'), ca: read('tlsCa') },
-      requireTlsIdentityBinding: true,
+      requireTlsIdentityBinding: true, requirePostQuantum: true,
       trustedPeerIds: [...profile.trustedPeerIds],
       revokedNodeIds: [...profile.revokedNodeIds],
       tlsRevokedFingerprints: [...profile.tlsRevokedFingerprints],

@@ -1,4 +1,4 @@
-import { generateKeyPairSync, sign, verify, randomBytes, createHash, createPublicKey } from 'node:crypto';
+import { generateKeyPairSync, sign, verify, randomBytes, createHash, createPublicKey, createPrivateKey, encapsulate, decapsulate, hkdfSync, createHmac, timingSafeEqual } from 'node:crypto';
 
 const MAX_MESSAGE_BYTES = 256 * 1024;
 // Printable ASCII without '"' and '\\': JSON.stringify returns such text unchanged between quotes. Chunk parts are
@@ -534,4 +534,169 @@ export function verifyPeerMessageDual(message, { now = Date.now(), maxClockSkewM
     return { ok: true, dual: true, nodeId: message.nodeId, mlDsaKeyId: message.mlDsaKeyId, mlKemKeyId: message.mlKemKeyId,
       payload: message.payload, payloadBytes: Buffer.byteLength(canonical(message.payload)) };
   } catch { return { ok: false, reason: 'malformed-message' }; }
+}
+
+// --- ML-KEM-768 handshake encapsulation (issue #262, follow-up to #261).
+// The dual envelope above only *binds* the ML-KEM public key; here the
+// ACK sender encapsulates to the peer's bound ML-KEM-768 key and proves
+// possession of the derived session key with an HMAC confirmation over
+// the handshake transcript (network, both nodeIds, both nonces, TLS
+// channel binding, both ML-KEM key ids). ML-KEM decapsulation of a
+// tampered ciphertext yields an unrelated secret (implicit rejection),
+// so the confirmation check is what makes tampering fail closed: no
+// confirmation match, no authenticated session, no classical fallback.
+
+export const MLKEM768_CIPHERTEXT_BYTES = 1088;
+const KEM_TRANSCRIPT_FIELDS = ['networkId', 'senderNodeId', 'recipientNodeId',
+  'senderNonce', 'recipientNonce', 'channelBinding',
+  'senderMlKemKeyId', 'recipientMlKemKeyId'];
+function kemTranscriptBytes(transcript) {
+  if (!transcript || typeof transcript !== 'object' || Array.isArray(transcript) ||
+      Reflect.ownKeys(transcript).length !== KEM_TRANSCRIPT_FIELDS.length ||
+      Reflect.ownKeys(transcript).some(k => !KEM_TRANSCRIPT_FIELDS.includes(k)) ||
+      typeof transcript.networkId !== 'string' || !transcript.networkId ||
+      transcript.networkId.length > 256 ||
+      !NODE_ID.test(transcript.senderNodeId ?? '') ||
+      !NODE_ID.test(transcript.recipientNodeId ?? '') ||
+      transcript.senderNodeId === transcript.recipientNodeId ||
+      !/^[a-f0-9]{64}$/.test(transcript.senderNonce ?? '') ||
+      !/^[a-f0-9]{64}$/.test(transcript.recipientNonce ?? '') ||
+      transcript.senderNonce === transcript.recipientNonce ||
+      !(transcript.channelBinding === null ||
+        /^[a-f0-9]{64}$/.test(transcript.channelBinding ?? '')) ||
+      !NODE_ID.test(transcript.senderMlKemKeyId ?? '') ||
+      !NODE_ID.test(transcript.recipientMlKemKeyId ?? '')) {
+    throw new TypeError('Invalid ML-KEM handshake transcript');
+  }
+  return Buffer.from(canonical({ protocol: 'zion-mlkem768-handshake-v1', ...transcript }));
+}
+function kemSessionKey(sharedSecret, transcriptBytes) {
+  const salt = createHash('sha256').update(transcriptBytes).digest();
+  return Buffer.from(hkdfSync('sha256', sharedSecret, salt,
+    'zion-mlkem768-session-v1', 32));
+}
+function kemConfirmation(sessionKey, transcriptBytes) {
+  return createHmac('sha256', sessionKey)
+    .update('zion-mlkem768-confirm-v1:').update(transcriptBytes)
+    .digest('hex');
+}
+
+/**
+ * Encapsulate to the recipient's bound ML-KEM-768 public key.
+ * Returns the wire ciphertext (base64), the transcript confirmation,
+ * and the derived session key (never sent). Throws on any mismatch
+ * between the presented key, its key id, and the transcript.
+ */
+export function encapsulateMlKemHandshake({ recipientMlKemPublicKeyPem, transcript } = {}) {
+  requireMlKemSupport();
+  const transcriptBytes = kemTranscriptBytes(transcript);
+  let recipientKey;
+  try { recipientKey = createPublicKey(recipientMlKemPublicKeyPem); }
+  catch { throw new TypeError('Invalid recipient ML-KEM public key'); }
+  if (recipientKey.asymmetricKeyType !== 'ml-kem-768' ||
+      spkiId(recipientKey) !== transcript.recipientMlKemKeyId) {
+    throw new TypeError('Recipient ML-KEM key does not match transcript key id');
+  }
+  const { sharedKey, ciphertext } = encapsulate(recipientKey);
+  if (ciphertext.length !== MLKEM768_CIPHERTEXT_BYTES || sharedKey.length !== 32) {
+    throw new Error('ML-KEM-768 encapsulation produced unexpected sizes');
+  }
+  const sessionKey = kemSessionKey(sharedKey, transcriptBytes);
+  return Object.freeze({
+    ciphertext: ciphertext.toString('base64'),
+    confirmation: kemConfirmation(sessionKey, transcriptBytes),
+    sessionKey,
+  });
+}
+
+/**
+ * Decapsulate with the local hybrid identity and verify the sender's
+ * confirmation. Fail-closed result object; a tampered/missing
+ * ciphertext or confirmation never yields a session key.
+ */
+export function decapsulateMlKemHandshake({ identity, ciphertext, confirmation, transcript } = {}) {
+  try {
+    requireMlKemSupport();
+    if (!isHybridNodeIdentity(identity)) {
+      return { ok: false, reason: 'pq-kem-identity-required' };
+    }
+    const transcriptBytes = kemTranscriptBytes(transcript);
+    if (transcript.recipientNodeId !== identity.nodeId ||
+        transcript.recipientMlKemKeyId !== identity.mlKemKeyId) {
+      return { ok: false, reason: 'pq-kem-transcript-mismatch' };
+    }
+    if (typeof ciphertext !== 'string' || typeof confirmation !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(confirmation)) {
+      return { ok: false, reason: 'pq-kem-missing' };
+    }
+    const ciphertextBytes = Buffer.from(ciphertext, 'base64');
+    if (ciphertextBytes.length !== MLKEM768_CIPHERTEXT_BYTES ||
+        ciphertextBytes.toString('base64') !== ciphertext) {
+      return { ok: false, reason: 'pq-kem-ciphertext-invalid' };
+    }
+    const sharedSecret = decapsulate(identity.mlKemPrivateKey, ciphertextBytes);
+    if (sharedSecret.length !== 32) return { ok: false, reason: 'pq-kem-failed' };
+    const sessionKey = kemSessionKey(sharedSecret, transcriptBytes);
+    const expected = Buffer.from(kemConfirmation(sessionKey, transcriptBytes), 'hex');
+    const presented = Buffer.from(confirmation, 'hex');
+    if (!timingSafeEqual(expected, presented)) {
+      return { ok: false, reason: 'pq-kem-confirmation-mismatch' };
+    }
+    return { ok: true, sessionKey };
+  } catch { return { ok: false, reason: 'pq-kem-failed' }; }
+}
+
+/** Serializable hybrid identity (private PEMs included: secret material,
+ *  for operator-owned files/stdin config only, never argv/logs/repo). */
+export function serializeHybridIdentity(identity) {
+  if (!isHybridNodeIdentity(identity)) {
+    throw new TypeError('Complete hybrid identity required to serialize');
+  }
+  const priv = k => k.export({ type: 'pkcs8', format: 'pem' }).toString();
+  return Object.freeze({
+    nodeId: identity.nodeId, publicKeyPem: identity.publicKeyPem,
+    privateKeyPem: priv(identity.privateKey),
+    mlDsaPublicKeyPem: identity.mlDsaPublicKeyPem,
+    mlDsaPrivateKeyPem: priv(identity.mlDsaPrivateKey),
+    mlDsaKeyId: identity.mlDsaKeyId,
+    mlKemPublicKeyPem: identity.mlKemPublicKeyPem,
+    mlKemPrivateKeyPem: priv(identity.mlKemPrivateKey),
+    mlKemKeyId: identity.mlKemKeyId,
+  });
+}
+
+/** Rebuild a hybrid identity from its three private-key PEMs, deriving
+ *  every public key/id from the private material (presented ids are
+ *  never trusted). Throws on wrong key types or unsupported runtime. */
+export function hybridIdentityFromPrivateKeyPems(
+  { privateKeyPem, mlDsaPrivateKeyPem, mlKemPrivateKeyPem } = {}) {
+  requireMlDsaSupport();
+  requireMlKemSupport();
+  const load = (pem, type, label) => {
+    let key;
+    try { key = createPrivateKey(pem); }
+    catch { throw new TypeError(`${label} must be a ${type} private key PEM`); }
+    if (key.asymmetricKeyType !== type) {
+      throw new TypeError(`${label} must be a ${type} private key`);
+    }
+    return key;
+  };
+  const privateKey = load(privateKeyPem, 'ed25519', 'identityKey');
+  const mlDsaPrivateKey = load(mlDsaPrivateKeyPem, 'ml-dsa-65', 'mlDsaIdentityKey');
+  const mlKemPrivateKey = load(mlKemPrivateKeyPem, 'ml-kem-768', 'mlKemIdentityKey');
+  const pub = k => createPublicKey(k);
+  const pem = k => pub(k).export({ type: 'spki', format: 'pem' }).toString();
+  const identity = Object.freeze({
+    nodeId: spkiId(pub(privateKey)), publicKeyPem: pem(privateKey),
+    privateKey,
+    mlDsaPublicKeyPem: pem(mlDsaPrivateKey), mlDsaPrivateKey,
+    mlDsaKeyId: spkiId(pub(mlDsaPrivateKey)),
+    mlKemPublicKeyPem: pem(mlKemPrivateKey), mlKemPrivateKey,
+    mlKemKeyId: spkiId(pub(mlKemPrivateKey)),
+    hybrid: 'ed25519+ml-dsa-65+ml-kem-768',
+  });
+  if (!isHybridNodeIdentity(identity)) {
+    throw new TypeError('Hybrid identity reconstruction failed');
+  }
+  return identity;
 }
