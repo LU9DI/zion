@@ -1,0 +1,13 @@
+# Exemplo — NÃO aplicado. Conferir nomes no dashboard do Railway e só
+# usar com aprovação de Lucas/GPT. Scale-to-zero (serverless) é toggle
+# do serviço no dashboard, não chave deste arquivo: ON para smoke,
+# OFF obrigatório antes de qualquer soak/72h.
+[build]
+builder = "NIXPACKS"
+
+[deploy]
+startCommand = "node server.mjs"
+healthcheckPath = "/health"
+healthcheckTimeout = 30
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 3

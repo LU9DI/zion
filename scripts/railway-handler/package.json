@@ -1,0 +1,1 @@
+{"description":"Minimal Zion signed-envelope edge handler for Railway (WSS + TCP Proxy). Smoke only; canary 0/72h.","engines":{"node":">=20"},"name":"zion-railway-handler","private":true,"scripts":{"start":"node server.mjs","test":"node --test handler.test.mjs"},"type":"module","version":"0.1.0"}
