@@ -128,3 +128,24 @@ Regression: file-key hybrid+sharing, peer dual+security, social
 inbox/node/protocol/vectors 59/59 in the combined run plus 19/19
 social suite; `npm run check` syntax OK (285 files). KAT: none
 in-repo, none fetched, none invented. Residuals as pre-declared.
+
+## Cycle 2 wiring — transport fail-closed (2026-12-22, gate D)
+
+Dual envelope now also binds an ML-KEM-768 public key (`mlKemPublicKeyPem`,
+`mlKemKeyId` in the signed canonical body; protocol
+`zion-peer-message-v2-dual-ed25519-mldsa65-mlkem768`).
+`createDualNodeIdentity()` = Ed25519 + ML-DSA-65 + ML-KEM-768 and throws
+(coded `ZION_MLDSA_UNSUPPORTED`/`ZION_MLKEM_UNSUPPORTED`) on a runtime
+without either primitive — never degrades to classical.
+
+`PeerTransport({ requirePostQuantum: true })` wires it end to end:
+classical-only local identity is refused at construction, every outbound
+frame (handshake, relay receipt, application) is dual-signed, and inbound
+verification requires the complete hybrid envelope — a classical-only v1
+frame is rejected as `pq-downgrade-rejected` with no silent fallback.
+`verifyPeerMessage(msg, { requirePostQuantum: true })` exposes the same
+gate statelessly. Default remains classical/legacy byte-identical;
+`official` mode does not silently flip this on (genesis/allowlist
+migration to hybrid identities is an operator decision, nodeId itself is
+unchanged). Locked in CI by `test/peer-pq-failclosed.test.js`
+(validate.yml, Node 24, `npm test`).

@@ -2,7 +2,7 @@ import { createServer as createTcpServer, createConnection } from 'node:net';
 import { createServer as createTlsServer, connect as createTlsConnection } from 'node:tls';
 import { isIP as netIsIpAddress } from 'node:net';
 import { randomBytes } from 'node:crypto';
-import { signPeerFrame, verifyPeerMessage, ReplayGuard, PeerRateLimiter } from './peer-security.js';
+import { signPeerFrame, signPeerFrameDual, verifyPeerMessage, isHybridNodeIdentity, requireMlDsaSupport, requireMlKemSupport, ReplayGuard, PeerRateLimiter } from './peer-security.js';
 import { calculateNetworkId, validateGenesisDocument } from './protocol-genesis.js';
 import { validateProtocolOperation } from './protocol-operation-validator.js';
 import { assessTlsMaterial, normalizeTlsFingerprint, peerCertificateFingerprint, peerCertificateNodeId } from './tls-identity.js';
@@ -123,7 +123,7 @@ export class PeerTransport {
     // this one subnet can fill maxConnections with stalled handshakes
     // and starve honest peers (eclipse/DoS). Public profile forces it.
     maxUnauthenticatedPerSubnet = null, transferScheduler = null,
-    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, allowEpochEnd = false, allowEpochCells = false, requireTlsIdentityBinding = false, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null, authorizePeer = null, revokedNodeIds = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'replayMaxEntriesPerPeer', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'subnetRateLimiter', 'maxUnauthenticatedPerSubnet', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'allowEpochEnd', 'allowEpochCells', 'requireTlsIdentityBinding', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt', 'authorizePeer', 'revokedNodeIds'], 'peer transport');
+    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, allowEpochEnd = false, allowEpochCells = false, requireTlsIdentityBinding = false, requirePostQuantum = false, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null, authorizePeer = null, revokedNodeIds = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'replayMaxEntriesPerPeer', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'subnetRateLimiter', 'maxUnauthenticatedPerSubnet', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'allowEpochEnd', 'allowEpochCells', 'requireTlsIdentityBinding', 'requirePostQuantum', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt', 'authorizePeer', 'revokedNodeIds'], 'peer transport');
     if (!identity?.privateKey || typeof identity.nodeId !== 'string') throw new TypeError('A node identity is required');
     if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid bind address');
     if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 256) throw new RangeError('Invalid transport limits');
@@ -170,8 +170,22 @@ export class PeerTransport {
     this.authorizePeer = authorizePeer;
     this.revokedNodeIds = revokedNodeIds instanceof Set ? revokedNodeIds
       : revokedNodeIds === null ? new Set() : new Set(revokedNodeIds);
+    if (typeof requirePostQuantum !== 'boolean') throw new TypeError('requirePostQuantum must be boolean');
     if (typeof allowHaveWant !== 'boolean' || typeof allowContentRevocation !== 'boolean' || typeof allowPeerDiscovery !== 'boolean' || typeof allowRelay !== 'boolean' || typeof allowGossip !== 'boolean' || typeof allowEpochEnd !== 'boolean' || typeof allowEpochCells !== 'boolean' || typeof requireTlsIdentityBinding !== 'boolean') throw new TypeError('allowHaveWant/allowContentRevocation/allowPeerDiscovery/allowRelay/allowGossip/allowEpochEnd/allowEpochCells/requireTlsIdentityBinding must be boolean');
     if (!['legacy', 'official'].includes(networkMode)) throw new TypeError('networkMode must be legacy or official');
+    // PQ fail-closed (gate D): requirePostQuantum transports only speak the
+    // complete hybrid Ed25519+ML-DSA-65+ML-KEM-768 envelope. A classical-only
+    // local identity is refused at construction and classical-only peer
+    // frames are rejected as downgrade (see verifyPeerMessage); there is
+    // no silent fallback in either direction.
+    if (requirePostQuantum) {
+      requireMlDsaSupport();
+      requireMlKemSupport();
+      if (!isHybridNodeIdentity(identity)) {
+        throw new Error('requirePostQuantum requires a complete hybrid Ed25519+ML-DSA-65+ML-KEM-768 node identity; classical-only identity refused');
+      }
+    }
+    this.requirePostQuantum = requirePostQuantum;
     if (networkMode === 'official' && protocolGenesis === null) throw new Error('Official Zion network mode requires a reviewed protocol genesis');
     if (allowEpochEnd && protocolGenesis === null) throw new Error('allowEpochEnd requires a protocol genesis (authenticated, identity-bound sessions only)');
     if (allowEpochCells && protocolGenesis === null) throw new Error('allowEpochCells requires a protocol genesis (authenticated, identity-bound sessions only)');
@@ -769,6 +783,12 @@ export class PeerTransport {
     } catch { throw new Error('Unable to derive TLS channel binding'); }
   }
 
+  #signFrame(payload, options = {}) {
+    return this.requirePostQuantum
+      ? signPeerFrameDual(this.identity, payload, options)
+      : signPeerFrame(this.identity, payload, options);
+  }
+
   #sendHandshake(socket, payload) {
     const boundPayload = payload?.type === 'ZION_HANDSHAKE' || payload?.type === 'ZION_HANDSHAKE_ACK'
       ? { ...payload, channelBinding: this.#channelBinding(socket) } : payload;
@@ -791,7 +811,7 @@ export class PeerTransport {
           subjectNodeId: this.identity.nodeId, voucherId: voucher.id }),
       } };
     }
-    const { frame } = signPeerFrame(this.identity, handshakePayload, { now: this.now() });
+    const { frame } = this.#signFrame(handshakePayload, { now: this.now() });
     if (frame.length > this.maxFrameBytes) { socket.destroy(); return; }
     socket.write(frame);
   }
@@ -826,7 +846,7 @@ export class PeerTransport {
     let message;
     try { message = JSON.parse(frame.toString('utf8')); }
     catch { socket.destroy(); return; }
-    const checked = verifyPeerMessage(message, { now: this.now(), maxBytes: this.maxFrameBytes });
+    const checked = verifyPeerMessage(message, { now: this.now(), maxBytes: this.maxFrameBytes, requirePostQuantum: this.requirePostQuantum });
     if (!checked.ok) { socket.destroy(); return; }
     const session = socket.__zionSession;
     const trustedByAllowlist = !this.trustedPeerIds || this.trustedPeerIds.has(checked.nodeId);
@@ -1023,7 +1043,7 @@ export class PeerTransport {
                 verifierNodeId: this.identity.nodeId, networkId: this.networkId,
                 subjectNonce: payload.nonce, verifierNonce: session.localNonce,
                 channelBinding: payload.channelBinding ?? null });
-              const { frame } = signPeerFrame(this.identity,
+              const { frame } = this.#signFrame(
                 { type: 'ZION_STORE_LEASE_RECEIPT', receipt }, { now: this.now() });
               if (frame.length > this.maxFrameBytes) { socket.destroy(); return; }
               socket.write(frame);
@@ -1269,7 +1289,7 @@ export class PeerTransport {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.type !== 'string' || !this.allowedTypes.has(payload.type)) throw new TypeError('Unsupported protocol message type');
     // One canonicalisation pass yields both the exact payload size and the signed frame. The size check keeps its
     // original precedence over operation validation; nothing is written to the socket unless every check passes.
-    const { frame } = signPeerFrame(this.identity, payload, { now: this.now(), maxPayloadBytes: this.maxMessageBytes, payloadTooLargeMessage: 'Protocol message exceeds configured genesis limit' });
+    const { frame } = this.#signFrame(payload, { now: this.now(), maxPayloadBytes: this.maxMessageBytes, payloadTooLargeMessage: 'Protocol message exceeds configured genesis limit' });
     if (this.networkMode === 'official') {
       const operation = validateProtocolOperation(payload, { genesis: this.genesis, now: this.now() });
       if (!operation.ok) throw new TypeError(`Invalid official protocol operation: ${operation.reason}`);

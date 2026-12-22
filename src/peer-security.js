@@ -81,7 +81,15 @@ export function signPeerFrame(identity, payload, { now = Date.now(), nonce = ran
 }
 
 /** Stateless signature/schema validation; freshness and replay checks are separate. */
-export function verifyPeerMessage(message, { now = Date.now(), maxClockSkewMs = 120_000, maxBytes = MAX_MESSAGE_BYTES } = {}) {
+export function verifyPeerMessage(message, { now = Date.now(), maxClockSkewMs = 120_000, maxBytes = MAX_MESSAGE_BYTES, requirePostQuantum = false } = {}) {
+  // Fail-closed PQ gate (gate D): when required, only the complete hybrid
+  // Ed25519+ML-DSA-65+ML-KEM-768 envelope is accepted. A classical-only
+  // v1 frame is a downgrade attempt and is rejected before any classical
+  // verification can succeed; there is no silent fallback.
+  if (requirePostQuantum) {
+    if (!message || message.version !== 2) return { ok: false, reason: 'pq-downgrade-rejected' };
+    return verifyPeerMessageDual(message, { now, maxClockSkewMs, maxBytes });
+  }
   try {
     if (!Number.isFinite(now)) return { ok: false, reason: 'invalid-clock' };
     // Invalid verification policy must not silently disable freshness or size checks.
@@ -325,16 +333,17 @@ export class PeerRateLimiter {
   }
 }
 
-// --- Dual signature Ed25519+ML-DSA-65 (opt-in prototype, cycle 2 of
+// --- Dual signature Ed25519+ML-DSA-65+ML-KEM-768 bound (cycle 2 of
 // docs/HYBRID_PQ_EXTENSION_CYCLES.md). Default v1 sign/verify above are
 // untouched; the dual verifier rejects v1 and the v1 verifier rejects
 // v2 (version pin), so neither downgrades into the other. Both
 // signatures cover the same canonical body binding protocol, nodeId
 // and mlDsaKeyId; authenticity claim requires BOTH to verify.
-const DUAL_PROTOCOL = 'zion-peer-message-v2-dual-ed25519-mldsa65';
+const DUAL_PROTOCOL = 'zion-peer-message-v2-dual-ed25519-mldsa65-mlkem768';
 const MLDSA_SIGNATURE_BYTES = 3309;
 const DUAL_MESSAGE_FIELDS = ['version', 'nodeId', 'timestamp', 'nonce', 'payload',
-  'publicKeyPem', 'signature', 'mlDsaPublicKeyPem', 'mlDsaKeyId', 'mlDsaSignature'];
+  'publicKeyPem', 'signature', 'mlDsaPublicKeyPem', 'mlDsaKeyId', 'mlDsaSignature',
+  'mlKemPublicKeyPem', 'mlKemKeyId'];
 let mlDsaSupportCache = null;
 export function isMlDsaSupported(probe) {
   if (probe !== undefined) {
@@ -358,45 +367,87 @@ export function requireMlDsaSupport(probe) {
       { code: 'ZION_MLDSA_UNSUPPORTED' });
   }
 }
+let mlKemSupportCache = null;
+export function isMlKemSupported(probe) {
+  if (probe !== undefined) {
+    try { return probe() === true; } catch { return false; }
+  }
+  if (mlKemSupportCache === null) {
+    try {
+      const { publicKey } = generateKeyPairSync('ml-kem-768');
+      mlKemSupportCache = publicKey.asymmetricKeyType === 'ml-kem-768';
+    } catch { mlKemSupportCache = false; }
+  }
+  return mlKemSupportCache;
+}
+export function requireMlKemSupport(probe) {
+  if (!isMlKemSupported(probe)) {
+    throw Object.assign(
+      new Error('Hybrid Ed25519+ML-DSA-65+ML-KEM-768 requires a Node/OpenSSL runtime with ML-KEM support'),
+      { code: 'ZION_MLKEM_UNSUPPORTED' });
+  }
+}
 const spkiId = publicKey => createHash('sha256')
   .update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
 
-/** Ed25519 node identity (nodeId unchanged) plus an ML-DSA-65 pair. */
+/** Ed25519 node identity (nodeId unchanged) plus ML-DSA-65 and ML-KEM-768 pairs.
+ *  Runtime without either PQ primitive throws; never degrades to classical. */
 export function createDualNodeIdentity() {
   requireMlDsaSupport();
+  requireMlKemSupport();
   const classical = createNodeIdentity();
   const { publicKey, privateKey } = generateKeyPairSync('ml-dsa-65');
+  const kem = generateKeyPairSync('ml-kem-768');
   return Object.freeze({
     ...classical,
     mlDsaPublicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
     mlDsaPrivateKey: privateKey,
     mlDsaKeyId: spkiId(publicKey),
+    mlKemPublicKeyPem: kem.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    mlKemPrivateKey: kem.privateKey,
+    mlKemKeyId: spkiId(kem.publicKey),
+    hybrid: 'ed25519+ml-dsa-65+ml-kem-768',
   });
 }
 
-function dualBody({ nodeId, mlDsaKeyId, timestamp, nonce, payload }) {
-  return { version: 2, protocol: DUAL_PROTOCOL, nodeId, mlDsaKeyId, timestamp, nonce, payload };
+/** True only for a complete hybrid identity; classical-only returns false. */
+export function isHybridNodeIdentity(identity) {
+  try {
+    return identity?.privateKey?.asymmetricKeyType === 'ed25519' &&
+      identity?.mlDsaPrivateKey?.asymmetricKeyType === 'ml-dsa-65' &&
+      identity?.mlKemPrivateKey?.asymmetricKeyType === 'ml-kem-768' &&
+      typeof identity.publicKeyPem === 'string' &&
+      typeof identity.mlDsaPublicKeyPem === 'string' &&
+      typeof identity.mlKemPublicKeyPem === 'string' &&
+      NODE_ID.test(identity.nodeId ?? '') &&
+      NODE_ID.test(identity.mlDsaKeyId ?? '') &&
+      NODE_ID.test(identity.mlKemKeyId ?? '') &&
+      spkiId(createPublicKey(identity.publicKeyPem)) === identity.nodeId &&
+      spkiId(createPublicKey(identity.mlDsaPublicKeyPem)) === identity.mlDsaKeyId &&
+      spkiId(createPublicKey(identity.mlKemPublicKeyPem)) === identity.mlKemKeyId;
+  } catch { return false; }
+}
+
+function dualBody({ nodeId, mlDsaKeyId, mlKemKeyId, timestamp, nonce, payload }) {
+  return { version: 2, protocol: DUAL_PROTOCOL, nodeId, mlDsaKeyId, mlKemKeyId, timestamp, nonce, payload };
 }
 
 export function signPeerMessageDual(identity, payload, { now = Date.now(), nonce = randomBytes(16).toString('hex') } = {}) {
   requireMlDsaSupport();
-  if (!identity?.privateKey || identity.privateKey.asymmetricKeyType !== 'ed25519' ||
-      !identity.mlDsaPrivateKey || identity.mlDsaPrivateKey.asymmetricKeyType !== 'ml-dsa-65' ||
-      typeof identity.publicKeyPem !== 'string' || typeof identity.mlDsaPublicKeyPem !== 'string' ||
-      !/^[a-f0-9]{64}$/.test(identity.nodeId ?? '') || !/^[a-f0-9]{64}$/.test(identity.mlDsaKeyId ?? '')) {
-    throw new TypeError('Invalid dual node identity');
+  requireMlKemSupport();
+  if (!isHybridNodeIdentity(identity)) {
+    throw new TypeError('Invalid dual node identity: complete Ed25519+ML-DSA-65+ML-KEM-768 hybrid required; classical-only identity cannot sign');
   }
   // Refuse to mint an envelope strict verification would reject: ids
   // must derive from the presented public keys, keys from the privates.
-  if (spkiId(createPublicKey(identity.publicKeyPem)) !== identity.nodeId ||
-      spkiId(createPublicKey(identity.mlDsaPublicKeyPem)) !== identity.mlDsaKeyId ||
-      spkiId(createPublicKey(identity.privateKey)) !== identity.nodeId ||
-      spkiId(createPublicKey(identity.mlDsaPrivateKey)) !== identity.mlDsaKeyId) {
+  if (spkiId(createPublicKey(identity.privateKey)) !== identity.nodeId ||
+      spkiId(createPublicKey(identity.mlDsaPrivateKey)) !== identity.mlDsaKeyId ||
+      spkiId(createPublicKey(identity.mlKemPrivateKey)) !== identity.mlKemKeyId) {
     throw new TypeError('Dual node identity key mismatch');
   }
   if (!Number.isSafeInteger(now)) throw new TypeError('Invalid timestamp');
   if (typeof nonce !== 'string' || !/^[a-f0-9]{32,128}$/.test(nonce)) throw new TypeError('Invalid nonce');
-  const body = dualBody({ nodeId: identity.nodeId, mlDsaKeyId: identity.mlDsaKeyId,
+  const body = dualBody({ nodeId: identity.nodeId, mlDsaKeyId: identity.mlDsaKeyId, mlKemKeyId: identity.mlKemKeyId,
     timestamp: now, nonce, payload });
   const bytes = Buffer.from(canonical(body));
   if (bytes.length > MAX_MESSAGE_BYTES) throw new RangeError('Protocol message too large');
@@ -407,27 +458,46 @@ export function signPeerMessageDual(identity, payload, { now = Date.now(), nonce
     mlDsaPublicKeyPem: identity.mlDsaPublicKeyPem,
     mlDsaKeyId: identity.mlDsaKeyId,
     mlDsaSignature: sign(null, bytes, identity.mlDsaPrivateKey).toString('base64'),
+    mlKemPublicKeyPem: identity.mlKemPublicKeyPem,
+    mlKemKeyId: identity.mlKemKeyId,
   });
+}
+
+/** Dual/hybrid wire frame (newline-terminated), mirroring signPeerFrame. */
+export function signPeerFrameDual(identity, payload, { now = Date.now(), nonce = randomBytes(16).toString('hex'), maxPayloadBytes = Infinity, payloadTooLargeMessage = 'Protocol message too large' } = {}) {
+  if (!(maxPayloadBytes === Infinity || (Number.isSafeInteger(maxPayloadBytes) && maxPayloadBytes >= 1))) throw new TypeError('Invalid payload size limit');
+  const payloadBytes = Buffer.byteLength(canonical(payload));
+  if (payloadBytes > maxPayloadBytes) throw new RangeError(payloadTooLargeMessage);
+  const message = signPeerMessageDual(identity, payload, { now, nonce });
+  const frame = Buffer.from(`${JSON.stringify(message)}\n`);
+  if (frame.length > MAX_MESSAGE_BYTES) throw new RangeError('Protocol message too large');
+  return Object.freeze({ frame, payloadBytes });
 }
 
 /** Dual verification: exact fields, pinned key types, BOTH signatures. */
 export function verifyPeerMessageDual(message, { now = Date.now(), maxClockSkewMs = 120_000,
-    maxBytes = MAX_MESSAGE_BYTES, expectedMlDsaKeyId } = {}) {
+    maxBytes = MAX_MESSAGE_BYTES, expectedMlDsaKeyId, expectedMlKemKeyId } = {}) {
   try {
     if (!Number.isFinite(now)) return { ok: false, reason: 'invalid-clock' };
     if (!Number.isFinite(maxClockSkewMs) || maxClockSkewMs < 0 ||
         !Number.isSafeInteger(maxBytes) || maxBytes < 1 ||
-        (expectedMlDsaKeyId !== undefined && !/^[a-f0-9]{64}$/.test(expectedMlDsaKeyId))) {
+        (expectedMlDsaKeyId !== undefined && !/^[a-f0-9]{64}$/.test(expectedMlDsaKeyId)) ||
+        (expectedMlKemKeyId !== undefined && !/^[a-f0-9]{64}$/.test(expectedMlKemKeyId))) {
       return { ok: false, reason: 'invalid-verification-options' };
     }
     if (!message || typeof message !== 'object' || Array.isArray(message) ||
         Reflect.ownKeys(message).length !== DUAL_MESSAGE_FIELDS.length ||
         Reflect.ownKeys(message).some(k => !DUAL_MESSAGE_FIELDS.includes(k)) ||
         message.version !== 2 || typeof message.nodeId !== 'string' || !NODE_ID.test(message.nodeId) ||
-        typeof message.mlDsaKeyId !== 'string' || !NODE_ID.test(message.mlDsaKeyId)) {
-      return { ok: false, reason: 'invalid-envelope' };
+        typeof message.mlDsaKeyId !== 'string' || !NODE_ID.test(message.mlDsaKeyId) ||
+        typeof message.mlKemKeyId !== 'string' || !NODE_ID.test(message.mlKemKeyId)) {
+      // Missing any hybrid component is a downgrade attempt, not a fallback.
+      return { ok: false, reason: 'pq-downgrade-rejected' };
     }
     if (expectedMlDsaKeyId !== undefined && message.mlDsaKeyId !== expectedMlDsaKeyId) {
+      return { ok: false, reason: 'identity-mismatch' };
+    }
+    if (expectedMlKemKeyId !== undefined && message.mlKemKeyId !== expectedMlKemKeyId) {
       return { ok: false, reason: 'identity-mismatch' };
     }
     if (typeof message.timestamp !== 'number' || !Number.isSafeInteger(message.timestamp) ||
@@ -437,6 +507,7 @@ export function verifyPeerMessageDual(message, { now = Date.now(), maxClockSkewM
         typeof message.mlDsaPublicKeyPem !== 'string' || message.mlDsaPublicKeyPem.length > 4096 ||
         typeof message.signature !== 'string' || message.signature.length > 128 ||
         typeof message.mlDsaSignature !== 'string' || message.mlDsaSignature.length > 4420 ||
+        typeof message.mlKemPublicKeyPem !== 'string' || message.mlKemPublicKeyPem.length > 4096 ||
         !message.payload || typeof message.payload !== 'object') {
       return { ok: false, reason: 'invalid-envelope' };
     }
@@ -449,15 +520,18 @@ export function verifyPeerMessageDual(message, { now = Date.now(), maxClockSkewM
     }
     const publicKey = createPublicKey(message.publicKeyPem);
     const mlDsaPublicKey = createPublicKey(message.mlDsaPublicKeyPem);
+    const mlKemPublicKey = createPublicKey(message.mlKemPublicKeyPem);
     if (publicKey.asymmetricKeyType !== 'ed25519' ||
-        mlDsaPublicKey.asymmetricKeyType !== 'ml-dsa-65') return { ok: false, reason: 'invalid-key-type' };
+        mlDsaPublicKey.asymmetricKeyType !== 'ml-dsa-65' ||
+        mlKemPublicKey.asymmetricKeyType !== 'ml-kem-768') return { ok: false, reason: 'pq-downgrade-rejected' };
     if (spkiId(publicKey) !== message.nodeId ||
-        spkiId(mlDsaPublicKey) !== message.mlDsaKeyId) return { ok: false, reason: 'identity-mismatch' };
+        spkiId(mlDsaPublicKey) !== message.mlDsaKeyId ||
+        spkiId(mlKemPublicKey) !== message.mlKemKeyId) return { ok: false, reason: 'identity-mismatch' };
     const bytes = Buffer.from(canonical(dualBody(message)));
     if (bytes.length > maxBytes) return { ok: false, reason: 'message-too-large' };
     if (!verify(null, bytes, publicKey, edSignature)) return { ok: false, reason: 'bad-signature' };
     if (!verify(null, bytes, mlDsaPublicKey, mlDsaSignature)) return { ok: false, reason: 'bad-mldsa-signature' };
-    return { ok: true, dual: true, nodeId: message.nodeId, mlDsaKeyId: message.mlDsaKeyId,
+    return { ok: true, dual: true, nodeId: message.nodeId, mlDsaKeyId: message.mlDsaKeyId, mlKemKeyId: message.mlKemKeyId,
       payload: message.payload, payloadBytes: Buffer.byteLength(canonical(message.payload)) };
   } catch { return { ok: false, reason: 'malformed-message' }; }
 }
