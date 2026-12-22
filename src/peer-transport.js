@@ -123,7 +123,7 @@ export class PeerTransport {
     // this one subnet can fill maxConnections with stalled handshakes
     // and starve honest peers (eclipse/DoS). Public profile forces it.
     maxUnauthenticatedPerSubnet = null, transferScheduler = null,
-    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, allowEpochEnd = false, allowEpochCells = false, requireTlsIdentityBinding = false, requirePostQuantum = false, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null, authorizePeer = null, revokedNodeIds = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'replayMaxEntriesPerPeer', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'subnetRateLimiter', 'maxUnauthenticatedPerSubnet', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'allowEpochEnd', 'allowEpochCells', 'requireTlsIdentityBinding', 'requirePostQuantum', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt', 'authorizePeer', 'revokedNodeIds'], 'peer transport');
+    protocolGenesis = null, networkMode = 'legacy', integrityGuard = null, admissionController = null, admissionVouchers = [], tlsOptions = null, tlsHandshakeTimeoutMs = 10_000, frameAssemblyTimeoutMs = 15_000, admissionRecheckIntervalMs = 60_000, now = () => Date.now(), allowHaveWant = false, allowContentRevocation = false, allowPeerDiscovery = false, allowRelay = false, allowGossip = false, allowEpochEnd = false, allowEpochCells = false, requireTlsIdentityBinding = false, requirePostQuantum = undefined, tlsRevokedFingerprints = [], storeVoucherAdmission = null, storeVoucherRedemption = null, onStoreLeaseReceipt = null, authorizePeer = null, revokedNodeIds = null } = exactOptions(options, ['identity', 'host', 'port', 'maxConnections', 'maxFrameBytes', 'allowedTypes', 'trustedPeerIds', 'onMessage', 'replayGuard', 'replayMaxEntriesPerPeer', 'rateLimiter', 'unauthenticatedRateLimiter', 'socketRateLimiter', 'globalRateLimiter', 'subnetRateLimiter', 'maxUnauthenticatedPerSubnet', 'transferScheduler', 'protocolGenesis', 'networkMode', 'integrityGuard', 'admissionController', 'admissionVouchers', 'tlsOptions', 'tlsHandshakeTimeoutMs', 'frameAssemblyTimeoutMs', 'admissionRecheckIntervalMs', 'now', 'allowHaveWant', 'allowContentRevocation', 'allowPeerDiscovery', 'allowRelay', 'allowGossip', 'allowEpochEnd', 'allowEpochCells', 'requireTlsIdentityBinding', 'requirePostQuantum', 'tlsRevokedFingerprints', 'storeVoucherAdmission', 'storeVoucherRedemption', 'onStoreLeaseReceipt', 'authorizePeer', 'revokedNodeIds'], 'peer transport');
     if (!identity?.privateKey || typeof identity.nodeId !== 'string') throw new TypeError('A node identity is required');
     if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid bind address');
     if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || !Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 256) throw new RangeError('Invalid transport limits');
@@ -170,23 +170,36 @@ export class PeerTransport {
     this.authorizePeer = authorizePeer;
     this.revokedNodeIds = revokedNodeIds instanceof Set ? revokedNodeIds
       : revokedNodeIds === null ? new Set() : new Set(revokedNodeIds);
-    if (typeof requirePostQuantum !== 'boolean') throw new TypeError('requirePostQuantum must be boolean');
+    if (requirePostQuantum !== undefined && typeof requirePostQuantum !== 'boolean') throw new TypeError('requirePostQuantum must be boolean');
     if (typeof allowHaveWant !== 'boolean' || typeof allowContentRevocation !== 'boolean' || typeof allowPeerDiscovery !== 'boolean' || typeof allowRelay !== 'boolean' || typeof allowGossip !== 'boolean' || typeof allowEpochEnd !== 'boolean' || typeof allowEpochCells !== 'boolean' || typeof requireTlsIdentityBinding !== 'boolean') throw new TypeError('allowHaveWant/allowContentRevocation/allowPeerDiscovery/allowRelay/allowGossip/allowEpochEnd/allowEpochCells/requireTlsIdentityBinding must be boolean');
     if (!['legacy', 'official'].includes(networkMode)) throw new TypeError('networkMode must be legacy or official');
-    // PQ fail-closed (gate D): requirePostQuantum transports only speak the
-    // complete hybrid Ed25519+ML-DSA-65+ML-KEM-768 envelope. A classical-only
-    // local identity is refused at construction and classical-only peer
-    // frames are rejected as downgrade (see verifyPeerMessage); there is
-    // no silent fallback in either direction.
-    if (requirePostQuantum) {
+    // PQ fail-closed (gate D, issue #262 follow-up): official mode is
+    // post-quantum by construction, including direct PeerTransport
+    // construction outside the public-network profile. Omitting
+    // requirePostQuantum in official mode turns it on; an explicit
+    // false is a downgrade attempt and is refused. Legacy mode keeps
+    // the previous default (off unless explicitly requested).
+    if (networkMode === 'official' && requirePostQuantum === false) {
+      throw new Error('requirePostQuantum downgrade refused: official network mode is post-quantum only');
+    }
+    const effectiveRequirePostQuantum = networkMode === 'official'
+      ? true : requirePostQuantum === true;
+    if (networkMode === 'official' && protocolGenesis === null) throw new Error('Official Zion network mode requires a reviewed protocol genesis');
+    // requirePostQuantum transports only speak the complete hybrid
+    // Ed25519+ML-DSA-65+ML-KEM-768 envelope. A classical-only local
+    // identity is refused at construction and classical-only peer
+    // frames are rejected as downgrade (see verifyPeerMessage); there
+    // is no silent fallback in either direction. A runtime without
+    // native PQ primitives also fails closed here (coded error from
+    // requireMlDsaSupport/requireMlKemSupport), never degrades.
+    if (effectiveRequirePostQuantum) {
       requireMlDsaSupport();
       requireMlKemSupport();
       if (!isHybridNodeIdentity(identity)) {
         throw new Error('requirePostQuantum requires a complete hybrid Ed25519+ML-DSA-65+ML-KEM-768 node identity; classical-only identity refused');
       }
     }
-    this.requirePostQuantum = requirePostQuantum;
-    if (networkMode === 'official' && protocolGenesis === null) throw new Error('Official Zion network mode requires a reviewed protocol genesis');
+    this.requirePostQuantum = effectiveRequirePostQuantum;
     if (allowEpochEnd && protocolGenesis === null) throw new Error('allowEpochEnd requires a protocol genesis (authenticated, identity-bound sessions only)');
     if (allowEpochCells && protocolGenesis === null) throw new Error('allowEpochCells requires a protocol genesis (authenticated, identity-bound sessions only)');
     if (trustedPeerIds !== null && (!Array.isArray(trustedPeerIds) || trustedPeerIds.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)))) throw new TypeError('trustedPeerIds must be null or an array of SHA-256 node IDs');

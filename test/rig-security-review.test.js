@@ -82,10 +82,6 @@ function rigFixture(t) {
     { type: 'pkcs8', format: 'pem' }).toString(), 0o600);
   write('identity-mlkem.key', identities[0].mlKemPrivateKey.export(
     { type: 'pkcs8', format: 'pem' }).toString(), 0o600);
-  write('identity-mldsa.key', identities[0].mlDsaPrivateKey.export(
-    { type: 'pkcs8', format: 'pem' }).toString(), 0o600);
-  write('identity-mlkem.key', identities[0].mlKemPrivateKey.export(
-    { type: 'pkcs8', format: 'pem' }).toString(), 0o600);
   write('tls.key', tls[0].key, 0o600);
   write('tls.crt', tls[0].cert);
   write('ca.crt', tls[0].ca);

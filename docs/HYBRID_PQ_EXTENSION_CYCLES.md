@@ -9,9 +9,10 @@ FIPS 204 as implemented by the runtime), no download, no home-grown
 algorithm, no new dependency. No "quantum-proof" claim: hybrid means
 security should hold if at least one component holds, per the combiner
 design; authenticity/confidentiality claims are per cycle below.
-KAT note: no official ML-KEM/ML-DSA vectors in-repo, none fetched from
-unverified sources, none invented; evidence is roundtrip/tamper/
-downgrade against OpenSSL. Feature-detect fail-closed with coded
+KAT note: originally no official ML-KEM/ML-DSA vectors in-repo, none
+fetched from unverified sources, none invented; evidence was
+roundtrip/tamper/downgrade against OpenSSL. Superseded for ML-KEM-768
+by the ACVP KAT fixture in the last section below. Feature-detect fail-closed with coded
 errors; classical paths never probe PQ support.
 
 ## Cycle 1 — social-message hybrid envelope v2 (opt-in)
@@ -204,3 +205,46 @@ private-key files for the rig; serialized hybrid identity over stdin
 for testnet3 children) and their transports run
 `requirePostQuantum: true`, so the official profile claim matches the
 live handshake, ML-KEM encapsulation included.
+
+## Cycle 2 follow-up 2 — direct official PQ + ML-KEM KAT (2026-12-22, issue #262)
+
+Lucas authorized the direct-official migration that the previous
+section deferred:
+
+1. **Direct `PeerTransport` official mode forces PQ.**
+   `networkMode: 'official'` now implies `requirePostQuantum: true`
+   in the constructor itself, not only via the public-network
+   profile: omitting the option turns PQ on, explicit
+   `requirePostQuantum: false` is refused as a downgrade, a
+   classical-only local identity is refused, and a runtime without
+   native ML-DSA-65/ML-KEM-768 fails closed with the coded support
+   error instead of degrading. Legacy mode is unchanged (PQ off
+   unless explicitly requested, classical identity still builds,
+   classical wire byte-identical). Consequence, deliberately: a
+   classical/legacy client can no longer handshake with an official
+   server — official peers must present the complete hybrid envelope
+   and complete ML-KEM encapsulation in the genesis handshake.
+   Official-mode tests/helpers migrated to hybrid identities and are
+   gated by `skipWithoutPq` on runtimes without PQ primitives.
+2. **ML-KEM-768 KAT in-repo.** `test/fixtures/ml-kem-768-acvp-kat.json`
+   copies one ML-KEM-768 keyGen case (d, z -> ek) and one
+   encapDecap case (ek, dk, c -> k) verbatim from NIST ACVP-Server
+   `internalProjection.json` (FIPS 203), with source commit and
+   SHA-256 of both source files recorded in the fixture.
+   `test/ml-kem-kat.test.js` proves byte-for-byte: seed d||z imports
+   as raw-seed and derives the ACVP ek; the ACVP expanded dk
+   (PKCS#8 expandedKey form) decapsulates the ACVP c to the ACVP k;
+   a tampered c does not yield k (implicit rejection). Limits:
+   Node `encapsulate()` is randomized, so deterministic encapsulation
+   against the ACVP m input is not exercised; this is not a FIPS
+   module validation or side-channel claim. ML-DSA KAT remains open.
+3. **Rig test fixture cleanup.** The duplicated
+   `identity-mldsa.key` / `identity-mlkem.key` writes in
+   `test/rig-security-review.test.js` are removed (single write each,
+   mode 0600 unchanged).
+
+Residuals, honestly: ML-KEM session keys still do not encrypt
+application frames (mTLS remains transport encryption; frame AEAD is
+a separate slice), DKG stale-share replay remains open (the three
+old seeds are not in the repo), canary remains 0/72h NO-GO, and no
+soak/promotion follows from this change.

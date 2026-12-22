@@ -245,3 +245,42 @@ test('pq kem: tampered or missing ML-KEM ACK never authenticates', skipWithoutPq
     } finally { await server.close(); }
   }
 });
+
+// Issue #262 follow-up: direct PeerTransport construction in official
+// mode is post-quantum by construction, not only via the public
+// profile. Omitting requirePostQuantum turns it on, explicit false is
+// a refused downgrade, classical identity is refused, legacy default
+// is unchanged.
+test('pq gate: direct official transport forces requirePostQuantum', skipWithoutPq, async () => {
+  const genesis = pqGenesis();
+  const transport = new PeerTransport({
+    identity: createDualNodeIdentity(),
+    networkMode: 'official', protocolGenesis: genesis,
+    integrityGuard: pqGuard(),
+  });
+  assert.equal(transport.requirePostQuantum, true);
+  await transport.close();
+  // Explicit false in official mode is a downgrade attempt.
+  assert.throws(() => new PeerTransport({
+    identity: createDualNodeIdentity(),
+    networkMode: 'official', protocolGenesis: genesis,
+    integrityGuard: pqGuard(), requirePostQuantum: false,
+  }), /requirePostQuantum downgrade refused/);
+  // Classical-only identity cannot build an official transport, even
+  // without mentioning requirePostQuantum.
+  assert.throws(() => new PeerTransport({
+    identity: createNodeIdentity(),
+    networkMode: 'official', protocolGenesis: genesis,
+    integrityGuard: pqGuard(),
+  }), /classical-only identity refused/);
+  // Legacy mode default is unchanged: PQ off unless requested, and a
+  // classical identity still builds.
+  const legacy = new PeerTransport({ identity: createNodeIdentity() });
+  assert.equal(legacy.requirePostQuantum, false);
+  await legacy.close();
+  const legacyExplicitFalse = new PeerTransport({
+    identity: createNodeIdentity(), requirePostQuantum: false,
+  });
+  assert.equal(legacyExplicitFalse.requirePostQuantum, false);
+  await legacyExplicitFalse.close();
+});

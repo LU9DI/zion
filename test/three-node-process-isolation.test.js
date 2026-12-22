@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { skipWithoutPq } from './helpers/pq-support.js';
 
 const workerPath = fileURLToPath(new URL('./helpers/peer-node-worker.js', import.meta.url));
 let nextId = 1;
@@ -42,7 +43,7 @@ async function waitFor(predicate, timeoutMs = 4000) {
   }
 }
 
-test('three independent Node.js processes isolate the compromised peer and preserve healthy communication', async t => {
+test('three independent Node.js processes isolate the compromised peer and preserve healthy communication', skipWithoutPq, async t => {
   const a = spawnPeer(t, 'A');
   const b = spawnPeer(t, 'B');
   const c = spawnPeer(t, 'C');
