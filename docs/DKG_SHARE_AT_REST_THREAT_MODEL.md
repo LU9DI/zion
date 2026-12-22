@@ -1,20 +1,29 @@
 # DKG share-at-rest threat model (issue #262, item 3)
 
-Status: **written threat model only. Item 3 is NOT closed.**
-Stale shares / share-at-rest for DKG remain open. This document records
-what must be true before anyone claims otherwise, and what evidence is
-missing. No seeds were invented for this document.
+Status: **implementation landed in `src/dkg-share.js` (Feldman VSS
+DKG over RFC 3526 MODP-2048, dealer-signed announcements, X25519+
+HKDF+AES-256-GCM share delivery, proactive zero-constant refresh,
+AES-256-GCM share-at-rest with metadata AAD, fail-closed stale-epoch
+rejection, plaintext wipe via `withShareAtRest`; tests in
+`test/dkg-share.test.js` with fresh locally generated material).
+Item 3 is still NOT closed for the historical material**: the 3 old
+seeds remain absent, no stale-share test against them can run, and
+declaring that loss + pre-declaring a new round (manifest + hash) is
+an operator decision. No seeds were invented. Residuals: agreement
+on the qualified set/transcript hash across nodes is the caller's
+authenticated-broadcast problem (the transcript hash is returned for
+pinning); polynomial coefficients exist transiently as BigInts,
+which JS cannot zeroize; threshold-many old shares still reconstruct
+the same secret after refresh, so stale shares remain live secrets
+until destroyed. No side-channel/FIPS claim.
 
 ## What is missing (blocking evidence)
 
 - The 3 old DKG seeds/shares referenced by the follow-up are **absent
   locally**; they were not available to this change, so no stale-share
   test against real old material could run.
-- There is no DKG share implementation in `src/` at the time of
-  writing (no `*dkg*` / threshold-share module; `fair-share-policy.js`
-  and `epoch-fair-share-gate.js` are quota/fairness, not secret
-  sharing). Any share-at-rest claim today would be about code that
-  does not exist in this repository.
+- (Resolved for fresh material by `src/dkg-share.js`; see status
+  above. The historical-material gap remains.)
 
 ## Assets and adversaries
 

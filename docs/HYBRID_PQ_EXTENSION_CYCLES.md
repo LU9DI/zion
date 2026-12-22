@@ -237,8 +237,19 @@ section deferred:
    a tampered c does not yield k (implicit rejection). Limits:
    Node `encapsulate()` is randomized, so deterministic encapsulation
    against the ACVP m input is not exercised; this is not a FIPS
-   module validation or side-channel claim. ML-DSA KAT remains open.
-3. **Rig test fixture cleanup.** The duplicated
+   module validation or side-channel claim.
+3. **ML-DSA-65 KAT in-repo.** `test/fixtures/ml-dsa-65-acvp-kat.json`
+   copies one ML-DSA-65 keyGen case (seed -> pk) and two sigVer
+   pure/external cases (valid + modified-signature) verbatim from
+   NIST ACVP-Server `internalProjection.json` (FIPS 204), with source
+   commit and SHA-256 of both source files recorded in the fixture.
+   `test/ml-dsa-kat.test.js` proves byte-for-byte seed -> pk, valid
+   signature verifies under its ACVP context (and fails under a
+   wrong context), and the modified signature is rejected. Limits:
+   Node `sign()` is hedged/randomized, so deterministic sigGen is
+   not exercised; preHash/internal interfaces are not covered; not
+   a FIPS module validation or side-channel claim.
+4. **Rig test fixture cleanup.** The duplicated
    `identity-mldsa.key` / `identity-mlkem.key` writes in
    `test/rig-security-review.test.js` are removed (single write each,
    mode 0600 unchanged).
