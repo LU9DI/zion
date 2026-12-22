@@ -197,3 +197,10 @@ and confirmed but not yet used to encrypt application frames (mTLS
 remains the transport encryption; frame-level AEAD keyed by the KEM
 secret is a separate slice). No official ML-KEM KAT vectors in-repo.
 Canary remains 0/72h NO-GO; no soak/promotion from this change.
+
+Rig/testnet3 migration note: the deployable rig node and the testnet3
+harness now load the complete hybrid identity (three owner-only
+private-key files for the rig; serialized hybrid identity over stdin
+for testnet3 children) and their transports run
+`requirePostQuantum: true`, so the official profile claim matches the
+live handshake, ML-KEM encapsulation included.
