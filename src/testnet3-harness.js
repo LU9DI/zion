@@ -19,7 +19,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createNodeIdentity, PeerRateLimiter } from './peer-security.js';
+import { createNodeIdentity, createDualNodeIdentity,
+  serializeHybridIdentity, PeerRateLimiter } from './peer-security.js';
 import { PeerTransport } from './peer-transport.js';
 import { createPeerAnnouncement } from './peer-discovery.js';
 import { createBootstrapManifest } from './bootstrap-manifest.js';
@@ -231,13 +232,15 @@ export async function runTestnet3Harness({
   const genesis = testnet3Genesis();
   const networkId = calculateNetworkId(genesis).slice('zion:'.length);
   const operator = createNodeIdentity();
-  const identities = [createNodeIdentity(), createNodeIdentity(),
-    createNodeIdentity()];
-  const natIdentities = [createNodeIdentity(), createNodeIdentity()];
-  const stranger = createNodeIdentity();
+  // Official profile is post-quantum only (issue #262): every node
+  // that speaks the genesis handshake carries the complete hybrid.
+  const identities = [createDualNodeIdentity(), createDualNodeIdentity(),
+    createDualNodeIdentity()];
+  const natIdentities = [createDualNodeIdentity(), createDualNodeIdentity()];
+  const stranger = createDualNodeIdentity();
   // Admitted canary peer: proves revocation DURING the soak (admitted
   // before, revoked mid-soak, honest epochs unaffected).
-  const canaryIdentity = createNodeIdentity();
+  const canaryIdentity = createDualNodeIdentity();
   const dir = mkdtempSync(join(tmpdir(), 'zion-testnet3-'));
   const children = [];
   const natChildren = [];
@@ -290,10 +293,7 @@ export async function runTestnet3Harness({
     for (let i = 0; i < 3; i++) {
       childConfigs.push({
         name: NAMES[i],
-        identity: { nodeId: identities[i].nodeId,
-          publicKeyPem: identities[i].publicKeyPem,
-          privateKeyPem: identities[i].privateKey.export(
-            { type: 'pkcs8', format: 'pem' }).toString() },
+        identity: serializeHybridIdentity(identities[i]),
         genesis, tlsOptions: tls[i],
         trustedPeerIds: profiles[i].trustedPeerIds,
         revokedNodeIds: profiles[i].revokedNodeIds,
@@ -305,10 +305,7 @@ export async function runTestnet3Harness({
     for (let i = 0; i < 2; i++) {
       natChildren.push(new Child({
         name: NAMES[3 + i],
-        identity: { nodeId: natIdentities[i].nodeId,
-          publicKeyPem: natIdentities[i].publicKeyPem,
-          privateKeyPem: natIdentities[i].privateKey.export(
-            { type: 'pkcs8', format: 'pem' }).toString() },
+        identity: serializeHybridIdentity(natIdentities[i]),
         genesis, tlsOptions: tls[3 + i],
         trustedPeerIds: [...identities,
           natIdentities[1 - i]].map(x => x.nodeId),
@@ -318,10 +315,7 @@ export async function runTestnet3Harness({
     }
     canaryChild = new Child({
       name: NAMES[5],
-      identity: { nodeId: canaryIdentity.nodeId,
-        publicKeyPem: canaryIdentity.publicKeyPem,
-        privateKeyPem: canaryIdentity.privateKey.export(
-          { type: 'pkcs8', format: 'pem' }).toString() },
+      identity: serializeHybridIdentity(canaryIdentity),
       genesis, tlsOptions: tls[6],
       trustedPeerIds: identities.map(x => x.nodeId),
       revokedNodeIds: [stranger.nodeId],
@@ -392,7 +386,7 @@ export async function runTestnet3Harness({
       identity: stranger, host: '127.0.0.1', port: 0,
       protocolGenesis: genesis, networkMode: 'official',
       integrityGuard: guard(), tlsOptions: tls[5],
-      requireTlsIdentityBinding: true,
+      requireTlsIdentityBinding: true, requirePostQuantum: true,
       subnetRateLimiter: new PeerRateLimiter(
         { capacity: 512, refillPerSecond: 250 }) });
     let strangerAdmitted = 0;

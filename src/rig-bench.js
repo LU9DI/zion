@@ -9,7 +9,8 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createNodeIdentity } from './peer-security.js';
+import { createNodeIdentity, createDualNodeIdentity,
+  serializeHybridIdentity } from './peer-security.js';
 import { createPeerAnnouncement } from './peer-discovery.js';
 import { validatePublicNetworkProfile } from './public-network-profile.js';
 import { planRig } from './rig-plan.js';
@@ -29,7 +30,7 @@ export async function runRigBench({ handshakeRounds = 5,
   throughputPayloadBytes = 65_536 } = {}) {
   const genesis = testnet3Genesis();
   const operator = createNodeIdentity();
-  const identities = [0, 1, 2].map(() => createNodeIdentity());
+  const identities = [0, 1, 2].map(() => createDualNodeIdentity());
   const dir = mkdtempSync(join(tmpdir(), 'zion-rig-bench-'));
   const children = [];
   try {
@@ -55,10 +56,7 @@ export async function runRigBench({ handshakeRounds = 5,
     for (let i = 0; i < 3; i++) {
       children.push(new Testnet3Child({
         name: NAMES[i],
-        identity: { nodeId: identities[i].nodeId,
-          publicKeyPem: identities[i].publicKeyPem,
-          privateKeyPem: identities[i].privateKey.export(
-            { type: 'pkcs8', format: 'pem' }).toString() },
+        identity: serializeHybridIdentity(identities[i]),
         genesis, tlsOptions: tls[i],
         trustedPeerIds: profiles[i].trustedPeerIds,
         revokedNodeIds: profiles[i].revokedNodeIds,

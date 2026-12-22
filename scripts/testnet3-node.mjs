@@ -6,9 +6,9 @@
 // identity binding, trust-manifest allowlist/revocations, subnet rate
 // tier, relay allowlist + E2E) on 127.0.0.1. It is not a public node.
 import { createInterface } from 'node:readline';
-import { createPrivateKey } from 'node:crypto';
 import { createBootstrapNode } from '../src/bootstrap-join.js';
-import { PeerRateLimiter } from '../src/peer-security.js';
+import { PeerRateLimiter, hybridIdentityFromPrivateKeyPems }
+  from '../src/peer-security.js';
 
 const emit = obj => process.stdout.write(`${JSON.stringify(obj)}\n`);
 const lines = createInterface({ input: process.stdin });
@@ -31,11 +31,12 @@ const benchPayload = (seq, payloadBytes) => ({
 
 async function start(cfg) {
   config = cfg;
-  const identity = Object.freeze({
-    nodeId: cfg.identity.nodeId,
-    publicKeyPem: cfg.identity.publicKeyPem,
-    privateKey: createPrivateKey(cfg.identity.privateKeyPem),
-  });
+  // Complete hybrid identity (issue #262); ids derived from the
+  // private material, presented ids in config are not trusted.
+  const identity = hybridIdentityFromPrivateKeyPems(cfg.identity);
+  if (identity.nodeId !== cfg.identity.nodeId) {
+    throw new Error('identity nodeId does not match key material');
+  }
   const trusted = new Set(cfg.trustedPeerIds);
   node = createBootstrapNode({
     identity,
@@ -49,6 +50,7 @@ async function start(cfg) {
       protocolGenesis: cfg.genesis, networkMode: 'official',
       integrityGuard: { async checkHealthy() {}, assertHealthy() {} },
       tlsOptions: cfg.tlsOptions, requireTlsIdentityBinding: true,
+      requirePostQuantum: true,
       trustedPeerIds: cfg.trustedPeerIds,
       revokedNodeIds: cfg.revokedNodeIds,
       subnetRateLimiter: new PeerRateLimiter(

@@ -10,7 +10,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PeerTransport } from '../src/peer-transport.js';
-import { createNodeIdentity } from '../src/peer-security.js';
+import { createNodeIdentity, createDualNodeIdentity } from '../src/peer-security.js';
+import { skipWithoutPq } from './helpers/pq-support.js';
 import { createPeerAnnouncement } from '../src/peer-discovery.js';
 import { createTrustManifest } from '../src/trust-manifest.js';
 import { calculateNetworkId } from '../src/protocol-genesis.js';
@@ -50,7 +51,7 @@ function rigFixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'zion-rigsec-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const operator = createNodeIdentity();
-  const identities = PUBLIC_HOSTS.map(() => createNodeIdentity());
+  const identities = PUBLIC_HOSTS.map(() => createDualNodeIdentity());
   const nodes = identities.map((identity, i) => ({
     name: NAMES[i].replace('-relay', ''), host: PUBLIC_HOSTS[i],
     port: 47471 + i,
@@ -77,6 +78,14 @@ function rigFixture(t) {
     mode ? { mode } : undefined);
   write('identity.key', identities[0].privateKey.export(
     { type: 'pkcs8', format: 'pem' }).toString(), 0o600);
+  write('identity-mldsa.key', identities[0].mlDsaPrivateKey.export(
+    { type: 'pkcs8', format: 'pem' }).toString(), 0o600);
+  write('identity-mlkem.key', identities[0].mlKemPrivateKey.export(
+    { type: 'pkcs8', format: 'pem' }).toString(), 0o600);
+  write('identity-mldsa.key', identities[0].mlDsaPrivateKey.export(
+    { type: 'pkcs8', format: 'pem' }).toString(), 0o600);
+  write('identity-mlkem.key', identities[0].mlKemPrivateKey.export(
+    { type: 'pkcs8', format: 'pem' }).toString(), 0o600);
   write('tls.key', tls[0].key, 0o600);
   write('tls.crt', tls[0].cert);
   write('ca.crt', tls[0].ca);
@@ -99,7 +108,7 @@ function rigFixture(t) {
 }
 
 test('rig-node hot-apply: renewal, replay refusal, kill-switch ' +
-  'without restart', { skip: !openssl }, async t => {
+  'without restart', { skip: !openssl || skipWithoutPq.skip }, async t => {
   const { rig, operator, identities, manifest } = rigFixture(t);
   t.after(() => rig.close());
   const others = identities.slice(1).map(i => i.nodeId);

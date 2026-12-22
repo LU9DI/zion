@@ -1,4 +1,4 @@
-import { generateKeyPairSync, sign, verify, randomBytes, createHash, createPublicKey, encapsulate, decapsulate, hkdfSync, createHmac, timingSafeEqual } from 'node:crypto';
+import { generateKeyPairSync, sign, verify, randomBytes, createHash, createPublicKey, createPrivateKey, encapsulate, decapsulate, hkdfSync, createHmac, timingSafeEqual } from 'node:crypto';
 
 const MAX_MESSAGE_BYTES = 256 * 1024;
 // Printable ASCII without '"' and '\\': JSON.stringify returns such text unchanged between quotes. Chunk parts are
@@ -644,4 +644,59 @@ export function decapsulateMlKemHandshake({ identity, ciphertext, confirmation, 
     }
     return { ok: true, sessionKey };
   } catch { return { ok: false, reason: 'pq-kem-failed' }; }
+}
+
+/** Serializable hybrid identity (private PEMs included: secret material,
+ *  for operator-owned files/stdin config only, never argv/logs/repo). */
+export function serializeHybridIdentity(identity) {
+  if (!isHybridNodeIdentity(identity)) {
+    throw new TypeError('Complete hybrid identity required to serialize');
+  }
+  const priv = k => k.export({ type: 'pkcs8', format: 'pem' }).toString();
+  return Object.freeze({
+    nodeId: identity.nodeId, publicKeyPem: identity.publicKeyPem,
+    privateKeyPem: priv(identity.privateKey),
+    mlDsaPublicKeyPem: identity.mlDsaPublicKeyPem,
+    mlDsaPrivateKeyPem: priv(identity.mlDsaPrivateKey),
+    mlDsaKeyId: identity.mlDsaKeyId,
+    mlKemPublicKeyPem: identity.mlKemPublicKeyPem,
+    mlKemPrivateKeyPem: priv(identity.mlKemPrivateKey),
+    mlKemKeyId: identity.mlKemKeyId,
+  });
+}
+
+/** Rebuild a hybrid identity from its three private-key PEMs, deriving
+ *  every public key/id from the private material (presented ids are
+ *  never trusted). Throws on wrong key types or unsupported runtime. */
+export function hybridIdentityFromPrivateKeyPems(
+  { privateKeyPem, mlDsaPrivateKeyPem, mlKemPrivateKeyPem } = {}) {
+  requireMlDsaSupport();
+  requireMlKemSupport();
+  const load = (pem, type, label) => {
+    let key;
+    try { key = createPrivateKey(pem); }
+    catch { throw new TypeError(`${label} must be a ${type} private key PEM`); }
+    if (key.asymmetricKeyType !== type) {
+      throw new TypeError(`${label} must be a ${type} private key`);
+    }
+    return key;
+  };
+  const privateKey = load(privateKeyPem, 'ed25519', 'identityKey');
+  const mlDsaPrivateKey = load(mlDsaPrivateKeyPem, 'ml-dsa-65', 'mlDsaIdentityKey');
+  const mlKemPrivateKey = load(mlKemPrivateKeyPem, 'ml-kem-768', 'mlKemIdentityKey');
+  const pub = k => createPublicKey(k);
+  const pem = k => pub(k).export({ type: 'spki', format: 'pem' }).toString();
+  const identity = Object.freeze({
+    nodeId: spkiId(pub(privateKey)), publicKeyPem: pem(privateKey),
+    privateKey,
+    mlDsaPublicKeyPem: pem(mlDsaPrivateKey), mlDsaPrivateKey,
+    mlDsaKeyId: spkiId(pub(mlDsaPrivateKey)),
+    mlKemPublicKeyPem: pem(mlKemPrivateKey), mlKemPrivateKey,
+    mlKemKeyId: spkiId(pub(mlKemPrivateKey)),
+    hybrid: 'ed25519+ml-dsa-65+ml-kem-768',
+  });
+  if (!isHybridNodeIdentity(identity)) {
+    throw new TypeError('Hybrid identity reconstruction failed');
+  }
+  return identity;
 }
