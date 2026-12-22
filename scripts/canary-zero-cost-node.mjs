@@ -145,7 +145,7 @@ if (hub) {
       const { mac, ...rest } = msg;
       if (!mac || sign(JSON.stringify(rest)) !== mac) { log('bad-mac-refused', {}); return; }
       if (msg.type === 'relayed-fragment') {
-        if (msg.seq === BYE_SEQ) { peerEnded = true; log('peer-window-ended', { from: msg.from ?? null }); }
+        if (msg.seq >= BYE_SEQ - 1000) { peerEnded = true; log('peer-window-ended', { from: msg.from ?? null }); }
         const body = Buffer.from(msg.payloadB64 ?? '', 'base64');
         const sha = crypto.createHash('sha256').update(body).digest('hex');
         const ok = sha === msg.sha256;
@@ -156,7 +156,7 @@ if (hub) {
         // input; never dispatch through it unchecked. Only a validated
         // in-range integer seq may resolve a pending probe, and the
         // resolver is invoked as a plain local function reference.
-        if (Number.isSafeInteger(msg.seq) && msg.seq >= 0 && (msg.seq <= seq || msg.seq === BYE_SEQ)) {
+        if (Number.isSafeInteger(msg.seq) && msg.seq >= 0 && (msg.seq <= seq || msg.seq >= BYE_SEQ - 1000)) {
           const resolvePending = pending.get(msg.seq);
           pending.delete(msg.seq);
           if (typeof resolvePending === 'function') resolvePending(msg);
@@ -207,7 +207,12 @@ if (hub) {
         // seq, so retrying the identical frame can never recover.
         const attemptSeq = seq; seq += 1;
         const attemptFrag = fragment(attemptSeq);
-        const ackTimeoutMs = Math.max(1000, Math.min(8000, retryUntil - Date.now()));
+        // Cap one attempt well below the retry budget: an 8s ack wait
+        // against a 6s budget meant a single attempt to a
+        // drill-disconnected peer ate the whole budget (no retry,
+        // deliberate drill then skipped past peer-ended, verdict fail
+        // through no network fault).
+        const ackTimeoutMs = Math.max(250, Math.min(2000, retryUntil - Date.now()));
         const ackP = new Promise((res) => { pending.set(attemptSeq, res);
           setTimeout(() => { pending.delete(attemptSeq); res(null); }, ackTimeoutMs); });
         send({ type: 'fragment', session, ...attemptFrag });
@@ -244,13 +249,28 @@ if (hub) {
       // Drain briefly so an in-flight peer probe still gets its ack,
       // then announce window end; bye is never counted as a probe.
       await new Promise((r) => setTimeout(r, 1000));
-      if (ws.readyState === 1 && !peerEnded) {
-        const byeAckP = new Promise((res) => { pending.set(BYE_SEQ, res);
-          setTimeout(() => { pending.delete(BYE_SEQ); res(null); }, 3000); });
-        send({ type: 'fragment', session, ...fragment(BYE_SEQ) });
+      // Retry the bye until acked or the window tail ends: a single
+      // bye is lost when the peer is mid-drill/reconnecting at that
+      // instant (hub queues nothing), and the peer then probes
+      // no-peer and fails through no network fault. Each retry uses
+      // the next sentinel seq down, because hub replay protection
+      // refuses a resent seq. Unacked after the tail still fails
+      // honestly on the other side.
+      let byeAcked = false;
+      for (let attempt = 0; attempt <= 1000 && !byeAcked &&
+          ws.readyState === 1 && !peerEnded &&
+          Date.now() < deadline - 250; attempt += 1) {
+        const byeSeq = BYE_SEQ - attempt;
+        const byeAckP = new Promise((res) => { pending.set(byeSeq, res);
+          setTimeout(() => { pending.delete(byeSeq); res(null); }, 750); });
+        send({ type: 'fragment', session, ...fragment(byeSeq) });
         const byeAck = await byeAckP;
-        log('peer-bye-sent', { acked: byeAck?.type === 'peer-ack' });
+        byeAcked = byeAck?.type === 'peer-ack';
+        // no-peer resolves instantly; pace retries so a reconnecting
+        // peer can hello instead of burning traffic in a busy loop.
+        if (!byeAcked) await new Promise((r) => setTimeout(r, 500));
       }
+      log('peer-bye-sent', { acked: byeAcked });
     }
     connSession.endMs = Date.now();
     try { ws.close(); } catch {}

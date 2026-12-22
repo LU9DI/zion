@@ -1,4 +1,4 @@
-import { generateKeyPairSync, sign, verify, randomBytes, createHash, createPublicKey, createPrivateKey, encapsulate, decapsulate, hkdfSync, createHmac, timingSafeEqual } from 'node:crypto';
+import { generateKeyPairSync, sign, verify, randomBytes, createHash, createPublicKey, createPrivateKey, encapsulate, decapsulate, hkdfSync, createHmac, timingSafeEqual, createCipheriv, createDecipheriv } from 'node:crypto';
 
 const MAX_MESSAGE_BYTES = 256 * 1024;
 // Printable ASCII without '"' and '\\': JSON.stringify returns such text unchanged between quotes. Chunk parts are
@@ -644,6 +644,168 @@ export function decapsulateMlKemHandshake({ identity, ciphertext, confirmation, 
     }
     return { ok: true, sessionKey };
   } catch { return { ok: false, reason: 'pq-kem-failed' }; }
+}
+
+// Frame-level AEAD keyed by the ML-KEM-768 session secret (issue #262).
+// The genesis document already pins crypto.aead to AES-256-GCM, so the
+// algorithm is not negotiated. Each handshake direction yields one
+// session key (encapsulator -> decapsulator); that key is already bound
+// to the full transcript -- network, both nodeIds, both nonces, both
+// ML-KEM key ids and the TLS exporter channel binding -- through the
+// HKDF salt in kemSessionKey, so the exporter is mixed in exactly once
+// and is not re-mixed here. From it we derive a per-direction AEAD key
+// and a 4-byte nonce prefix; the GCM nonce is prefix || uint64BE(seq)
+// with seq counting from 0, so a nonce can never repeat under one key.
+// The signed dual envelope travels inside the AEAD plaintext unchanged:
+// signatures keep authenticating the sender, AEAD adds confidentiality
+// and replay fencing on top of (not instead of) mTLS. AAD binds the
+// envelope to protocol, network, sender, recipient and seq, so a frame
+// cannot be reflected to the opposite direction or another session.
+// Receivers keep a 1024-frame anti-replay window and only mark a seq
+// after the GCM tag verifies, so forged frames cannot burn seqs.
+// Seq is capped at 2^32-1 per direction; a session that would exceed
+// it must reconnect and re-handshake (fresh KEM secret) instead of
+// wrapping the counter.
+
+export const PEER_FRAME_AEAD_CAPABILITY = 'aead-v1';
+export const PEER_FRAME_AEAD_MAX_SEQ = 0xffffffff;
+const AEAD_REPLAY_WINDOW = 1024;
+const AEAD_TAG_BYTES = 16;
+export const PEER_FRAME_AEAD_PREFIX = '{"zionAead":1,';
+
+export class PeerFrameAeadChannel {
+  #key; #noncePrefix; #aadPrefix;
+  #nextSeq = 0; #highestReceived = -1; #receivedWindow = 0n;
+  #closed = false;
+
+  constructor({ sessionKey, networkId, senderNodeId, recipientNodeId } = {}) {
+    if (!Buffer.isBuffer(sessionKey) || sessionKey.length !== 32 ||
+        typeof networkId !== 'string' || !networkId || networkId.length > 256 ||
+        !NODE_ID.test(senderNodeId ?? '') ||
+        !NODE_ID.test(recipientNodeId ?? '') ||
+        senderNodeId === recipientNodeId) {
+      throw new TypeError('Invalid frame AEAD channel context');
+    }
+    const context = canonical({ protocol: 'zion-aead-v1', networkId,
+      senderNodeId, recipientNodeId });
+    const salt = createHash('sha256').update(context).digest();
+    this.#key = Buffer.from(hkdfSync('sha256', sessionKey, salt,
+      'zion-aead-v1-key', 32));
+    this.#noncePrefix = Buffer.from(hkdfSync('sha256', sessionKey, salt,
+      'zion-aead-v1-nonce-prefix', 4));
+    this.#aadPrefix = Buffer.from(`${context}:`);
+  }
+
+  get nextSeq() { return this.#nextSeq; }
+  get highestReceivedSeq() { return this.#highestReceived; }
+
+  #nonce(seq) {
+    const nonce = Buffer.alloc(12);
+    this.#noncePrefix.copy(nonce, 0);
+    nonce.writeBigUInt64BE(BigInt(seq), 4);
+    return nonce;
+  }
+
+  #aad(seq) {
+    return Buffer.concat([this.#aadPrefix, Buffer.from(String(seq))]);
+  }
+
+  /** Exact wire length (envelope JSON + newline) seal() will produce
+   *  for a plaintext of this size at the next seq, so callers can
+   *  enforce frame limits before consuming a seq. */
+  sealedLength(plaintextBytes) {
+    if (!Number.isSafeInteger(plaintextBytes) || plaintextBytes < 1) {
+      throw new TypeError('Invalid plaintext size');
+    }
+    const ctBase64 = 4 * Math.ceil((plaintextBytes + AEAD_TAG_BYTES) / 3);
+    return PEER_FRAME_AEAD_PREFIX.length +
+      `"seq":${this.#nextSeq},"ct":"`.length + ctBase64 + '"}\n'.length;
+  }
+
+  /** Seal one signed frame (without its trailing newline). Returns the
+   *  newline-terminated wire frame. Throws when the seq budget is
+   *  exhausted or the channel was zeroized: never wraps, never falls
+   *  back to cleartext. */
+  seal(plaintext) {
+    if (this.#closed) throw new Error('Frame AEAD channel is closed');
+    if (!Buffer.isBuffer(plaintext) || plaintext.length < 1 ||
+        plaintext.length > MAX_MESSAGE_BYTES) {
+      throw new TypeError('Invalid frame plaintext');
+    }
+    if (this.#nextSeq > PEER_FRAME_AEAD_MAX_SEQ) {
+      throw new Error('Frame AEAD sequence exhausted; reconnect required');
+    }
+    const seq = this.#nextSeq;
+    const cipher = createCipheriv('aes-256-gcm', this.#key, this.#nonce(seq));
+    cipher.setAAD(this.#aad(seq));
+    const ct = Buffer.concat([cipher.update(plaintext), cipher.final(),
+      cipher.getAuthTag()]);
+    this.#nextSeq = seq + 1;
+    return Buffer.from(`${PEER_FRAME_AEAD_PREFIX}"seq":${seq},` +
+      `"ct":"${ct.toString('base64')}"}\n`);
+  }
+
+  #replaySeen(seq) {
+    if (seq > this.#highestReceived) return false;
+    const diff = this.#highestReceived - seq;
+    if (diff >= AEAD_REPLAY_WINDOW) return true;
+    return ((this.#receivedWindow >> BigInt(diff)) & 1n) === 1n;
+  }
+
+  #markReceived(seq) {
+    if (seq > this.#highestReceived) {
+      const shift = seq - this.#highestReceived;
+      this.#receivedWindow = shift >= AEAD_REPLAY_WINDOW
+        ? 1n
+        : ((this.#receivedWindow << BigInt(shift)) | 1n) &
+          ((1n << BigInt(AEAD_REPLAY_WINDOW)) - 1n);
+      this.#highestReceived = seq;
+    } else {
+      this.#receivedWindow |= 1n << BigInt(this.#highestReceived - seq);
+    }
+  }
+
+  /** Open one wire frame (without trailing newline). Returns the
+   *  plaintext signed frame, or null on any malformation, tag failure
+   *  or replay: fail closed, no partial plaintext, no seq burned by
+   *  unauthenticated input. */
+  open(frame) {
+    try {
+      if (this.#closed || !Buffer.isBuffer(frame) || frame.length < 1) {
+        return null;
+      }
+      const envelope = JSON.parse(frame.toString('utf8'));
+      if (!envelope || typeof envelope !== 'object' ||
+          Array.isArray(envelope) ||
+          Reflect.ownKeys(envelope).length !== 3 ||
+          envelope.zionAead !== 1 ||
+          !Number.isSafeInteger(envelope.seq) || envelope.seq < 0 ||
+          envelope.seq > PEER_FRAME_AEAD_MAX_SEQ ||
+          typeof envelope.ct !== 'string') return null;
+      const ct = Buffer.from(envelope.ct, 'base64');
+      if (ct.length < AEAD_TAG_BYTES + 1 ||
+          ct.length > MAX_MESSAGE_BYTES + AEAD_TAG_BYTES ||
+          ct.toString('base64') !== envelope.ct) return null;
+      if (this.#replaySeen(envelope.seq)) return null;
+      const decipher = createDecipheriv('aes-256-gcm', this.#key,
+        this.#nonce(envelope.seq));
+      decipher.setAAD(this.#aad(envelope.seq));
+      decipher.setAuthTag(ct.subarray(ct.length - AEAD_TAG_BYTES));
+      const plaintext = Buffer.concat([
+        decipher.update(ct.subarray(0, ct.length - AEAD_TAG_BYTES)),
+        decipher.final()]);
+      this.#markReceived(envelope.seq);
+      return plaintext;
+    } catch { return null; }
+  }
+
+  /** Zeroize key material; the channel refuses all further use. */
+  zeroize() {
+    this.#key.fill(0);
+    this.#noncePrefix.fill(0);
+    this.#receivedWindow = 0n;
+    this.#closed = true;
+  }
 }
 
 /** Serializable hybrid identity (private PEMs included: secret material,
