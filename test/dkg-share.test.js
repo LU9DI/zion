@@ -163,6 +163,12 @@ test('dkg: share delivery hybrid X25519+ML-KEM-768, dual-signed, round-bound', (
   const announcement = dealings.get(4).announcement;
   const share = dealings.get(4).shares.get(2);
   const hash = dkgAnnouncementHash(announcement);
+  // Announcement hash binds the dealer's hybrid ids, not just payload.
+  assert.notEqual(dkgAnnouncementHash(
+    { ...announcement, mlDsaKeyId: identities.get(3).mlDsaKeyId }), hash);
+  assert.throws(() => dkgAnnouncementHash(
+    { version: 1, nodeId: announcement.nodeId, payload: announcement.payload }),
+  TypeError);
   const message = encryptShareForRecipient({ share, recipient,
     dealerIdentity: identities.get(4), epoch: 1, dealerIndex: 4,
     recipientIndex: 2, announcementHash: hash });
