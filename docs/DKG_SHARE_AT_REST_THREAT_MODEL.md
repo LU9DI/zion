@@ -9,10 +9,16 @@ rejection, plaintext wipe via `withShareAtRest`; tests in
 Item 3 is still NOT closed for the historical material**: the 3 old
 seeds remain absent, no stale-share test against them can run, and
 declaring that loss + pre-declaring a new round (manifest + hash) is
-an operator decision. No seeds were invented. Residuals: agreement
-on the qualified set/transcript hash across nodes is the caller's
-authenticated-broadcast problem (the transcript hash is returned for
-pinning); polynomial coefficients exist transiently as BigInts,
+an operator decision. No seeds were invented. Qualified-set
+agreement now lives in `src/dkg-share.js`
+(`createQualifiedSetAttestation`/`verifyQualifiedSetAgreement`):
+participant-signed attestations pinning epoch/qualified set/
+transcript/group, quorum = max(threshold, majority) (caller may
+only raise it), signer bound to the expected participant->nodeId
+map, equivocation aborts, dissent is reported; only the gossip
+transport remains the caller's. A locally finalized share must not
+be used before agreement passes. Residuals: polynomial coefficients
+exist transiently as BigInts,
 which JS cannot zeroize; threshold-many old shares still reconstruct
 the same secret after refresh, so stale shares remain live secrets
 until destroyed. No side-channel/FIPS claim.

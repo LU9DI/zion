@@ -16,10 +16,16 @@
 // HKDF-SHA-256 + AES-256-GCM, dealer-signed). A share that does not
 // verify against the commitments disqualifies its dealer locally; the
 // final share is the sum over qualified dealers and the group public
-// key is the product of their constant-term commitments. Agreement on
-// the qualified set / transcript hash across nodes is the caller's
-// authenticated-broadcast problem: finalizeDkg returns the transcript
-// hash precisely so callers can pin/compare it before using a share.
+// key is the product of their constant-term commitments. Two nodes can
+// locally finalize DIFFERENT qualified sets (a share corrupted in
+// transit to one node disqualifies that dealer only there), yielding
+// different group keys -- split-brain. So a finalized share must not
+// be used until verifyQualifiedSetAgreement confirms a majority-and-
+// threshold quorum of authenticated participant attestations pinning
+// the same epoch/qualified set/transcript/group, with equivocation
+// (one participant attesting two views) rejected fail-closed. The
+// transport that gossips attestations remains the caller's problem;
+// authentication, quorum and equivocation rules live here.
 //
 // Refresh (proactive, same secret): every holder deals a polynomial
 // with constant term 0; commitments[0] must be g^0 = 1 or the dealing
@@ -49,6 +55,7 @@ import { signPeerMessage, verifyPeerMessage } from './peer-security.js';
 
 export const DKG_PROTOCOL = 'zion-dkg-feldman-v1';
 export const SHARE_AT_REST_PROTOCOL = 'zion-dkg-share-at-rest-v1';
+export const QUALIFIED_SET_PROTOCOL = 'zion-dkg-qualified-set-v1';
 const SHARE_DELIVERY_PROTOCOL = 'zion-dkg-share-delivery-v1';
 const SCALAR_BYTES = 256;
 
@@ -275,7 +282,7 @@ const transcriptHashOf = (body) =>
  * Finalize a DKG round from this node's view. Dealers whose share to
  * me is missing/invalid are disqualified; fewer than `threshold`
  * qualified dealers aborts (fail-closed, no weak secret). The returned
- * transcriptHash must be agreed/pinned across nodes before use.
+ * transcriptHash must pass verifyQualifiedSetAgreement before use.
  */
 export function finalizeDkg({
   epoch, threshold, participantIndexes, myIndex, announcements,
@@ -347,6 +354,139 @@ export function finalizeDkg({
     aggregateCommitments, qualifiedDealerIndexes, disqualified,
     transcriptHash,
   };
+}
+
+// --- Qualified-set agreement (authenticated attestations + quorum) ---
+function validateFinalizedView(view) {
+  if (!view || typeof view !== 'object') {
+    throw new TypeError('finalized DKG view required');
+  }
+  const { epoch, threshold, participantIndexes, qualifiedDealerIndexes,
+    transcriptHash, groupKeyId } = view;
+  validateRound({ epoch, threshold, participantIndexes });
+  if (!Array.isArray(qualifiedDealerIndexes) ||
+      qualifiedDealerIndexes.length < threshold ||
+      qualifiedDealerIndexes.some((i) =>
+        !participantIndexes.includes(i)) ||
+      new Set(qualifiedDealerIndexes).size !==
+        qualifiedDealerIndexes.length ||
+      [...qualifiedDealerIndexes].sort((a, b) => a - b)
+        .some((v, i) => v !== qualifiedDealerIndexes[i]) ||
+      !/^[a-f0-9]{64}$/.test(transcriptHash ?? '') ||
+      !/^[a-f0-9]{64}$/.test(groupKeyId ?? '')) {
+    throw coded('Invalid finalized DKG view', 'ZION_DKG_INVALID_VIEW');
+  }
+  return { epoch, threshold, participantIndexes: [...participantIndexes],
+    qualifiedDealerIndexes: [...qualifiedDealerIndexes],
+    transcriptHash, groupKeyId };
+}
+
+/**
+ * Sign this node's finalized view (epoch, qualified set, transcript
+ * hash, group key) for gossip to the other participants. The signer
+ * index is bound to the identity by verifyQualifiedSetAgreement via
+ * the expected participant->nodeId map, never trusted from payload.
+ */
+export function createQualifiedSetAttestation({ identity, myIndex,
+  finalized } = {}) {
+  const view = validateFinalizedView(finalized);
+  if (!view.participantIndexes.includes(myIndex)) {
+    throw new TypeError('myIndex must be a participant');
+  }
+  return signPeerMessage(identity, {
+    type: QUALIFIED_SET_PROTOCOL, attesterIndex: myIndex, ...view,
+  });
+}
+
+/**
+ * Verify agreement on my finalized view. Fail-closed rules:
+ * - expectedNodeIds must pin every participant index to a distinct
+ *   nodeId; an attestation counts only from that exact signer.
+ * - quorum defaults to max(threshold, majority) and may only be
+ *   raised by the caller, never lowered below that floor.
+ * - one authenticated participant attesting two different views is
+ *   equivocation and aborts, even if a quorum already matched.
+ * - dissenting (validly signed, different view) and rejected
+ *   (bad signature / wrong signer / non-participant) attestations
+ *   never count toward quorum; dissenters are reported, garbage
+ *   cannot veto an otherwise valid quorum.
+ * Returns the agreement proof; throws ZION_DKG_NO_AGREEMENT below
+ * quorum, so callers cannot accidentally use an unagreed share.
+ */
+export function verifyQualifiedSetAgreement({ attestations, finalized,
+  expectedNodeIds, minAttestations = null, now, maxClockSkewMs } = {}) {
+  const view = validateFinalizedView(finalized);
+  if (!Array.isArray(attestations)) {
+    throw new TypeError('attestations array required');
+  }
+  const expected = new Map(view.participantIndexes.map((index) => {
+    const nodeId = expectedNodeIds instanceof Map
+      ? expectedNodeIds.get(index) : expectedNodeIds?.[index];
+    if (!/^[a-f0-9]{64}$/.test(nodeId ?? '')) {
+      throw new TypeError(
+        `expectedNodeIds must pin participant ${index} to a nodeId`);
+    }
+    return [index, nodeId];
+  }));
+  if (new Set(expected.values()).size !== expected.size) {
+    throw new TypeError('expectedNodeIds must be distinct per participant');
+  }
+  const floor = Math.max(view.threshold,
+    Math.floor(view.participantIndexes.length / 2) + 1);
+  const quorum = minAttestations ?? floor;
+  if (!Number.isSafeInteger(quorum) || quorum < floor ||
+      quorum > view.participantIndexes.length) {
+    throw new TypeError(
+      `minAttestations must be in ${floor}..${view.participantIndexes.length}`);
+  }
+  const mine = canonical(view);
+  const seenByIndex = new Map();
+  const attesting = []; const dissenting = []; let rejected = 0;
+  for (const message of attestations) {
+    const verified = verifyPeerMessage(message, { now, maxClockSkewMs });
+    const p = verified.ok ? verified.payload : null;
+    if (!p || p.type !== QUALIFIED_SET_PROTOCOL ||
+        !view.participantIndexes.includes(p.attesterIndex) ||
+        expected.get(p.attesterIndex) !== verified.nodeId) {
+      rejected++; continue;
+    }
+    let theirs;
+    try {
+      theirs = canonical(validateFinalizedView(p));
+    } catch {
+      // A malformed second view from an already-attested participant
+      // is equivocation-shaped; never let it hide behind "rejected".
+      if (seenByIndex.has(p.attesterIndex)) {
+        throw coded(
+          `DKG equivocation: participant ${p.attesterIndex} attested ` +
+          'a second, malformed qualified-set view',
+          'ZION_DKG_EQUIVOCATION');
+      }
+      rejected++; continue;
+    }
+    const prior = seenByIndex.get(p.attesterIndex);
+    if (prior !== undefined && prior !== theirs) {
+      throw coded(
+        `DKG equivocation: participant ${p.attesterIndex} attested ` +
+        'two different qualified-set views',
+        'ZION_DKG_EQUIVOCATION');
+    }
+    if (prior !== undefined) continue; // identical replay counts once
+    seenByIndex.set(p.attesterIndex, theirs);
+    (theirs === mine ? attesting : dissenting).push(p.attesterIndex);
+  }
+  attesting.sort((a, b) => a - b); dissenting.sort((a, b) => a - b);
+  if (attesting.length < quorum) {
+    throw coded(
+      `DKG qualified-set agreement not reached: ${attesting.length} ` +
+      `matching attestations < quorum ${quorum}` +
+      (dissenting.length ? ` (dissenting: ${dissenting.join(',')})` : ''),
+      'ZION_DKG_NO_AGREEMENT');
+  }
+  return Object.freeze({ agreed: true, quorum,
+    attestingIndexes: Object.freeze(attesting),
+    dissentingIndexes: Object.freeze(dissenting),
+    rejectedAttestations: rejected, ...view });
 }
 
 /**
