@@ -10,10 +10,20 @@
 // Construction: Feldman verifiable secret sharing over the order-q
 // subgroup of the RFC 3526 2048-bit MODP group (safe prime p = 2q+1,
 // generator g = 4 of the quadratic-residue subgroup). Each dealer picks
-// a degree-(t-1) polynomial over Z_q, broadcasts signed commitments
-// g^{a_j} (Ed25519 peer envelope, peer-security.js), and delivers each
-// share over an authenticated+encrypted channel (X25519 ephemeral +
-// HKDF-SHA-256 + AES-256-GCM, dealer-signed). A share that does not
+// a degree-(t-1) polynomial over Z_q, broadcasts commitments g^{a_j}
+// in the dual-signed hybrid peer envelope (Ed25519+ML-DSA-65, ML-KEM-768
+// key bound; peer-security.js signPeerMessageDual), and delivers each
+// share over a hybrid authenticated+encrypted channel (ephemeral
+// X25519 + ML-KEM-768 encapsulation, HKDF-SHA-256 over
+// ss_mlkem || ss_x25519 with a transcript-bound info string,
+// AES-256-GCM, dealer dual-signed). Both paths are fail-closed with
+// no classical fallback: a classical-only identity cannot deal, an
+// Ed25519-only (v1) announcement or an X25519-only (v1) delivery is a
+// downgrade and is rejected before any share is accepted or decrypted
+// (harvest-now-decrypt-later must not expose shares). Honest residual:
+// the Feldman group itself is classical MODP-2048 discrete log, so
+// commitments are not post-quantum; migrating the VSS group is a
+// separate slice. A share that does not
 // verify against the commitments disqualifies its dealer locally; the
 // final share is the sum over qualified dealers and the group public
 // key is the product of their constant-term commitments. Agreement on
@@ -45,11 +55,21 @@ import {
   createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync,
   randomBytes,
 } from 'node:crypto';
-import { signPeerMessage, verifyPeerMessage } from './peer-security.js';
+import nodeCrypto from 'node:crypto';
+// encapsulate/decapsulate do not exist on Node 20: a named import
+// would fail module load, so read them off the default export
+// (undefined there; the hybrid path fails closed via
+// requireMlKemSupport, mirroring file-key-sharing.js).
+const { encapsulate, decapsulate } = nodeCrypto;
+import {
+  signPeerMessageDual, verifyPeerMessageDual, isHybridNodeIdentity,
+  requireMlKemSupport, MLKEM768_CIPHERTEXT_BYTES,
+} from './peer-security.js';
 
-export const DKG_PROTOCOL = 'zion-dkg-feldman-v1';
+export const DKG_PROTOCOL = 'zion-dkg-feldman-v2-dual-pq';
 export const SHARE_AT_REST_PROTOCOL = 'zion-dkg-share-at-rest-v1';
-const SHARE_DELIVERY_PROTOCOL = 'zion-dkg-share-delivery-v1';
+export const SHARE_DELIVERY_PROTOCOL =
+  'zion-dkg-share-delivery-v2-hybrid-mlkem768-x25519';
 const SCALAR_BYTES = 256;
 
 // RFC 3526 2048-bit MODP prime; q = (p-1)/2 is prime (safe prime).
@@ -176,9 +196,14 @@ export function createDkgDealing({
     () => randomScalar(randomScalarFn));
   if (purpose === 'refresh-zero') coeffs[0] = 0n;
   else if (coeffs[0] === 0n) coeffs[0] = randomScalar(randomScalarFn) || 1n;
+  if (!isHybridNodeIdentity(identity)) {
+    throw new TypeError(
+      'DKG dealer identity must be the complete Ed25519+ML-DSA-65+' +
+      'ML-KEM-768 hybrid; classical-only identity cannot deal');
+  }
   const commitments = coeffs.map((c) =>
     elementToBuffer(modPow(G, c, P)).toString('hex'));
-  const announcement = signPeerMessage(identity, {
+  const announcement = signPeerMessageDual(identity, {
     type: DKG_PROTOCOL, purpose, epoch, dealerIndex, threshold,
     participantIndexes: [...participantIndexes], commitments,
   });
@@ -214,14 +239,39 @@ function parseCommitments(commitments, threshold) {
   return parsed;
 }
 
-/** Verify a signed dealing announcement against the expected round. */
+const pinFor = (pins, index) => pins instanceof Map
+  ? pins.get(index) : pins?.[index];
+
+/**
+ * Verify a dual-signed dealing announcement against the expected
+ * round. Both Ed25519 and ML-DSA-65 signatures must verify (an
+ * Ed25519-only v1 announcement is a downgrade, rejected fail-closed).
+ * `expectedDealerHybridIds` optionally pins each dealer's
+ * { mlDsaKeyId, mlKemKeyId } so a substituted PQ key under the same
+ * Ed25519 nodeId is rejected too.
+ */
 export function verifyDkgAnnouncement(message, {
   epoch, threshold, participantIndexes, purpose = 'dkg',
-  expectedDealerNodeIds = null, now = Date.now(),
-  maxClockSkewMs = 120_000,
+  expectedDealerNodeIds = null, expectedDealerHybridIds = null,
+  now = Date.now(), maxClockSkewMs = 120_000,
 } = {}) {
   validateRound({ epoch, threshold, participantIndexes });
-  const verified = verifyPeerMessage(message, { now, maxClockSkewMs });
+  // The dealer index is only trusted after dual verification, but the
+  // hybrid pin must be selected before it; an unpinned/forged index
+  // can at worst select the wrong pin and fail verification.
+  const claimedIndex = message?.payload?.dealerIndex;
+  const hybridPin = expectedDealerHybridIds !== null &&
+      Number.isSafeInteger(claimedIndex)
+    ? pinFor(expectedDealerHybridIds, claimedIndex) : undefined;
+  if (expectedDealerHybridIds !== null && !hybridPin) {
+    throw coded('DKG dealer hybrid identity not pinned',
+      'ZION_DKG_INVALID_DEALING');
+  }
+  const verified = verifyPeerMessageDual(message, {
+    now, maxClockSkewMs,
+    ...(hybridPin ? { expectedMlDsaKeyId: hybridPin.mlDsaKeyId,
+      expectedMlKemKeyId: hybridPin.mlKemKeyId } : {}),
+  });
   if (!verified.ok) {
     throw coded(`DKG announcement rejected: ${verified.reason}`,
       'ZION_DKG_INVALID_DEALING');
@@ -234,14 +284,10 @@ export function verifyDkgAnnouncement(message, {
     throw coded('DKG announcement does not match the expected round',
       'ZION_DKG_INVALID_DEALING');
   }
-  if (expectedDealerNodeIds !== null) {
-    const expected = expectedDealerNodeIds instanceof Map
-      ? expectedDealerNodeIds.get(p.dealerIndex)
-      : expectedDealerNodeIds[p.dealerIndex];
-    if (expected !== verified.nodeId) {
-      throw coded('DKG dealer identity mismatch',
-        'ZION_DKG_INVALID_DEALING');
-    }
+  if (expectedDealerNodeIds !== null &&
+      pinFor(expectedDealerNodeIds, p.dealerIndex) !== verified.nodeId) {
+    throw coded('DKG dealer identity mismatch',
+      'ZION_DKG_INVALID_DEALING');
   }
   if (purpose === 'refresh-zero' &&
       parseCommitments(p.commitments, threshold)[0] !== 1n) {
@@ -250,7 +296,9 @@ export function verifyDkgAnnouncement(message, {
   } else {
     parseCommitments(p.commitments, threshold);
   }
-  return Object.freeze({ ...p, dealerNodeId: verified.nodeId });
+  return Object.freeze({ ...p, dealerNodeId: verified.nodeId,
+    dealerMlDsaKeyId: verified.mlDsaKeyId,
+    dealerMlKemKeyId: verified.mlKemKeyId });
 }
 
 /** Feldman check: g^share == prod_j C_j^{index^j} (mod p). */
@@ -279,7 +327,8 @@ const transcriptHashOf = (body) =>
  */
 export function finalizeDkg({
   epoch, threshold, participantIndexes, myIndex, announcements,
-  receivedShares, expectedDealerNodeIds = null, now, maxClockSkewMs,
+  receivedShares, expectedDealerNodeIds = null,
+  expectedDealerHybridIds = null, now, maxClockSkewMs,
 } = {}) {
   validateRound({ epoch, threshold, participantIndexes });
   if (!participantIndexes.includes(myIndex)) {
@@ -299,7 +348,7 @@ export function finalizeDkg({
     try {
       dealing = verifyDkgAnnouncement(message, {
         epoch, threshold, participantIndexes, purpose: 'dkg',
-        expectedDealerNodeIds, now, maxClockSkewMs,
+        expectedDealerNodeIds, expectedDealerHybridIds, now, maxClockSkewMs,
       });
     } catch (error) {
       disqualified.push({ dealerIndex: null, reason: error.code ??
@@ -357,7 +406,7 @@ export function finalizeDkg({
  */
 export function applyDkgRefresh({
   current, announcements, receivedShares, expectedDealerNodeIds = null,
-  now, maxClockSkewMs,
+  expectedDealerHybridIds = null, now, maxClockSkewMs,
 } = {}) {
   const { epoch, threshold, participantIndexes, index: myIndex } = current;
   validateRound({ epoch, threshold, participantIndexes });
@@ -368,7 +417,8 @@ export function applyDkgRefresh({
   for (const message of announcements ?? []) {
     const dealing = verifyDkgAnnouncement(message, {
       epoch: epoch + 1, threshold, participantIndexes,
-      purpose: 'refresh-zero', expectedDealerNodeIds, now, maxClockSkewMs,
+      purpose: 'refresh-zero', expectedDealerNodeIds,
+      expectedDealerHybridIds, now, maxClockSkewMs,
     });
     if (seen.has(dealing.dealerIndex)) {
       throw coded('Duplicate refresh dealing', 'ZION_DKG_INVALID_DEALING');
@@ -440,53 +490,254 @@ export function reconstructDkgSecret(shares, {
   return scalarToBuffer(secret);
 }
 
-// --- Authenticated, encrypted share delivery (dealer -> recipient) ---
-const deliveryAad = (meta) =>
-  Buffer.from(canonical({ protocol: SHARE_DELIVERY_PROTOCOL, ...meta }));
-function parseX25519(pem, kind) {
+// --- Hybrid authenticated, encrypted share delivery (dealer -> recipient) ---
+// X25519 ephemeral + ML-KEM-768 encapsulation, HKDF-SHA-256 over
+// ss_mlkem || ss_x25519 (same combiner order as file-key-sharing.js /
+// social-message-protocol.js) with the length-prefixed transcript
+// (protocol, algorithms, round meta, both dealer hybrid ids, both
+// recipient keys, ephemeral key, KEM ciphertext) hashed into the HKDF
+// info and the AEAD AAD. The whole payload is dealer dual-signed
+// (Ed25519+ML-DSA-65). There is no v1/X25519-only path left: stripping
+// the KEM ciphertext, relabelling, or presenting a classical envelope
+// fails dual verification or the exact-field check before any
+// decapsulation/decryption is attempted.
+const DELIVERY_PAYLOAD_FIELDS = ['type', 'epoch', 'dealerIndex',
+  'recipientIndex', 'announcementHash', 'recipientNodeId',
+  'recipientX25519KeyId', 'recipientMlKemKeyId', 'ephemeralPublicKeyPem',
+  'kemCiphertext', 'salt', 'nonce', 'ciphertext', 'tag'];
+const spkiDer = (key) => key.export({ type: 'spki', format: 'der' });
+const keyIdOf = (key) => sha256hex(spkiDer(key));
+function parseKey(pem, kind, type, label) {
+  if (typeof pem !== 'string' || pem.length > 8192) {
+    throw new TypeError(`Invalid ${label} key`);
+  }
+  let key;
   try {
-    const key = kind === 'public' ? createPublicKey(pem)
-      : createPrivateKey(pem);
-    if (key.asymmetricKeyType !== 'x25519') throw new Error('type');
-    return key;
-  } catch { throw new TypeError(`Invalid X25519 ${kind} key`); }
+    key = kind === 'public' ? createPublicKey(pem) : createPrivateKey(pem);
+  } catch { throw new TypeError(`Invalid ${label} key`); }
+  if (key.asymmetricKeyType !== type) {
+    throw new TypeError(`${label} key must use ${type}`);
+  }
+  return key;
 }
+const parseX25519 = (pem, kind) =>
+  parseKey(pem, kind, 'x25519', `X25519 ${kind}`);
+const parseMlKemPublic = (pem) =>
+  parseKey(pem, 'public', 'ml-kem-768', 'ML-KEM-768 public');
+
+/** Fresh X25519 delivery key pair for one recipient node. The private
+ *  PEM is secret material: operator-owned storage only, never repo. */
+export function generateDkgDeliveryKeyPair() {
+  const { publicKey, privateKey } = generateKeyPairSync('x25519');
+  return Object.freeze({
+    publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    privateKeyPem:
+      privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+  });
+}
+
+/**
+ * Public recipient descriptor a dealer encrypts to: the recipient's
+ * hybrid identity (nodeId + ML-KEM-768 key) plus its X25519 delivery
+ * public key. Classical-only identities are refused here so a dealer
+ * can never be talked into an X25519-only delivery.
+ */
+export function dkgShareRecipient(identity, x25519PublicKeyPem) {
+  if (!isHybridNodeIdentity(identity)) {
+    throw new TypeError(
+      'DKG share recipient must be the complete Ed25519+ML-DSA-65+' +
+      'ML-KEM-768 hybrid identity; classical-only recipient refused');
+  }
+  parseX25519(x25519PublicKeyPem, 'public');
+  return Object.freeze({
+    nodeId: identity.nodeId,
+    x25519PublicKeyPem,
+    mlKemPublicKeyPem: identity.mlKemPublicKeyPem,
+    mlKemKeyId: identity.mlKemKeyId,
+  });
+}
+function validateRecipientDescriptor(recipient) {
+  if (!recipient || typeof recipient !== 'object' ||
+      Reflect.ownKeys(recipient).length !== 4 ||
+      !/^[a-f0-9]{64}$/.test(recipient.nodeId ?? '') ||
+      !/^[a-f0-9]{64}$/.test(recipient.mlKemKeyId ?? '')) {
+    throw new TypeError(
+      'recipient must be a dkgShareRecipient descriptor ' +
+      '(nodeId, x25519PublicKeyPem, mlKemPublicKeyPem, mlKemKeyId)');
+  }
+  const x25519PublicKey = parseX25519(recipient.x25519PublicKeyPem, 'public');
+  const mlKemPublicKey = parseMlKemPublic(recipient.mlKemPublicKeyPem);
+  if (keyIdOf(mlKemPublicKey) !== recipient.mlKemKeyId) {
+    throw new TypeError('Recipient ML-KEM key does not match mlKemKeyId');
+  }
+  return { x25519PublicKey, mlKemPublicKey };
+}
+function validateDeliveryMeta({ epoch, dealerIndex, recipientIndex,
+  announcementHash }) {
+  if (!Number.isSafeInteger(epoch) || epoch < 1 ||
+      !Number.isSafeInteger(dealerIndex) ||
+      dealerIndex < 1 || dealerIndex > 255 ||
+      !Number.isSafeInteger(recipientIndex) ||
+      recipientIndex < 1 || recipientIndex > 255 ||
+      !/^[a-f0-9]{64}$/.test(announcementHash ?? '')) {
+    throw new TypeError(
+      'Delivery epoch/dealerIndex/recipientIndex/announcementHash invalid');
+  }
+  return { epoch, dealerIndex, recipientIndex, announcementHash };
+}
+function deliveryTranscriptHash({ meta, dealerNodeId, dealerMlDsaKeyId,
+  dealerMlKemKeyId, recipientNodeId, recipientX25519PublicKey,
+  recipientMlKemPublicKey, ephemeralPublicKey, kemCiphertext }) {
+  const parts = [SHARE_DELIVERY_PROTOCOL, 'ML-KEM-768', 'X25519',
+    'HKDF-SHA-256', 'AES-256-GCM', canonical(meta), dealerNodeId,
+    dealerMlDsaKeyId, dealerMlKemKeyId, recipientNodeId,
+    spkiDer(recipientX25519PublicKey), spkiDer(recipientMlKemPublicKey),
+    spkiDer(ephemeralPublicKey), kemCiphertext]
+    .map((part) => Buffer.isBuffer(part) ? part : Buffer.from(part));
+  const framed = parts.flatMap((part) => {
+    const len = Buffer.alloc(4); len.writeUInt32BE(part.length);
+    return [len, part];
+  });
+  return createHash('sha256').update(Buffer.concat(framed)).digest();
+}
+const deliveryAad = (fields) => Buffer.from(canonical({
+  protocol: SHARE_DELIVERY_PROTOCOL, ...fields }));
+function deliveryKey({ mlKemSharedSecret, x25519SharedSecret, salt,
+  transcriptHash }) {
+  const ikm = Buffer.concat([mlKemSharedSecret, x25519SharedSecret]);
+  try {
+    return Buffer.from(hkdfSync('sha256', ikm, salt,
+      Buffer.concat([Buffer.from(SHARE_DELIVERY_PROTOCOL), transcriptHash]),
+      32));
+  } finally { wipeBuffer(ikm); }
+}
+function x25519Shared(privateKey, publicKey) {
+  let shared;
+  try { shared = diffieHellman({ privateKey, publicKey }); }
+  catch { throw coded('X25519 key agreement failed',
+    'ZION_DKG_INVALID_DELIVERY'); }
+  // Small-order peer keys yield an all-zero secret in some providers.
+  if (shared.length !== 32 || shared.every((b) => b === 0)) {
+    wipeBuffer(shared);
+    throw coded('X25519 key agreement failed (small-order key)',
+      'ZION_DKG_INVALID_DELIVERY');
+  }
+  return shared;
+}
+
 export function encryptShareForRecipient({
-  share, recipientPublicKeyPem, dealerIdentity, epoch, dealerIndex,
-  recipientIndex, announcementHash,
+  share, recipient, dealerIdentity, epoch, dealerIndex,
+  recipientIndex, announcementHash, now, nonce,
 } = {}) {
   scalarFromBuffer(share);
-  if (!/^[a-f0-9]{64}$/.test(announcementHash ?? '')) {
-    throw new TypeError('announcementHash (sha256 hex) required');
+  requireMlKemSupport();
+  if (typeof encapsulate !== 'function') {
+    throw coded('ML-KEM encapsulation unavailable on this runtime',
+      'ZION_MLKEM_UNSUPPORTED');
   }
-  const meta = { epoch, dealerIndex, recipientIndex, announcementHash };
+  if (!isHybridNodeIdentity(dealerIdentity)) {
+    throw new TypeError(
+      'DKG dealer identity must be the complete Ed25519+ML-DSA-65+' +
+      'ML-KEM-768 hybrid; classical-only dealer cannot deliver shares');
+  }
+  const meta = validateDeliveryMeta({ epoch, dealerIndex, recipientIndex,
+    announcementHash });
+  const { x25519PublicKey, mlKemPublicKey } =
+    validateRecipientDescriptor(recipient);
   const ephemeral = generateKeyPairSync('x25519');
   const salt = randomBytes(32);
-  const nonce = randomBytes(12);
-  let shared; let key;
+  const iv = randomBytes(12);
+  let x25519Secret; let mlKemSecret; let key;
   try {
-    shared = diffieHellman({ privateKey: ephemeral.privateKey,
-      publicKey: parseX25519(recipientPublicKeyPem, 'public') });
-    key = Buffer.from(hkdfSync('sha256', shared, salt,
-      deliveryAad(meta), 32));
-    const cipher = createCipheriv('aes-256-gcm', key, nonce);
-    cipher.setAAD(deliveryAad(meta));
+    x25519Secret = x25519Shared(ephemeral.privateKey, x25519PublicKey);
+    const encapsulated = encapsulate(mlKemPublicKey);
+    mlKemSecret = encapsulated.sharedKey;
+    const kemCiphertext = encapsulated.ciphertext;
+    if (kemCiphertext.length !== MLKEM768_CIPHERTEXT_BYTES ||
+        mlKemSecret.length !== 32) {
+      throw new Error('ML-KEM-768 encapsulation produced unexpected sizes');
+    }
+    const transcriptHash = deliveryTranscriptHash({
+      meta, dealerNodeId: dealerIdentity.nodeId,
+      dealerMlDsaKeyId: dealerIdentity.mlDsaKeyId,
+      dealerMlKemKeyId: dealerIdentity.mlKemKeyId,
+      recipientNodeId: recipient.nodeId,
+      recipientX25519PublicKey: x25519PublicKey,
+      recipientMlKemPublicKey: mlKemPublicKey,
+      ephemeralPublicKey: ephemeral.publicKey, kemCiphertext });
+    key = deliveryKey({ mlKemSharedSecret: mlKemSecret,
+      x25519SharedSecret: x25519Secret, salt, transcriptHash });
+    const aadFields = { ...meta, dealerNodeId: dealerIdentity.nodeId,
+      recipientNodeId: recipient.nodeId,
+      recipientX25519KeyId: keyIdOf(x25519PublicKey),
+      recipientMlKemKeyId: recipient.mlKemKeyId,
+      transcriptHash: transcriptHash.toString('hex') };
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(deliveryAad(aadFields));
     const ciphertext = Buffer.concat([cipher.update(share), cipher.final()]);
-    return signPeerMessage(dealerIdentity, {
+    return signPeerMessageDual(dealerIdentity, {
       type: SHARE_DELIVERY_PROTOCOL, ...meta,
+      recipientNodeId: recipient.nodeId,
+      recipientX25519KeyId: aadFields.recipientX25519KeyId,
+      recipientMlKemKeyId: recipient.mlKemKeyId,
       ephemeralPublicKeyPem:
         ephemeral.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
-      salt: salt.toString('base64'), nonce: nonce.toString('base64'),
+      kemCiphertext: kemCiphertext.toString('base64'),
+      salt: salt.toString('base64'), nonce: iv.toString('base64'),
       ciphertext: ciphertext.toString('base64'),
       tag: cipher.getAuthTag().toString('base64'),
-    });
-  } finally { wipeBuffer(shared); wipeBuffer(key); }
+    }, { now, nonce });
+  } finally {
+    wipeBuffer(x25519Secret); wipeBuffer(mlKemSecret); wipeBuffer(key);
+  }
 }
+
+function decodeField(value, expectedLength, label) {
+  if (typeof value !== 'string' || value.length > 8192) {
+    throw coded(`Invalid share delivery ${label}`,
+      'ZION_DKG_INVALID_DELIVERY');
+  }
+  const bytes = Buffer.from(value, 'base64');
+  if (bytes.length !== expectedLength ||
+      bytes.toString('base64') !== value) {
+    throw coded(`Invalid share delivery ${label}`,
+      'ZION_DKG_INVALID_DELIVERY');
+  }
+  return bytes;
+}
+
+/**
+ * Open a hybrid share delivery. Fail-closed order: dual-signature
+ * verification (Ed25519 AND ML-DSA-65; v1/classical rejected), dealer
+ * pinning, exact payload fields, exact round context (stale epoch /
+ * wrong announcement / wrong indexes rejected), recipient binding
+ * (nodeId, ML-KEM key id, X25519 key id) and strict field formats all
+ * pass BEFORE any decapsulation or decryption is attempted. A tampered
+ * KEM ciphertext then fails AEAD (ML-KEM implicit rejection yields an
+ * unrelated secret), never a fallback.
+ */
 export function decryptShareFromDealer(message, {
-  recipientPrivateKeyPem, epoch, dealerIndex, recipientIndex,
-  announcementHash, expectedDealerNodeId = null, now, maxClockSkewMs,
+  recipientIdentity, recipientX25519PrivateKeyPem, epoch, dealerIndex,
+  recipientIndex, announcementHash, expectedDealerNodeId = null,
+  expectedDealerMlDsaKeyId = undefined,
+  expectedDealerMlKemKeyId = undefined, now, maxClockSkewMs,
 } = {}) {
-  const verified = verifyPeerMessage(message, { now, maxClockSkewMs });
+  if (!isHybridNodeIdentity(recipientIdentity)) {
+    throw coded(
+      'Share recipient identity must be the complete hybrid; ' +
+      'classical-only recipient cannot open hybrid deliveries',
+      'ZION_DKG_INVALID_DELIVERY');
+  }
+  requireMlKemSupport();
+  if (typeof decapsulate !== 'function') {
+    throw coded('ML-KEM decapsulation unavailable on this runtime',
+      'ZION_MLKEM_UNSUPPORTED');
+  }
+  const meta = validateDeliveryMeta({ epoch, dealerIndex, recipientIndex,
+    announcementHash });
+  const verified = verifyPeerMessageDual(message, {
+    now, maxClockSkewMs, expectedMlDsaKeyId: expectedDealerMlDsaKeyId,
+    expectedMlKemKeyId: expectedDealerMlKemKeyId });
   if (!verified.ok) {
     throw coded(`Share delivery rejected: ${verified.reason}`,
       'ZION_DKG_INVALID_DELIVERY');
@@ -497,28 +748,70 @@ export function decryptShareFromDealer(message, {
       'ZION_DKG_INVALID_DELIVERY');
   }
   const p = verified.payload;
-  const meta = { epoch, dealerIndex, recipientIndex, announcementHash };
-  if (p.type !== SHARE_DELIVERY_PROTOCOL ||
+  if (Reflect.ownKeys(p).length !== DELIVERY_PAYLOAD_FIELDS.length ||
+      Reflect.ownKeys(p).some((k) => !DELIVERY_PAYLOAD_FIELDS.includes(k)) ||
+      p.type !== SHARE_DELIVERY_PROTOCOL ||
       canonical({ epoch: p.epoch, dealerIndex: p.dealerIndex,
         recipientIndex: p.recipientIndex,
         announcementHash: p.announcementHash }) !== canonical(meta)) {
     throw coded('Share delivery does not match the expected round',
       'ZION_DKG_INVALID_DELIVERY');
   }
-  let shared; let key;
+  let x25519PrivateKey;
   try {
-    shared = diffieHellman({
-      privateKey: parseX25519(recipientPrivateKeyPem, 'private'),
-      publicKey: parseX25519(p.ephemeralPublicKeyPem, 'public'),
-    });
-    key = Buffer.from(hkdfSync('sha256', shared,
-      Buffer.from(p.salt, 'base64'), deliveryAad(meta), 32));
-    const decipher = createDecipheriv('aes-256-gcm', key,
-      Buffer.from(p.nonce, 'base64'));
-    decipher.setAAD(deliveryAad(meta));
-    decipher.setAuthTag(Buffer.from(p.tag, 'base64'));
-    const share = Buffer.concat([
-      decipher.update(Buffer.from(p.ciphertext, 'base64')),
+    x25519PrivateKey = parseX25519(recipientX25519PrivateKeyPem, 'private');
+  } catch {
+    throw coded('Invalid recipient X25519 private key',
+      'ZION_DKG_INVALID_DELIVERY');
+  }
+  const recipientX25519PublicKey = createPublicKey(x25519PrivateKey);
+  if (p.recipientNodeId !== recipientIdentity.nodeId ||
+      p.recipientMlKemKeyId !== recipientIdentity.mlKemKeyId ||
+      p.recipientX25519KeyId !== keyIdOf(recipientX25519PublicKey)) {
+    throw coded('Share delivery is bound to a different recipient',
+      'ZION_DKG_INVALID_DELIVERY');
+  }
+  const kemCiphertext = decodeField(p.kemCiphertext,
+    MLKEM768_CIPHERTEXT_BYTES, 'kemCiphertext');
+  const salt = decodeField(p.salt, 32, 'salt');
+  const iv = decodeField(p.nonce, 12, 'nonce');
+  const ciphertext = decodeField(p.ciphertext, SCALAR_BYTES, 'ciphertext');
+  const tag = decodeField(p.tag, 16, 'tag');
+  let ephemeralPublicKey;
+  try {
+    ephemeralPublicKey = parseX25519(p.ephemeralPublicKeyPem, 'public');
+  } catch {
+    throw coded('Invalid share delivery ephemeral key',
+      'ZION_DKG_INVALID_DELIVERY');
+  }
+  let x25519Secret; let mlKemSecret; let key;
+  try {
+    x25519Secret = x25519Shared(x25519PrivateKey, ephemeralPublicKey);
+    mlKemSecret = decapsulate(recipientIdentity.mlKemPrivateKey,
+      kemCiphertext);
+    if (mlKemSecret.length !== 32) {
+      throw coded('ML-KEM decapsulation failed',
+        'ZION_DKG_INVALID_DELIVERY');
+    }
+    const transcriptHash = deliveryTranscriptHash({
+      meta, dealerNodeId: verified.nodeId,
+      dealerMlDsaKeyId: verified.mlDsaKeyId,
+      dealerMlKemKeyId: verified.mlKemKeyId,
+      recipientNodeId: recipientIdentity.nodeId,
+      recipientX25519PublicKey,
+      recipientMlKemPublicKey:
+        parseMlKemPublic(recipientIdentity.mlKemPublicKeyPem),
+      ephemeralPublicKey, kemCiphertext });
+    key = deliveryKey({ mlKemSharedSecret: mlKemSecret,
+      x25519SharedSecret: x25519Secret, salt, transcriptHash });
+    const decipher = createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAAD(deliveryAad({ ...meta, dealerNodeId: verified.nodeId,
+      recipientNodeId: recipientIdentity.nodeId,
+      recipientX25519KeyId: p.recipientX25519KeyId,
+      recipientMlKemKeyId: p.recipientMlKemKeyId,
+      transcriptHash: transcriptHash.toString('hex') }));
+    decipher.setAuthTag(tag);
+    const share = Buffer.concat([decipher.update(ciphertext),
       decipher.final()]);
     scalarFromBuffer(share);
     return share;
@@ -526,10 +819,24 @@ export function decryptShareFromDealer(message, {
     if (error.code) throw error;
     throw coded('Share delivery decryption failed',
       'ZION_DKG_INVALID_DELIVERY');
-  } finally { wipeBuffer(shared); wipeBuffer(key); }
+  } finally {
+    wipeBuffer(x25519Secret); wipeBuffer(mlKemSecret); wipeBuffer(key);
+  }
 }
-export const dkgAnnouncementHash = (announcement) =>
-  sha256hex(canonical(announcement.payload));
+/** Hash binding the announcement payload to the dealer's hybrid ids,
+ *  so a delivery cannot be transplanted to another dealer's round. */
+export const dkgAnnouncementHash = (announcement) => {
+  if (!announcement || announcement.version !== 2 ||
+      !/^[a-f0-9]{64}$/.test(announcement.nodeId ?? '') ||
+      !/^[a-f0-9]{64}$/.test(announcement.mlDsaKeyId ?? '') ||
+      !/^[a-f0-9]{64}$/.test(announcement.mlKemKeyId ?? '') ||
+      !announcement.payload) {
+    throw new TypeError('Dual-signed DKG announcement required');
+  }
+  return sha256hex(canonical({ protocol: DKG_PROTOCOL,
+    nodeId: announcement.nodeId, mlDsaKeyId: announcement.mlDsaKeyId,
+    mlKemKeyId: announcement.mlKemKeyId, payload: announcement.payload }));
+};
 
 // --- Share at rest (AEAD + metadata AAD + stale-epoch rejection) ---
 const AT_REST_FIELDS = ['protocol', 'metadata', 'nonce', 'ciphertext', 'tag'];
