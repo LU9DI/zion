@@ -13,6 +13,7 @@ import {
   finalizeDkg, applyDkgRefresh, reconstructDkgSecret,
   encryptShareForRecipient, decryptShareFromDealer, dkgAnnouncementHash,
   sealShareAtRest, openShareAtRest, withShareAtRest, wipeBuffer,
+  createQualifiedSetAttestation, verifyQualifiedSetAgreement,
   DKG_MODP14_PRIME_HEX,
 } from '../src/dkg-share.js';
 
@@ -243,4 +244,94 @@ test('dkg refresh: non-zero-constant dealing cannot change the secret', () => {
     receivedShares: new Map(INDEXES.map((dealerIndex) =>
       [dealerIndex, rogue[dealerIndex - 1].shares.get(1)])) }),
   (e) => e.code === 'ZION_DKG_INVALID_DEALING');
+});
+
+// --- Qualified-set agreement: split-brain must fail closed ---
+function attestAll({ identities, finalizeFor }) {
+  const results = INDEXES.map((i) => finalizeFor(i));
+  const attestations = INDEXES.map((i) =>
+    createQualifiedSetAttestation({ identity: identities.get(i),
+      myIndex: i, finalized: results[i - 1] }));
+  return { results, attestations };
+}
+
+test('dkg agreement: unanimous attestations reach quorum', () => {
+  const round = runRound();
+  const { results, attestations } = attestAll(round);
+  const proof = verifyQualifiedSetAgreement({ attestations,
+    finalized: results[0],
+    expectedNodeIds: round.expectedDealerNodeIds });
+  assert.equal(proof.agreed, true);
+  assert.equal(proof.quorum, 3); // max(threshold 3, majority of 5)
+  assert.deepEqual(proof.attestingIndexes, INDEXES);
+  assert.deepEqual(proof.dissentingIndexes, []);
+  assert.equal(proof.transcriptHash, results[0].transcriptHash);
+});
+
+test('dkg agreement: split-brain views cannot both agree', () => {
+  const round = runRound();
+  // Node 1 sees dealer 5's share corrupted: qualified [1..4], other
+  // nodes qualify [1..5]. Both finalize locally (the old residual).
+  const split = round.finalizeFor(1, (shares) => {
+    const bad = Buffer.from(shares.get(5)); bad[100] ^= 1;
+    shares.set(5, bad);
+  });
+  const { results, attestations } = attestAll(round);
+  assert.notEqual(split.groupKeyId, results[0].groupKeyId);
+  const withSplit = [createQualifiedSetAttestation({
+    identity: round.identities.get(1), myIndex: 1, finalized: split }),
+  ...attestations.slice(1)];
+  // Majority view still agrees, dissent is reported, not hidden.
+  const proof = verifyQualifiedSetAgreement({ attestations: withSplit,
+    finalized: results[1],
+    expectedNodeIds: round.expectedDealerNodeIds });
+  assert.deepEqual(proof.attestingIndexes, [2, 3, 4, 5]);
+  assert.deepEqual(proof.dissentingIndexes, [1]);
+  // The minority/split view itself can never reach quorum.
+  assert.throws(() => verifyQualifiedSetAgreement({
+    attestations: withSplit, finalized: split,
+    expectedNodeIds: round.expectedDealerNodeIds }),
+  (e) => e.code === 'ZION_DKG_NO_AGREEMENT');
+});
+
+test('dkg agreement: below quorum, forged signer, replay, equivocation', () => {
+  const round = runRound();
+  const { results, attestations } = attestAll(round);
+  const expectedNodeIds = round.expectedDealerNodeIds;
+  // Below quorum (2 of 5) refuses.
+  assert.throws(() => verifyQualifiedSetAgreement({
+    attestations: attestations.slice(0, 2), finalized: results[0],
+    expectedNodeIds }), (e) => e.code === 'ZION_DKG_NO_AGREEMENT');
+  // Quorum floor cannot be lowered by the caller.
+  assert.throws(() => verifyQualifiedSetAgreement({ attestations,
+    finalized: results[0], expectedNodeIds, minAttestations: 2 }),
+  /minAttestations must be in 3\.\.5/);
+  // Forged attestation: outsider identity claiming participant 1.
+  const forged = createQualifiedSetAttestation({
+    identity: createNodeIdentity(), myIndex: 1, finalized: results[0] });
+  const proof = verifyQualifiedSetAgreement({
+    attestations: [forged, ...attestations.slice(1)],
+    finalized: results[0], expectedNodeIds });
+  assert.deepEqual(proof.attestingIndexes, [2, 3, 4, 5]);
+  assert.equal(proof.rejectedAttestations, 1);
+  // Identical replay counts once, never inflates quorum.
+  assert.throws(() => verifyQualifiedSetAgreement({
+    attestations: [attestations[0], attestations[0], attestations[1]],
+    finalized: results[0], expectedNodeIds }),
+  (e) => e.code === 'ZION_DKG_NO_AGREEMENT');
+  // Equivocation: participant 1 attests both views -> abort even
+  // though a matching quorum exists.
+  const split = round.finalizeFor(1, (shares) => {
+    const bad = Buffer.from(shares.get(5)); bad[100] ^= 1;
+    shares.set(5, bad);
+  });
+  const second = createQualifiedSetAttestation({
+    identity: round.identities.get(1), myIndex: 1, finalized: split });
+  assert.throws(() => verifyQualifiedSetAgreement({
+    attestations: [...attestations, second], finalized: results[0],
+    expectedNodeIds }), (e) => e.code === 'ZION_DKG_EQUIVOCATION');
+  // Unpinned participant identity map is refused outright.
+  assert.throws(() => verifyQualifiedSetAgreement({ attestations,
+    finalized: results[0], expectedNodeIds: new Map([[1,
+      expectedNodeIds.get(1)]]) }), /must pin participant 2/);
 });
