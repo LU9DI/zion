@@ -1,27 +1,38 @@
 # DKG share-at-rest threat model (issue #262, item 3)
 
 Status: **implementation landed in `src/dkg-share.js` (Feldman VSS
-DKG over RFC 3526 MODP-2048, dealer-signed announcements, X25519+
-HKDF+AES-256-GCM share delivery, proactive zero-constant refresh,
+DKG over RFC 3526 MODP-2048, proactive zero-constant refresh,
 AES-256-GCM share-at-rest with metadata AAD, fail-closed stale-epoch
 rejection, plaintext wipe via `withShareAtRest`; tests in
 `test/dkg-share.test.js` with fresh locally generated material).
+PQ residuals closed 2026-12-22 (breaking v2, no classical fallback):
+announcements/commitments are dual-signed Ed25519+ML-DSA-65 in the
+hybrid envelope (`zion-dkg-feldman-v2-dual-pq`; an Ed25519-only v1
+announcement is a rejected downgrade, dealer ML-DSA/ML-KEM key ids
+are pinnable per dealer), and share delivery is hybrid ephemeral
+X25519 + ML-KEM-768 (`zion-dkg-share-delivery-v2-hybrid-mlkem768-
+x25519`; HKDF-SHA-256 over ss_mlkem || ss_x25519, transcript-bound
+info/AAD, dealer dual-signed; stale epoch/wrong context/recipient
+binding are rejected before any decapsulation, tampered KEM
+ciphertext fails AEAD), and qualified-set agreement attestations
+(merged in #267 as Ed25519-only) are dual-signed in the same envelope
+(`zion-dkg-qualified-set-v2-dual-pq`) with mandatory per-participant
+nodeId + ML-DSA/ML-KEM hybrid pins; v1/stripped/substituted-PQ
+attestations never count toward quorum. Classical-only
+dealer/recipient/attester identities are refused at construction.
 Item 3 is still NOT closed for the historical material**: the 3 old
 seeds remain absent, no stale-share test against them can run, and
 declaring that loss + pre-declaring a new round (manifest + hash) is
-an operator decision. No seeds were invented. Qualified-set
-agreement now lives in `src/dkg-share.js`
-(`createQualifiedSetAttestation`/`verifyQualifiedSetAgreement`):
-participant-signed attestations pinning epoch/qualified set/
-transcript/group, quorum = max(threshold, majority) (caller may
-only raise it), signer bound to the expected participant->nodeId
-map, equivocation aborts, dissent is reported; only the gossip
-transport remains the caller's. A locally finalized share must not
-be used before agreement passes. Residuals: polynomial coefficients
-exist transiently as BigInts,
-which JS cannot zeroize; threshold-many old shares still reconstruct
-the same secret after refresh, so stale shares remain live secrets
-until destroyed. No side-channel/FIPS claim.
+an operator decision. No seeds were invented. Residuals: the Feldman
+group itself is classical MODP-2048 discrete log, so commitments are
+not post-quantum (VSS group migration is a separate slice); gossip
+transport for announcements/deliveries/attestations remains the
+caller's problem (authentication, quorum and equivocation rules are
+in `src/dkg-share.js`); polynomial coefficients
+exist transiently as BigInts, which JS cannot zeroize; threshold-many
+old shares still reconstruct the same secret after refresh, so stale
+shares remain live secrets until destroyed. No side-channel/FIPS
+claim.
 
 ## What is missing (blocking evidence)
 

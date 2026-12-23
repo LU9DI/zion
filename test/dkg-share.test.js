@@ -5,15 +5,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { createNodeIdentity } from '../src/peer-security.js';
-import { generateFileKeyRecipientIdentity }
-  from '../src/file-key-sharing.js';
+import {
+  createNodeIdentity, createDualNodeIdentity, signPeerMessage,
+  signPeerMessageDual,
+} from '../src/peer-security.js';
 import {
   createDkgDealing, verifyDkgAnnouncement, verifyShareAgainstCommitments,
   finalizeDkg, applyDkgRefresh, reconstructDkgSecret,
   encryptShareForRecipient, decryptShareFromDealer, dkgAnnouncementHash,
-  sealShareAtRest, openShareAtRest, withShareAtRest, wipeBuffer,
+  dkgShareRecipient, generateDkgDeliveryKeyPair, SHARE_DELIVERY_PROTOCOL,
   createQualifiedSetAttestation, verifyQualifiedSetAgreement,
+  sealShareAtRest, openShareAtRest, withShareAtRest, wipeBuffer,
   DKG_MODP14_PRIME_HEX,
 } from '../src/dkg-share.js';
 
@@ -31,12 +33,15 @@ test('dkg group: exact RFC 3526 MODP-2048 prime, g=4 in order-q subgroup', () =>
 const THRESHOLD = 3;
 
 function runRound(epoch = 1) {
-  const identities = new Map(INDEXES.map((i) => [i, createNodeIdentity()]));
+  const identities = new Map(INDEXES.map((i) => [i, createDualNodeIdentity()]));
   const dealings = new Map(INDEXES.map((dealerIndex) => [dealerIndex,
     createDkgDealing({ epoch, dealerIndex, threshold: THRESHOLD,
       participantIndexes: INDEXES, identity: identities.get(dealerIndex) })]));
   const expectedDealerNodeIds = new Map(INDEXES.map((i) =>
     [i, identities.get(i).nodeId]));
+  const expectedDealerHybridIds = new Map(INDEXES.map((i) => [i, {
+    mlDsaKeyId: identities.get(i).mlDsaKeyId,
+    mlKemKeyId: identities.get(i).mlKemKeyId }]));
   const finalizeFor = (myIndex, mutate = null) => {
     const receivedShares = new Map(INDEXES.map((dealerIndex) =>
       [dealerIndex, dealings.get(dealerIndex).shares.get(myIndex)]));
@@ -44,9 +49,10 @@ function runRound(epoch = 1) {
     return finalizeDkg({ epoch, threshold: THRESHOLD,
       participantIndexes: INDEXES, myIndex,
       announcements: INDEXES.map((i) => dealings.get(i).announcement),
-      receivedShares, expectedDealerNodeIds });
+      receivedShares, expectedDealerNodeIds, expectedDealerHybridIds });
   };
-  return { identities, dealings, expectedDealerNodeIds, finalizeFor };
+  return { identities, dealings, expectedDealerNodeIds,
+    expectedDealerHybridIds, finalizeFor };
 }
 
 test('dkg: 5 dealers t=3 finalize, agree transcript/group, reconstruct', () => {
@@ -98,12 +104,19 @@ test('dkg: bad share disqualifies dealer; too few qualified aborts', () => {
   }), (e) => e.code === 'ZION_DKG_ABORTED');
 });
 
-test('dkg: announcement bound to round, dealer identity and epoch', () => {
-  const { dealings, expectedDealerNodeIds } = runRound();
+test('dkg: announcement dual-signed, bound to round/dealer/epoch, no downgrade', () => {
+  const { identities, dealings, expectedDealerNodeIds,
+    expectedDealerHybridIds } = runRound();
   const announcement = dealings.get(2).announcement;
+  assert.equal(announcement.version, 2);
+  assert.ok(announcement.mlDsaSignature);
   const base = { epoch: 1, threshold: THRESHOLD,
-    participantIndexes: INDEXES, expectedDealerNodeIds };
-  assert.equal(verifyDkgAnnouncement(announcement, base).dealerIndex, 2);
+    participantIndexes: INDEXES, expectedDealerNodeIds,
+    expectedDealerHybridIds };
+  const verified = verifyDkgAnnouncement(announcement, base);
+  assert.equal(verified.dealerIndex, 2);
+  assert.equal(verified.dealerMlDsaKeyId, identities.get(2).mlDsaKeyId);
+  assert.equal(verified.dealerMlKemKeyId, identities.get(2).mlKemKeyId);
   assert.throws(() => verifyDkgAnnouncement(announcement,
     { ...base, epoch: 2 }), (e) => e.code === 'ZION_DKG_INVALID_DEALING');
   const wrongDealer = new Map(expectedDealerNodeIds);
@@ -111,45 +124,136 @@ test('dkg: announcement bound to round, dealer identity and epoch', () => {
   assert.throws(() => verifyDkgAnnouncement(announcement,
     { ...base, expectedDealerNodeIds: wrongDealer }),
   (e) => e.code === 'ZION_DKG_INVALID_DEALING');
+  // Substituted PQ key under the same nodeId: pin mismatch rejects.
+  const wrongHybrid = new Map(expectedDealerHybridIds);
+  wrongHybrid.set(2, { mlDsaKeyId: identities.get(3).mlDsaKeyId,
+    mlKemKeyId: identities.get(2).mlKemKeyId });
+  assert.throws(() => verifyDkgAnnouncement(announcement,
+    { ...base, expectedDealerHybridIds: wrongHybrid }),
+  (e) => e.code === 'ZION_DKG_INVALID_DEALING');
   const tampered = { ...announcement,
     payload: { ...announcement.payload,
       commitments: announcement.payload.commitments.map(
         (c, i) => (i === 0 ? '00'.repeat(255) + '04' : c)) } };
   assert.throws(() => verifyDkgAnnouncement(tampered, base),
     (e) => e.code === 'ZION_DKG_INVALID_DEALING');
+  // Downgrade 1: Ed25519-only v1 announcement with the same payload.
+  const classical = createNodeIdentity();
+  const v1 = signPeerMessage(classical, announcement.payload);
+  assert.equal(v1.version, 1);
+  assert.throws(() => verifyDkgAnnouncement(v1, base),
+    (e) => e.code === 'ZION_DKG_INVALID_DEALING');
+  // Downgrade 2: strip the ML-DSA signature / relabel version.
+  const { mlDsaSignature, ...stripped } = announcement;
+  assert.throws(() => verifyDkgAnnouncement(stripped, base),
+    (e) => e.code === 'ZION_DKG_INVALID_DEALING');
+  assert.throws(() => verifyDkgAnnouncement(
+    { ...announcement, version: 1 }, base),
+  (e) => e.code === 'ZION_DKG_INVALID_DEALING');
+  // Classical-only identity cannot deal at all.
+  assert.throws(() => createDkgDealing({ epoch: 1, dealerIndex: 1,
+    threshold: THRESHOLD, participantIndexes: INDEXES,
+    identity: classical }), TypeError);
 });
 
-test('dkg: share delivery is dealer-signed, encrypted, round-bound', () => {
+test('dkg: share delivery hybrid X25519+ML-KEM-768, dual-signed, round-bound', () => {
   const { identities, dealings } = runRound();
-  const recipient = generateFileKeyRecipientIdentity();
+  const deliveryKeys = generateDkgDeliveryKeyPair();
+  const recipient = dkgShareRecipient(identities.get(2),
+    deliveryKeys.publicKeyPem);
   const announcement = dealings.get(4).announcement;
   const share = dealings.get(4).shares.get(2);
-  const message = encryptShareForRecipient({ share,
-    recipientPublicKeyPem: recipient.publicKeyPem,
+  const hash = dkgAnnouncementHash(announcement);
+  // Announcement hash binds the dealer's hybrid ids, not just payload.
+  assert.notEqual(dkgAnnouncementHash(
+    { ...announcement, mlDsaKeyId: identities.get(3).mlDsaKeyId }), hash);
+  assert.throws(() => dkgAnnouncementHash(
+    { version: 1, nodeId: announcement.nodeId, payload: announcement.payload }),
+  TypeError);
+  const message = encryptShareForRecipient({ share, recipient,
     dealerIdentity: identities.get(4), epoch: 1, dealerIndex: 4,
-    recipientIndex: 2, announcementHash: dkgAnnouncementHash(announcement) });
+    recipientIndex: 2, announcementHash: hash });
+  assert.equal(message.version, 2);
+  assert.ok(message.mlDsaSignature);
+  assert.equal(message.payload.type, SHARE_DELIVERY_PROTOCOL);
+  assert.equal(Buffer.from(message.payload.kemCiphertext, 'base64').length,
+    1088);
   assert.ok(!JSON.stringify(message).includes(share.toString('base64')));
-  const opened = decryptShareFromDealer(message, {
-    recipientPrivateKeyPem: recipient.privateKeyPem, epoch: 1,
-    dealerIndex: 4, recipientIndex: 2,
-    announcementHash: dkgAnnouncementHash(announcement),
-    expectedDealerNodeId: identities.get(4).nodeId });
-  assert.deepEqual(opened, share);
-  assert.throws(() => decryptShareFromDealer(message, {
-    recipientPrivateKeyPem: recipient.privateKeyPem, epoch: 2,
-    dealerIndex: 4, recipientIndex: 2,
-    announcementHash: dkgAnnouncementHash(announcement) }),
+  const open = (msg, overrides = {}) => decryptShareFromDealer(msg, {
+    recipientIdentity: identities.get(2),
+    recipientX25519PrivateKeyPem: deliveryKeys.privateKeyPem, epoch: 1,
+    dealerIndex: 4, recipientIndex: 2, announcementHash: hash,
+    expectedDealerNodeId: identities.get(4).nodeId,
+    expectedDealerMlDsaKeyId: identities.get(4).mlDsaKeyId,
+    expectedDealerMlKemKeyId: identities.get(4).mlKemKeyId, ...overrides });
+  assert.deepEqual(open(message), share);
+  // Stale epoch / wrong context rejected before decryption.
+  for (const overrides of [{ epoch: 2 }, { recipientIndex: 3 },
+    { dealerIndex: 3 },
+    { announcementHash: dkgAnnouncementHash(dealings.get(3).announcement) },
+    { expectedDealerNodeId: identities.get(3).nodeId },
+    { expectedDealerMlDsaKeyId: identities.get(3).mlDsaKeyId }]) {
+    assert.throws(() => open(message, overrides),
+      (e) => e.code === 'ZION_DKG_INVALID_DELIVERY');
+  }
+  // Wrong recipient identity / wrong X25519 private key.
+  assert.throws(() => open(message,
+    { recipientIdentity: identities.get(3) }),
   (e) => e.code === 'ZION_DKG_INVALID_DELIVERY');
-  const other = generateFileKeyRecipientIdentity();
-  assert.throws(() => decryptShareFromDealer(message, {
-    recipientPrivateKeyPem: other.privateKeyPem, epoch: 1,
-    dealerIndex: 4, recipientIndex: 2,
-    announcementHash: dkgAnnouncementHash(announcement) }),
+  const otherKeys = generateDkgDeliveryKeyPair();
+  assert.throws(() => open(message,
+    { recipientX25519PrivateKeyPem: otherKeys.privateKeyPem }),
   (e) => e.code === 'ZION_DKG_INVALID_DELIVERY');
+  // Tamper at the crypto layer: re-sign mutated payloads with the real
+  // dealer identity so only the KEM/AEAD/transcript checks can catch it.
+  const flip = (s) => {
+    const b = Buffer.from(s, 'base64'); b[0] ^= 1;
+    return b.toString('base64');
+  };
+  const resign = (payload) =>
+    signPeerMessageDual(identities.get(4), payload);
+  for (const payload of [
+    { ...message.payload, kemCiphertext: flip(message.payload.kemCiphertext) },
+    { ...message.payload, ciphertext: flip(message.payload.ciphertext) },
+    { ...message.payload, tag: flip(message.payload.tag) },
+    { ...message.payload, salt: flip(message.payload.salt) },
+    { ...message.payload, epoch: 2 },
+  ]) {
+    assert.throws(() => open(resign(payload)),
+      (e) => e.code === 'ZION_DKG_INVALID_DELIVERY');
+  }
+  // Downgrade: strip KEM ciphertext (re-signed) or classical v1 envelope.
+  const { kemCiphertext, ...noKem } = message.payload;
+  assert.throws(() => open(resign(noKem)),
+    (e) => e.code === 'ZION_DKG_INVALID_DELIVERY');
+  const classical = createNodeIdentity();
+  const v1 = signPeerMessage(classical, {
+    type: 'zion-dkg-share-delivery-v1', epoch: 1, dealerIndex: 4,
+    recipientIndex: 2, announcementHash: hash,
+    ephemeralPublicKeyPem: deliveryKeys.publicKeyPem,
+    salt: message.payload.salt, nonce: message.payload.nonce,
+    ciphertext: message.payload.ciphertext, tag: message.payload.tag });
+  assert.throws(() => open(v1),
+    (e) => e.code === 'ZION_DKG_INVALID_DELIVERY');
+  const { mlDsaSignature, ...stripped } = message;
+  assert.throws(() => open(stripped),
+    (e) => e.code === 'ZION_DKG_INVALID_DELIVERY');
+  // Classical-only dealer / recipient refused at construction.
+  assert.throws(() => encryptShareForRecipient({ share, recipient,
+    dealerIdentity: classical, epoch: 1, dealerIndex: 4,
+    recipientIndex: 2, announcementHash: hash }), TypeError);
+  assert.throws(() => dkgShareRecipient(classical,
+    deliveryKeys.publicKeyPem), TypeError);
+  assert.throws(() => encryptShareForRecipient({ share,
+    recipient: { nodeId: identities.get(2).nodeId,
+      x25519PublicKeyPem: deliveryKeys.publicKeyPem },
+    dealerIdentity: identities.get(4), epoch: 1, dealerIndex: 4,
+    recipientIndex: 2, announcementHash: hash }), TypeError);
 });
 
 test('dkg refresh: epoch+1, same secret, stale share rejected at rest', async () => {
-  const { identities, finalizeFor, expectedDealerNodeIds } = runRound();
+  const { identities, finalizeFor, expectedDealerNodeIds,
+    expectedDealerHybridIds } = runRound();
   const before = INDEXES.map((i) => finalizeFor(i));
   const secretBefore = reconstructDkgSecret(
     before.slice(0, 3).map((r) => ({ index: r.index, share: r.share })),
@@ -163,7 +267,7 @@ test('dkg refresh: epoch+1, same secret, stale share rejected at rest', async ()
     receivedShares: new Map(INDEXES.map((dealerIndex) =>
       [dealerIndex, refreshDealings.get(dealerIndex).shares
         .get(current.index)])),
-    expectedDealerNodeIds }));
+    expectedDealerNodeIds, expectedDealerHybridIds }));
   for (const r of after) {
     assert.equal(r.epoch, 2);
     assert.equal(r.groupPublicKey, before[0].groupPublicKey);
@@ -260,7 +364,8 @@ test('dkg agreement: unanimous attestations reach quorum', () => {
   const { results, attestations } = attestAll(round);
   const proof = verifyQualifiedSetAgreement({ attestations,
     finalized: results[0],
-    expectedNodeIds: round.expectedDealerNodeIds });
+    expectedNodeIds: round.expectedDealerNodeIds,
+    expectedHybridIds: round.expectedDealerHybridIds });
   assert.equal(proof.agreed, true);
   assert.equal(proof.quorum, 3); // max(threshold 3, majority of 5)
   assert.deepEqual(proof.attestingIndexes, INDEXES);
@@ -269,7 +374,8 @@ test('dkg agreement: unanimous attestations reach quorum', () => {
   // Caller may raise the floor to unanimity; 4 of 5 then refuses.
   assert.throws(() => verifyQualifiedSetAgreement({
     attestations: attestations.slice(0, 4), finalized: results[0],
-    expectedNodeIds: round.expectedDealerNodeIds, minAttestations: 5 }),
+    expectedNodeIds: round.expectedDealerNodeIds,
+    expectedHybridIds: round.expectedDealerHybridIds, minAttestations: 5 }),
   (e) => e.code === 'ZION_DKG_NO_AGREEMENT');
 });
 
@@ -289,13 +395,15 @@ test('dkg agreement: split-brain views cannot both agree', () => {
   // Majority view still agrees, dissent is reported, not hidden.
   const proof = verifyQualifiedSetAgreement({ attestations: withSplit,
     finalized: results[1],
-    expectedNodeIds: round.expectedDealerNodeIds });
+    expectedNodeIds: round.expectedDealerNodeIds,
+    expectedHybridIds: round.expectedDealerHybridIds });
   assert.deepEqual(proof.attestingIndexes, [2, 3, 4, 5]);
   assert.deepEqual(proof.dissentingIndexes, [1]);
   // The minority/split view itself can never reach quorum.
   assert.throws(() => verifyQualifiedSetAgreement({
     attestations: withSplit, finalized: split,
-    expectedNodeIds: round.expectedDealerNodeIds }),
+    expectedNodeIds: round.expectedDealerNodeIds,
+    expectedHybridIds: round.expectedDealerHybridIds }),
   (e) => e.code === 'ZION_DKG_NO_AGREEMENT');
 });
 
@@ -303,26 +411,28 @@ test('dkg agreement: below quorum, forged signer, replay, equivocation', () => {
   const round = runRound();
   const { results, attestations } = attestAll(round);
   const expectedNodeIds = round.expectedDealerNodeIds;
+  const expectedHybridIds = round.expectedDealerHybridIds;
   // Below quorum (2 of 5) refuses.
   assert.throws(() => verifyQualifiedSetAgreement({
     attestations: attestations.slice(0, 2), finalized: results[0],
-    expectedNodeIds }), (e) => e.code === 'ZION_DKG_NO_AGREEMENT');
+    expectedNodeIds, expectedHybridIds }), (e) => e.code === 'ZION_DKG_NO_AGREEMENT');
   // Quorum floor cannot be lowered by the caller.
   assert.throws(() => verifyQualifiedSetAgreement({ attestations,
-    finalized: results[0], expectedNodeIds, minAttestations: 2 }),
+    finalized: results[0], expectedNodeIds, expectedHybridIds,
+    minAttestations: 2 }),
   /minAttestations must be in 3\.\.5/);
   // Forged attestation: outsider identity claiming participant 1.
   const forged = createQualifiedSetAttestation({
-    identity: createNodeIdentity(), myIndex: 1, finalized: results[0] });
+    identity: createDualNodeIdentity(), myIndex: 1, finalized: results[0] });
   const proof = verifyQualifiedSetAgreement({
     attestations: [forged, ...attestations.slice(1)],
-    finalized: results[0], expectedNodeIds });
+    finalized: results[0], expectedNodeIds, expectedHybridIds });
   assert.deepEqual(proof.attestingIndexes, [2, 3, 4, 5]);
   assert.equal(proof.rejectedAttestations, 1);
   // Identical replay counts once, never inflates quorum.
   assert.throws(() => verifyQualifiedSetAgreement({
     attestations: [attestations[0], attestations[0], attestations[1]],
-    finalized: results[0], expectedNodeIds }),
+    finalized: results[0], expectedNodeIds, expectedHybridIds }),
   (e) => e.code === 'ZION_DKG_NO_AGREEMENT');
   // Equivocation: participant 1 attests both views -> abort even
   // though a matching quorum exists.
@@ -334,9 +444,33 @@ test('dkg agreement: below quorum, forged signer, replay, equivocation', () => {
     identity: round.identities.get(1), myIndex: 1, finalized: split });
   assert.throws(() => verifyQualifiedSetAgreement({
     attestations: [...attestations, second], finalized: results[0],
-    expectedNodeIds }), (e) => e.code === 'ZION_DKG_EQUIVOCATION');
-  // Unpinned participant identity map is refused outright.
+    expectedNodeIds, expectedHybridIds }), (e) => e.code === 'ZION_DKG_EQUIVOCATION');
+  // Unpinned participant identity/hybrid maps are refused outright.
   assert.throws(() => verifyQualifiedSetAgreement({ attestations,
-    finalized: results[0], expectedNodeIds: new Map([[1,
-      expectedNodeIds.get(1)]]) }), /must pin participant 2/);
+    finalized: results[0], expectedHybridIds,
+    expectedNodeIds: new Map([[1, expectedNodeIds.get(1)]]) }),
+  /must pin participant 2/);
+  assert.throws(() => verifyQualifiedSetAgreement({ attestations,
+    finalized: results[0], expectedNodeIds }),
+  /expectedHybridIds must pin participant 1/);
+  // Downgrade: classical identity cannot attest; an Ed25519-only v1
+  // attestation and a stripped-ML-DSA dual attestation never count.
+  assert.throws(() => createQualifiedSetAttestation({
+    identity: createNodeIdentity(), myIndex: 1, finalized: results[0] }),
+  TypeError);
+  const v1 = signPeerMessage(createNodeIdentity(), attestations[0].payload);
+  const { mlDsaSignature, ...stripped } = attestations[1];
+  const proof2 = verifyQualifiedSetAgreement({
+    attestations: [v1, stripped, ...attestations.slice(2)],
+    finalized: results[0], expectedNodeIds, expectedHybridIds });
+  assert.deepEqual(proof2.attestingIndexes, [3, 4, 5]);
+  assert.equal(proof2.rejectedAttestations, 2);
+  // Substituted PQ pin for participant 1 rejects its attestation.
+  const wrongHybrid = new Map(expectedHybridIds);
+  wrongHybrid.set(1, { mlDsaKeyId: round.identities.get(2).mlDsaKeyId,
+    mlKemKeyId: round.identities.get(1).mlKemKeyId });
+  assert.throws(() => verifyQualifiedSetAgreement({
+    attestations: attestations.slice(0, 3), finalized: results[0],
+    expectedNodeIds, expectedHybridIds: wrongHybrid }),
+  (e) => e.code === 'ZION_DKG_NO_AGREEMENT');
 });
