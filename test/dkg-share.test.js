@@ -266,6 +266,11 @@ test('dkg agreement: unanimous attestations reach quorum', () => {
   assert.deepEqual(proof.attestingIndexes, INDEXES);
   assert.deepEqual(proof.dissentingIndexes, []);
   assert.equal(proof.transcriptHash, results[0].transcriptHash);
+  // Caller may raise the floor to unanimity; 4 of 5 then refuses.
+  assert.throws(() => verifyQualifiedSetAgreement({
+    attestations: attestations.slice(0, 4), finalized: results[0],
+    expectedNodeIds: round.expectedDealerNodeIds, minAttestations: 5 }),
+  (e) => e.code === 'ZION_DKG_NO_AGREEMENT');
 });
 
 test('dkg agreement: split-brain views cannot both agree', () => {
