@@ -51,7 +51,7 @@ jobs:
             --manifest-out=evidence-manifest-${{ matrix.role }}.json
       - name: Upload window evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zion-canary-cloud-${{ github.run_id }}-${{ matrix.role }}
           path: |
