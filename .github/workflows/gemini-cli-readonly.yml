@@ -1,43 +1,59 @@
-# Trava/revisão até 2026-12-31: manter permissions.contents=read e reavaliar
-# modelo/fallback após 2026-12-31. Erro transitório (503/429) não deve pintar
-# o job de vermelho: continue-on-error somente nas etapas de API do Gemini.
-name: Read-only Gemini CLI review
+# Liberado por Lucas em 2026-12-31: Gemini pode comentar issues/PRs, propor
+# mudanças via PR e fazer merge de PR com CI verde, dentro das regras do repo.
+# Nunca apagar nada, nunca push direto na main, nunca mexer em secrets/settings.
+# Erro transitório (503/429) não pinta o job de vermelho.
+name: Gemini CLI agent
 
 on:
   workflow_dispatch:
     inputs:
       prompt:
-        description: Optional extra review instruction
+        description: Optional extra instruction
         required: false
         type: string
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
 
 permissions:
-  contents: read
+  contents: write
+  issues: write
+  pull-requests: write
 
 jobs:
   review:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.actor == 'LU9DI' && contains(github.event.comment.body, '@gemini'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Check out repository (read-only review)
+      - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          persist-credentials: false
+          persist-credentials: true
 
-      - name: Run read-only Gemini CLI review (primary)
+      - name: Run Gemini CLI agent (primary)
         id: gemini_primary
         continue-on-error: true
         uses: google-github-actions/run-gemini-cli@07d4f8d2ee4a891b5e2541e0ea2c78536ed7147d
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_CLI_TRUST_WORKSPACE: "true"
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
           prompt: >-
-            You are a read-only code reviewer. Review only the checked out
-            code. Do not modify files, do not run commands that change state,
-            and do not post secrets. Summarize risks, bugs, and suggested
-            follow-ups in a comment.
+            You are a coding agent in this repository, authorized by Lucas
+            on 2026-12-31. Follow the repo README/spec kit and rules. You may
+            comment on issues and pull requests, propose changes via branch
+            and pull request, and merge a pull request only when its CI is
+            fully green. Never delete or move files, never push directly to
+            main, never change secrets or repository settings, and never
+            post secrets. Use the gh CLI with GH_TOKEN for GitHub actions.
+            Extra instruction: ${{ inputs.prompt }} ${{ github.event.comment.body }}
 
       - name: Retry transient Gemini API errors (503/429) with backoff
         if: steps.gemini_primary.outcome == 'failure'
@@ -45,7 +61,7 @@ jobs:
           echo "::warning title=Gemini API transitória::Falha primária possivelmente 503/429; backoff de 30s antes da nova tentativa."
           sleep 30
 
-      - name: Retry read-only Gemini CLI review (backoff)
+      - name: Retry Gemini CLI agent (backoff)
         id: gemini_retry
         if: steps.gemini_primary.outcome == 'failure'
         continue-on-error: true
@@ -53,13 +69,19 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_CLI_TRUST_WORKSPACE: "true"
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
           prompt: >-
-            You are a read-only code reviewer. Review only the checked out
-            code. Do not modify files, do not run commands that change state,
-            and do not post secrets. Summarize risks, bugs, and suggested
-            follow-ups in a comment.
+            You are a coding agent in this repository, authorized by Lucas
+            on 2026-12-31. Follow the repo README/spec kit and rules. You may
+            comment on issues and pull requests, propose changes via branch
+            and pull request, and merge a pull request only when its CI is
+            fully green. Never delete or move files, never push directly to
+            main, never change secrets or repository settings, and never
+            post secrets. Use the gh CLI with GH_TOKEN for GitHub actions.
+            Extra instruction: ${{ inputs.prompt }} ${{ github.event.comment.body }}
 
       - name: Backoff before Flash fallback (503/429)
         if: steps.gemini_primary.outcome == 'failure' && steps.gemini_retry.outcome == 'failure'
@@ -67,7 +89,7 @@ jobs:
           echo "::warning title=Gemini API transitória::503/429 persistente após retry; backoff de 60s antes do fallback Flash."
           sleep 60
 
-      - name: Fallback read-only Gemini CLI review (Flash)
+      - name: Fallback Gemini CLI agent (Flash)
         id: gemini_fallback
         if: steps.gemini_primary.outcome == 'failure' && steps.gemini_retry.outcome == 'failure'
         continue-on-error: true
@@ -75,14 +97,20 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_CLI_TRUST_WORKSPACE: "true"
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
           gemini_model: 'gemini-2.5-flash'
           prompt: >-
-            You are a read-only code reviewer. Review only the checked out
-            code. Do not modify files, do not run commands that change state,
-            and do not post secrets. Summarize risks, bugs, and suggested
-            follow-ups in a comment.
+            You are a coding agent in this repository, authorized by Lucas
+            on 2026-12-31. Follow the repo README/spec kit and rules. You may
+            comment on issues and pull requests, propose changes via branch
+            and pull request, and merge a pull request only when its CI is
+            fully green. Never delete or move files, never push directly to
+            main, never change secrets or repository settings, and never
+            post secrets. Use the gh CLI with GH_TOKEN for GitHub actions.
+            Extra instruction: ${{ inputs.prompt }} ${{ github.event.comment.body }}
 
       - name: Report transient API failure without failing job
         if: always()
@@ -92,9 +120,6 @@ jobs:
           else
             echo "::warning title=Gemini API transitória::503/429 persistente após retry com backoff e fallback Flash; revisão não executada, sem falha vermelha por erro transitório."
             echo "Gemini API indisponível após retry/backoff (503/429) e fallback Flash; revisão não executada." >> "$GITHUB_STEP_SUMMARY"
-          fi
-          if [ "$(date -u +%F)" \> "2026-12-31" ]; then
-            echo "::warning title=Trava vencida::Trava/revisão de 2026-12-31 vencida; reavaliar modelo, fallback e permissions.contents=read."
           fi
 
       # Falha de revisão real continua falhando: esta etapa NÃO tem
